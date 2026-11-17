@@ -1,0 +1,5 @@
+Fetch the upstream datastar idiomatic way to use Brotli compression and find the best path forward
+
+---
+
+OK, update to level 5 as per Anders Murphy and consider if we should continue to use chimiddleware "github.com/go-chi/chi/v5/middleware" or move to something else
