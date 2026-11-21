@@ -1,0 +1,69 @@
+Let's update dependencies and vendored libs to latest versions and fix any resulting issues
+
+---
+
+Let's add Chi router to the template
+
+---
+
+Great! Which admin UI and auth solutions would you suggest pairing with this boilerplate?
+
+---
+
+Update the boilerplate app to use OPUI (https://opui.dev/html/guide/getting-started/)
+
+---
+
+Verify if we are using Datastar correctly and find out the idiomatic way to build a theme switcher with it: https://data-star.dev/docs.md
+
+---
+
+Yes, go ahead, but adopt option C instead of A so we can test the reponsiveness of session/cookie based themes
+
+---
+
+/code-review
+
+---
+
+What did it find?
+
+---
+
+Yes, that sounds good
+
+---
+
+Should we commit changes?
+
+---
+
+Split commits. But before: move @[.env.example] to mise config, update @[.gitignore] @[/var/home/rjallais/ritastar/AGENTS.md] and rename @[Dockerfile] to Containerfile (CNCF neutral naming)
+
+---
+
+Is Chi's Middleware the best option available? What are the main alternatives
+
+---
+
+Evaluate next steps
+
+---
+
+Sure, let's start with the most apprachable step first
+
+---
+
+/code-review
+
+---
+
+Yes, go ahaed
+
+---
+
+Next phase
+
+---
+
+Sure!
