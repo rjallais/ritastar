@@ -1,0 +1,48 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M7ZXD5ZKCAE4JTVJEE9KT33J",
+  "session_id": "01fedd33-d2f9-4fb5-b13c-1b84898603ea",
+  "strategy": "manual-commit",
+  "created_at": "2026-11-21T20:40:17.790177481Z",
+  "branch": "main",
+  "checkpoints_count": 4,
+  "save_step_count": 3,
+  "files_touched": [
+    "internal/features/board/pages/index.templ",
+    "internal/features/board/pages/index_templ.go"
+  ],
+  "agent": "Antigravity",
+  "model": "",
+  "turn_id": "6894638dbe6e",
+  "token_usage": {
+    "input_tokens": 5122377,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 30588690,
+    "output_tokens": 120806,
+    "api_call_count": 98
+  },
+  "session_token_usage": {
+    "input_tokens": 7609632,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 60459302,
+    "output_tokens": 372543,
+    "api_call_count": 361
+  },
+  "redaction": {
+    "replacements": 76,
+    "layers": {
+      "betterleaks": 1,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 75,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 4
+  }
+}
