@@ -65,7 +65,7 @@ func Parse(args []string) (Config, error) {
 	telemetryFlag := fs.BoolVarDefault(&cfg.Telemetry, 0, "telemetry", false, "enable /debug/telemetry JSON endpoint (defaults to true in dev)")
 	fs.StringVar(&cfg.AdminEmail, 0, "admin-email", "", "optional bootstrap admin email (must pair with --admin-password)")
 	fs.StringVar(&cfg.AdminPassword, 0, "admin-password", "", "optional bootstrap admin password (must pair with --admin-email)")
-	fs.StringVar(&cfg.ConfigFile, 'c', "config", "", "optional plain key=value config file")
+	fs.StringVar(&cfg.ConfigFile, 'c', "config", "", "optional plain 'key value' config file")
 
 	err := ff.Parse(fs, args,
 		ff.WithEnvVarPrefix("RITA"),

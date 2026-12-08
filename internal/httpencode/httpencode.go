@@ -25,8 +25,8 @@ const (
 var (
 	// StaticOrder prefers smallest precompressed payloads (br > zstd > gzip > identity).
 	StaticOrder = []string{"br", "zstd", "gzip", "identity"}
-	// LiveOrder prefers fastest dynamic encoder (zstd > br > gzip > deflate > identity).
-	LiveOrder = []string{"zstd", "br", "gzip", "deflate", "identity"}
+	// LiveOrder prefers fastest dynamic encoder (zstd > br > gzip > identity).
+	LiveOrder = []string{"zstd", "br", "gzip", "identity"}
 	// StreamOrder keeps Brotli first for shared-window long-lived SSE streams.
 	StreamOrder = []string{"br", "zstd", "gzip", "deflate", "identity"}
 )
@@ -186,17 +186,48 @@ func MatchesETag(ifNoneMatch []string, etag string) bool {
 		return false
 	}
 	for _, header := range ifNoneMatch {
-		for tag := range strings.SplitSeq(header, ",") {
-			trimmed := strings.TrimSpace(tag)
-			if trimmed == "*" {
+		for _, tag := range splitQuotedETags(header) {
+			if tag == "*" {
 				return true
 			}
-			if strings.TrimPrefix(trimmed, "W/") == target {
+			if strings.TrimPrefix(tag, "W/") == target {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func splitQuotedETags(header string) []string {
+	var tags []string
+	inQuotes := false
+	escaped := false
+	start := 0
+	for i := 0; i < len(header); i++ {
+		c := header[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inQuotes {
+			escaped = true
+			continue
+		}
+		if c == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if c == ',' && !inQuotes {
+			if t := strings.TrimSpace(header[start:i]); t != "" {
+				tags = append(tags, t)
+			}
+			start = i + 1
+		}
+	}
+	if t := strings.TrimSpace(header[start:]); t != "" {
+		tags = append(tags, t)
+	}
+	return tags
 }
 
 // WriteEncoded writes a pre-encoded response body with Content-Encoding and Content-Length,
@@ -251,6 +282,10 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 	gzLevel := opts.GzipLevel
 	if gzLevel == 0 {
 		gzLevel = gzip.DefaultCompression
+	}
+
+	if _, err := gzip.NewWriterLevel(io.Discard, gzLevel); err != nil {
+		return nil, err
 	}
 
 	z, err := zstd.NewWriter(nil,

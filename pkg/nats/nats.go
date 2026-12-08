@@ -121,8 +121,18 @@ func (s *EmbeddedServer) Ready() error {
 func (s *EmbeddedServer) Close() error {
 	var errs []error
 	if s.conn != nil && !s.conn.IsClosed() {
+		closed := make(chan struct{})
+		s.conn.SetClosedHandler(func(*nats.Conn) {
+			close(closed)
+		})
 		if err := s.conn.Drain(); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
 			errs = append(errs, fmt.Errorf("drain NATS connection: %w", err))
+		} else if !s.conn.IsClosed() {
+			select {
+			case <-closed:
+			case <-time.After(2 * time.Second):
+				s.conn.Close()
+			}
 		}
 	}
 	if s.server != nil && s.server.Running() {
