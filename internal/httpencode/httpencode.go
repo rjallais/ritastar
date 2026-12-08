@@ -253,7 +253,7 @@ type EncoderOptions struct {
 type Encoders struct {
 	br   chan *brotli.Writer
 	zstd *zstd.Encoder
-	gzip sync.Pool
+	gzip chan *gzip.Writer
 }
 
 // NewEncoders constructs pooled encoders with bounded concurrency.
@@ -304,15 +304,20 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 		})
 	}
 
+	gzWriters := make(chan *gzip.Writer, parallel)
+	for range parallel {
+		w, err := gzip.NewWriterLevel(io.Discard, gzLevel)
+		if err != nil {
+			_ = z.Close()
+			return nil, err
+		}
+		gzWriters <- w
+	}
+
 	return &Encoders{
 		br:   writers,
 		zstd: z,
-		gzip: sync.Pool{
-			New: func() any {
-				w, _ := gzip.NewWriterLevel(io.Discard, gzLevel)
-				return w
-			},
-		},
+		gzip: gzWriters,
 	}, nil
 }
 
@@ -405,10 +410,10 @@ func (e *Encoders) encodeBrotli(raw []byte, flushAt int) ([]byte, error) {
 
 func (e *Encoders) encodeGzip(raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	writer := e.gzip.Get().(*gzip.Writer)
+	writer := <-e.gzip
 	defer func() {
 		writer.Reset(io.Discard)
-		e.gzip.Put(writer)
+		e.gzip <- writer
 	}()
 	writer.Reset(&buf)
 

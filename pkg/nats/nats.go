@@ -136,6 +136,7 @@ func (s *EmbeddedServer) Close() error {
 			select {
 			case <-closed:
 			case <-time.After(2 * time.Second):
+				errs = append(errs, errors.New("drain NATS connection: timed out"))
 				s.conn.Close()
 			}
 		}
