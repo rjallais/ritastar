@@ -201,18 +201,9 @@ func MatchesETag(ifNoneMatch []string, etag string) bool {
 func splitQuotedETags(header string) []string {
 	var tags []string
 	inQuotes := false
-	escaped := false
 	start := 0
 	for i := 0; i < len(header); i++ {
 		c := header[i]
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' && inQuotes {
-			escaped = true
-			continue
-		}
 		if c == '"' {
 			inQuotes = !inQuotes
 			continue
