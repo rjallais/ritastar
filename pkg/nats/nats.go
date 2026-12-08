@@ -127,6 +127,7 @@ func (s *EmbeddedServer) Close() error {
 		})
 		if err := s.conn.Drain(); err != nil && !errors.Is(err, nats.ErrConnectionClosed) {
 			errs = append(errs, fmt.Errorf("drain NATS connection: %w", err))
+			s.conn.Close()
 		} else if !s.conn.IsClosed() {
 			select {
 			case <-closed:

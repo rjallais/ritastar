@@ -284,13 +284,21 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 		gzLevel = gzip.DefaultCompression
 	}
 
+	brQuality := opts.BrotliQuality
+	if brQuality <= 0 {
+		brQuality = 5
+	}
+	zLevel := opts.ZstdLevel
+	if zLevel <= 0 {
+		zLevel = zstd.SpeedDefault
+	}
 	if _, err := gzip.NewWriterLevel(io.Discard, gzLevel); err != nil {
 		return nil, err
 	}
 
 	z, err := zstd.NewWriter(nil,
 		zstd.WithWindowSize(1<<zWin),
-		zstd.WithEncoderLevel(opts.ZstdLevel),
+		zstd.WithEncoderLevel(zLevel),
 		zstd.WithEncoderConcurrency(parallel),
 	)
 	if err != nil {
@@ -300,7 +308,7 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 	writers := make(chan *brotli.Writer, parallel)
 	for range parallel {
 		writers <- brotli.NewWriterOptions(io.Discard, brotli.WriterOptions{
-			Quality: opts.BrotliQuality,
+			Quality: brQuality,
 			LGWin:   brWin,
 		})
 	}

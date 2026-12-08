@@ -70,7 +70,6 @@ func Parse(args []string) (Config, error) {
 	err := ff.Parse(fs, args,
 		ff.WithEnvVarPrefix("RITA"),
 		ff.WithConfigFileFlag("config"),
-		ff.WithConfigAllowMissingFile(),
 		ff.WithConfigFileParser(ff.PlainParser),
 	)
 	if err != nil {
