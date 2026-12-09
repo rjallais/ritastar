@@ -5,6 +5,7 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	toolbeltdb "github.com/delaneyj/toolbelt/db"
@@ -18,7 +19,8 @@ var migrationsFS embed.FS
 // Store wraps the pure-Go Zombiezen SQLite read-model pools and schema migrations.
 type Store struct {
 	*toolbeltdb.Database
-	closed atomic.Bool
+	closeMu sync.RWMutex
+	closed  atomic.Bool
 }
 
 // Open opens (and migrates) the SQLite read-model database at path.
@@ -51,6 +53,8 @@ func (s *Store) Close() error {
 	if s == nil || s.Database == nil {
 		return nil
 	}
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	s.closed.Store(true)
 	return s.Database.Close()
 }
@@ -60,6 +64,8 @@ func (s *Store) ReadTX(ctx context.Context, fn toolbeltdb.TxFn) error {
 	if s == nil || s.Database == nil {
 		return errors.New("sqlite store is not initialized")
 	}
+	s.closeMu.RLock()
+	defer s.closeMu.RUnlock()
 	if s.closed.Load() {
 		return toolbeltdb.ErrDatabaseClosed
 	}

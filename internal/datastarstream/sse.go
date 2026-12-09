@@ -27,12 +27,13 @@ var ErrNotAcceptable = errors.New("no acceptable SSE content encoding")
 const brotliLevel = 5
 
 var sseTelemetry struct {
-	opened     atomic.Uint64
-	closed     atomic.Uint64
-	active     atomic.Int64
-	rawBytes   atomic.Uint64
-	wireBytes  atomic.Uint64
-	keepalives atomic.Uint64
+	lifecycleMu sync.Mutex
+	opened      uint64
+	closed      uint64
+	active      int64
+	rawBytes    atomic.Uint64
+	wireBytes   atomic.Uint64
+	keepalives  atomic.Uint64
 }
 
 // StreamStats reports compression and framing telemetry for a single SSE connection.
@@ -56,8 +57,11 @@ type TelemetryStats struct {
 
 // Stats returns aggregate SSE compression and stream lifecycle counters across all connections.
 func Stats() TelemetryStats {
-	opened := sseTelemetry.opened.Load()
-	closed := sseTelemetry.closed.Load()
+	sseTelemetry.lifecycleMu.Lock()
+	opened := sseTelemetry.opened
+	closed := sseTelemetry.closed
+	active := max(0, sseTelemetry.active)
+	sseTelemetry.lifecycleMu.Unlock()
 	raw := sseTelemetry.rawBytes.Load()
 	wire := sseTelemetry.wireBytes.Load()
 	var savings float64
@@ -67,7 +71,7 @@ func Stats() TelemetryStats {
 	return TelemetryStats{
 		StreamsOpened: opened,
 		StreamsClosed: closed,
-		ActiveStreams: max(0, sseTelemetry.active.Load()),
+		ActiveStreams: active,
 		RawBytes:      raw,
 		WireBytes:     wire,
 		SavingsRatio:  savings,
@@ -160,8 +164,10 @@ func NewSSE(w http.ResponseWriter, r *http.Request) (stream *Stream, err error) 
 
 	gen := datastar.NewSSE(writer, r)
 	writer.counted = true
-	sseTelemetry.opened.Add(1)
-	sseTelemetry.active.Add(1)
+	sseTelemetry.lifecycleMu.Lock()
+	sseTelemetry.opened++
+	sseTelemetry.active++
+	sseTelemetry.lifecycleMu.Unlock()
 	stream = &Stream{ServerSentEventGenerator: gen, writer: writer}
 	return stream, nil
 }
@@ -337,8 +343,10 @@ func (w *streamWriter) Close() error {
 	}
 	flushErr := http.NewResponseController(w.ResponseWriter).Flush()
 	if w.counted {
-		sseTelemetry.closed.Add(1)
-		sseTelemetry.active.Add(-1)
+		sseTelemetry.lifecycleMu.Lock()
+		sseTelemetry.closed++
+		sseTelemetry.active--
+		sseTelemetry.lifecycleMu.Unlock()
 	}
 	return errors.Join(compressErr, flushErr)
 }

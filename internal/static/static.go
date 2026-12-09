@@ -9,7 +9,7 @@ import (
 	"github.com/a-h/templ"
 )
 
-//go:embed all:files
+//go:embed files
 var embeddedFiles embed.FS
 
 func subFilesFS() fs.FS {
