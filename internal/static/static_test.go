@@ -43,6 +43,7 @@ func TestAppCSSCustomPropertiesDefined(t *testing.T) {
 	}
 
 	commentRe := regexp.MustCompile(`/\*[\s\S]*?\*/`)
+	stringRe := regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
 	defRe := regexp.MustCompile(`(--[a-z0-9-]+)\s*:`)
 	defined := make(map[string]struct{})
 	for _, src := range [][]byte{vendorCSS, appCSS} {
@@ -54,7 +55,8 @@ func TestAppCSSCustomPropertiesDefined(t *testing.T) {
 
 	useRe := regexp.MustCompile(`var\(\s*(--[a-z0-9-]+)\s*([,)])`)
 	var missing []string
-	for _, m := range useRe.FindAllSubmatch(commentRe.ReplaceAll(appCSS, nil), -1) {
+	appStripped := stringRe.ReplaceAll(commentRe.ReplaceAll(appCSS, nil), nil)
+	for _, m := range useRe.FindAllSubmatch(appStripped, -1) {
 		if string(m[2]) == "," {
 			continue
 		}

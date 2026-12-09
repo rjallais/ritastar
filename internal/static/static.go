@@ -2,6 +2,7 @@ package static
 
 import (
 	"embed"
+	"html"
 	"io/fs"
 	"path"
 	"strings"
@@ -36,7 +37,7 @@ func cleanAssetPath(name string) string {
 func inlineStyleComponent(name string, raw []byte) templ.Component {
 	css := string(raw)
 	if strings.Contains(strings.ToLower(css), "</style") {
-		return templ.Raw(`<link rel="stylesheet" href="` + Path(name) + `"/>`)
+		return templ.Raw(`<link rel="stylesheet" href="` + html.EscapeString(Path(name)) + `"/>`)
 	}
 	return templ.Raw("<style>" + css + "</style>")
 }

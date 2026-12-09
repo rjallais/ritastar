@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/a-h/templ"
 )
@@ -17,7 +19,15 @@ const devStaticDir = "internal/static/files"
 // Path returns the browser URL for a static asset. In dev builds, URLs avoid
 // content hashes so edited CSS/JS reloads directly from disk.
 func Path(name string) string {
-	return "/static/" + cleanAssetPath(name)
+	clean := cleanAssetPath(name)
+	if clean == "" {
+		return "/static/"
+	}
+	parts := strings.Split(clean, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return "/static/" + strings.Join(parts, "/")
 }
 
 // Handler serves static files from disk during development when available,
