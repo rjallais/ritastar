@@ -42,17 +42,22 @@ func TestAppCSSCustomPropertiesDefined(t *testing.T) {
 		t.Fatalf("read css/app.css: %v", err)
 	}
 
+	commentRe := regexp.MustCompile(`/\*[\s\S]*?\*/`)
 	defRe := regexp.MustCompile(`(--[a-z0-9-]+)\s*:`)
 	defined := make(map[string]struct{})
 	for _, src := range [][]byte{vendorCSS, appCSS} {
-		for _, m := range defRe.FindAllSubmatch(src, -1) {
+		stripped := commentRe.ReplaceAll(src, nil)
+		for _, m := range defRe.FindAllSubmatch(stripped, -1) {
 			defined[string(m[1])] = struct{}{}
 		}
 	}
 
-	useRe := regexp.MustCompile(`var\(\s*(--[a-z0-9-]+)`)
+	useRe := regexp.MustCompile(`var\(\s*(--[a-z0-9-]+)\s*([,)])`)
 	var missing []string
-	for _, m := range useRe.FindAllSubmatch(appCSS, -1) {
+	for _, m := range useRe.FindAllSubmatch(commentRe.ReplaceAll(appCSS, nil), -1) {
+		if string(m[2]) == "," {
+			continue
+		}
 		name := string(m[1])
 		if _, ok := defined[name]; !ok && !slices.Contains(missing, name) {
 			missing = append(missing, name)

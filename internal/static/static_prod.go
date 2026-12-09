@@ -194,6 +194,11 @@ func Handler() http.Handler {
 				return
 			}
 		}
+		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
+			httpencode.VaryAcceptEncoding(w.Header())
+			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+			return
+		}
 		fallback.ServeHTTP(w, r)
 	})
 }
@@ -204,7 +209,9 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 
 	body := asset.raw
 	encoding := "identity"
-	if r.Header.Get("Range") != "" {
+	isRange := r.Method == http.MethodGet && r.Header.Get("Range") != ""
+	if isRange {
+		httpencode.Vary(h, "Range")
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
 			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 			return
@@ -248,7 +255,7 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 		body = asset.gz
 		h.Set("Content-Encoding", "gzip")
 	}
-	if r.Header.Get("Range") == "" {
+	if !isRange {
 		// net/http's ServeContent skips Content-Length when Content-Encoding is pre-set,
 		// so set it explicitly for full responses.
 		h.Set("Content-Length", strconv.Itoa(len(body)))

@@ -55,6 +55,17 @@ func (s *Store) Close() error {
 	return s.Database.Close()
 }
 
+// ReadTX executes fn in a read-only SQLite transaction, returning ErrDatabaseClosed if closed.
+func (s *Store) ReadTX(ctx context.Context, fn toolbeltdb.TxFn) error {
+	if s == nil || s.Database == nil {
+		return errors.New("sqlite store is not initialized")
+	}
+	if s.closed.Load() {
+		return toolbeltdb.ErrDatabaseClosed
+	}
+	return s.Database.ReadTX(ctx, fn)
+}
+
 // Ping verifies that the SQLite read pool can execute a trivial query.
 func (s *Store) Ping(ctx context.Context) error {
 	if s == nil || s.Database == nil {

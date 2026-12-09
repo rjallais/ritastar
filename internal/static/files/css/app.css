@@ -361,6 +361,7 @@
   .ui-text-field:has([aria-invalid="true"]) {
     --_accent-color: var(--critical);
     --_border-color: var(--critical);
+    --_border-color-hover: var(--critical);
     --_filled-border-color: var(--critical);
     --_label-color: var(--critical);
     --_end-text-color: var(--critical);
