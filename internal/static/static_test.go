@@ -47,7 +47,7 @@ func TestAppCSSCustomPropertiesDefined(t *testing.T) {
 	defRe := regexp.MustCompile(`(--[a-z0-9-]+)\s*:`)
 	defined := make(map[string]struct{})
 	for _, src := range [][]byte{vendorCSS, appCSS} {
-		stripped := commentRe.ReplaceAll(src, nil)
+		stripped := stringRe.ReplaceAll(commentRe.ReplaceAll(src, nil), nil)
 		for _, m := range defRe.FindAllSubmatch(stripped, -1) {
 			defined[string(m[1])] = struct{}{}
 		}

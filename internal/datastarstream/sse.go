@@ -185,6 +185,25 @@ func (s *Stream) Stats() StreamStats {
 	}
 }
 
+// IsClosed reports whether the stream has been explicitly closed or its underlying generator is closed.
+func (s *Stream) IsClosed() bool {
+	if s == nil {
+		return true
+	}
+	if s.writer != nil {
+		s.writer.mu.Lock()
+		closed := s.writer.closed
+		s.writer.mu.Unlock()
+		if closed {
+			return true
+		}
+	}
+	if s.ServerSentEventGenerator == nil {
+		return true
+	}
+	return s.ServerSentEventGenerator.IsClosed()
+}
+
 // Close finalizes the compressed stream, returns any pooled compressor, and flushes final bytes.
 func (s *Stream) Close() error {
 	if s == nil || s.writer == nil {

@@ -193,6 +193,12 @@ func Handler() http.Handler {
 				servePrecompressedAsset(w, r, asset)
 				return
 			}
+			f, err := hashedFS.Open(rel)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			_ = f.Close()
 		}
 		httpencode.VaryAcceptEncoding(w.Header())
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
@@ -208,17 +214,24 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 	httpencode.VaryAcceptEncoding(h)
 	httpencode.Vary(h, "Range")
 
+	req := r
+	stripRange := func() {
+		if req == r {
+			req = r.Clone(r.Context())
+		}
+		req.Header.Del("Range")
+	}
 	body := asset.raw
 	encoding := "identity"
 	rangeHeader := r.Header.Get("Range")
 	isRange := r.Method == http.MethodGet && strings.HasPrefix(rangeHeader, "bytes=")
 	if rangeHeader != "" && !isRange {
-		r.Header.Del("Range")
+		stripRange()
 	}
 	if isRange {
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
 			isRange = false
-			r.Header.Del("Range")
+			stripRange()
 		}
 	}
 	if !isRange {
@@ -266,5 +279,5 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 		h.Set("Content-Length", strconv.Itoa(len(body)))
 	}
 
-	http.ServeContent(w, r, asset.name, time.Time{}, bytes.NewReader(body))
+	http.ServeContent(w, req, asset.name, time.Time{}, bytes.NewReader(body))
 }
