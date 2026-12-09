@@ -212,7 +212,7 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 	encoding := "identity"
 	rangeHeader := r.Header.Get("Range")
 	isRange := r.Method == http.MethodGet && strings.HasPrefix(rangeHeader, "bytes=")
-	if r.Method == http.MethodGet && rangeHeader != "" && !isRange {
+	if rangeHeader != "" && !isRange {
 		r.Header.Del("Range")
 	}
 	if isRange {
@@ -260,7 +260,7 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 		body = asset.gz
 		h.Set("Content-Encoding", "gzip")
 	}
-	if !isRange {
+	if !isRange && r.Header.Get("If-Match") == "" && r.Header.Get("If-Unmodified-Since") == "" {
 		// net/http's ServeContent skips Content-Length when Content-Encoding is pre-set,
 		// so set it explicitly for full responses.
 		h.Set("Content-Length", strconv.Itoa(len(body)))
