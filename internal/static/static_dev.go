@@ -1,0 +1,74 @@
+//go:build dev
+
+package static
+
+import (
+	"fmt"
+	"io/fs"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"github.com/a-h/templ"
+)
+
+const devStaticDir = "internal/static/files"
+
+// Path returns the browser URL for a static asset. In dev builds, URLs avoid
+// content hashes so edited CSS/JS reloads directly from disk.
+func Path(name string) string {
+	return "/static/" + cleanAssetPath(name)
+}
+
+// Handler serves static files from disk during development when available,
+// falling back to embedded assets otherwise.
+func Handler() http.Handler {
+	var fsys http.FileSystem = http.FS(subFilesFS())
+	if info, err := os.Stat(devStaticDir); err == nil && info.IsDir() {
+		fsys = http.Dir(devStaticDir)
+	}
+	return http.StripPrefix("/static/", http.FileServer(fsys))
+}
+
+// InlineCSS returns a <style> component reading live from disk during development when available.
+func InlineCSS(name string) templ.Component {
+	clean := cleanAssetPath(name)
+	if raw, err := os.ReadFile(filepath.Join(devStaticDir, filepath.FromSlash(clean))); err == nil {
+		return inlineStyleComponent(raw)
+	}
+	if raw, err := fs.ReadFile(subFilesFS(), clean); err == nil {
+		return inlineStyleComponent(raw)
+	}
+	return templ.NopComponent
+}
+
+// AssetVersion returns a live file-mtime version in dev builds so inlined CSS edits invalidate caches.
+func AssetVersion(name string) string {
+	clean := cleanAssetPath(name)
+	if info, err := os.Stat(filepath.Join(devStaticDir, filepath.FromSlash(clean))); err == nil {
+		return fmt.Sprintf("%x-%x", info.Size(), info.ModTime().UnixNano())
+	}
+	return clean
+}
+
+// CurrentStats reports live static file count and uncompressed byte size in dev builds.
+func CurrentStats() Stats {
+	var fsys fs.FS = subFilesFS()
+	if info, err := os.Stat(devStaticDir); err == nil && info.IsDir() {
+		fsys = os.DirFS(devStaticDir)
+	}
+	var stats Stats
+	_ = fs.WalkDir(fsys, ".", func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return nil
+		}
+		stats.Assets++
+		stats.RawBytes += info.Size()
+		return nil
+	})
+	return stats
+}
