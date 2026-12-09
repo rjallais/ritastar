@@ -29,6 +29,7 @@ const brotliLevel = 5
 var sseTelemetry struct {
 	opened     atomic.Uint64
 	closed     atomic.Uint64
+	active     atomic.Int64
 	rawBytes   atomic.Uint64
 	wireBytes  atomic.Uint64
 	keepalives atomic.Uint64
@@ -66,7 +67,7 @@ func Stats() TelemetryStats {
 	return TelemetryStats{
 		StreamsOpened: opened,
 		StreamsClosed: closed,
-		ActiveStreams: max(0, int64(opened)-int64(closed)),
+		ActiveStreams: max(0, sseTelemetry.active.Load()),
 		RawBytes:      raw,
 		WireBytes:     wire,
 		SavingsRatio:  savings,
@@ -160,6 +161,7 @@ func NewSSE(w http.ResponseWriter, r *http.Request) (stream *Stream, err error) 
 	gen := datastar.NewSSE(writer, r)
 	writer.counted = true
 	sseTelemetry.opened.Add(1)
+	sseTelemetry.active.Add(1)
 	stream = &Stream{ServerSentEventGenerator: gen, writer: writer}
 	return stream, nil
 }
@@ -336,6 +338,7 @@ func (w *streamWriter) Close() error {
 	flushErr := http.NewResponseController(w.ResponseWriter).Flush()
 	if w.counted {
 		sseTelemetry.closed.Add(1)
+		sseTelemetry.active.Add(-1)
 	}
 	return errors.Join(compressErr, flushErr)
 }

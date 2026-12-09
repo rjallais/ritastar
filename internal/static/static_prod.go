@@ -72,6 +72,9 @@ var loadStaticBundle = sync.OnceValue(func() staticBundle {
 		gz := compressGzipBest(raw)
 
 		ctype := mime.TypeByExtension(path.Ext(relPath))
+		if ctype == "" {
+			ctype = http.DetectContentType(raw)
+		}
 		asset := &precompressedAsset{
 			name:   path.Base(relPath),
 			hashed: hashedPath,
