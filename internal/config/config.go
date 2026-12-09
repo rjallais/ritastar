@@ -78,6 +78,9 @@ func Parse(args []string) (Config, error) {
 		}
 		return cfg, fmt.Errorf("parse configuration: %w", err)
 	}
+	if extra := fs.GetArgs(); len(extra) > 0 {
+		return cfg, fmt.Errorf("unexpected arguments: %s", strings.Join(extra, " "))
+	}
 
 	if cfg.IsDev() {
 		cfg.LogLevel = cmp.Or(cfg.LogLevel, "debug")
