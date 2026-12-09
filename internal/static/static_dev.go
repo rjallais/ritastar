@@ -34,10 +34,10 @@ func Handler() http.Handler {
 func InlineCSS(name string) templ.Component {
 	clean := cleanAssetPath(name)
 	if raw, err := os.ReadFile(filepath.Join(devStaticDir, filepath.FromSlash(clean))); err == nil {
-		return inlineStyleComponent(raw)
+		return inlineStyleComponent(clean, raw)
 	}
 	if raw, err := fs.ReadFile(subFilesFS(), clean); err == nil {
-		return inlineStyleComponent(raw)
+		return inlineStyleComponent(clean, raw)
 	}
 	return templ.NopComponent
 }

@@ -50,7 +50,7 @@ func TestAppCSSCustomPropertiesDefined(t *testing.T) {
 		}
 	}
 
-	useRe := regexp.MustCompile(`var\((--[a-z0-9-]+)`)
+	useRe := regexp.MustCompile(`var\(\s*(--[a-z0-9-]+)`)
 	var missing []string
 	for _, m := range useRe.FindAllSubmatch(appCSS, -1) {
 		name := string(m[1])

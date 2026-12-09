@@ -33,10 +33,10 @@ func cleanAssetPath(name string) string {
 	return strings.TrimPrefix(path.Clean("/"+name), "/")
 }
 
-func inlineStyleComponent(raw []byte) templ.Component {
+func inlineStyleComponent(name string, raw []byte) templ.Component {
 	css := string(raw)
 	if strings.Contains(strings.ToLower(css), "</style") {
-		return templ.NopComponent
+		return templ.Raw(`<link rel="stylesheet" href="` + Path(name) + `"/>`)
 	}
 	return templ.Raw("<style>" + css + "</style>")
 }

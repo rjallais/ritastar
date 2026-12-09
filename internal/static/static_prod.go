@@ -82,7 +82,7 @@ var loadStaticBundle = sync.OnceValue(func() staticBundle {
 			gz:     gz,
 		}
 		if path.Ext(relPath) == ".css" {
-			asset.inline = inlineStyleComponent(raw)
+			asset.inline = inlineStyleComponent(relPath, raw)
 		}
 		bundle.byHashed[hashedPath] = asset
 		bundle.byClean[cleanAssetPath(relPath)] = asset
@@ -184,10 +184,12 @@ func Handler() http.Handler {
 	fallback := http.StripPrefix("/static/", hashfs.FileServer(hashedFS))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/static/")), "/")
-		if asset, ok := bundle.byHashed[rel]; ok {
-			servePrecompressedAsset(w, r, asset)
-			return
+		if strings.HasPrefix(r.URL.Path, "/static/") {
+			rel := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/static/")), "/")
+			if asset, ok := bundle.byHashed[rel]; ok {
+				servePrecompressedAsset(w, r, asset)
+				return
+			}
 		}
 		fallback.ServeHTTP(w, r)
 	})
@@ -199,7 +201,12 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 
 	body := asset.raw
 	encoding := "identity"
-	if r.Header.Get("Range") == "" {
+	if r.Header.Get("Range") != "" {
+		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
+			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+			return
+		}
+	} else {
 		candidates := make([]string, 0, 4)
 		if asset.br != nil {
 			candidates = append(candidates, "br")
