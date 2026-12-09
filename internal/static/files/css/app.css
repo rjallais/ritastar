@@ -220,6 +220,11 @@
     }
   }
 
+  .ui-motion-off .cqrs-chip--live::before,
+  .ui-motion-off .cqrs-chip--reconnecting::before {
+    animation: none;
+  }
+
   @keyframes live-pulse {
     0%,
     100% {

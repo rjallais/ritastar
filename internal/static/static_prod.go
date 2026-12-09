@@ -194,8 +194,8 @@ func Handler() http.Handler {
 				return
 			}
 		}
+		httpencode.VaryAcceptEncoding(w.Header())
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
-			httpencode.VaryAcceptEncoding(w.Header())
 			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 			return
 		}
@@ -206,12 +206,12 @@ func Handler() http.Handler {
 func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *precompressedAsset) {
 	h := w.Header()
 	httpencode.VaryAcceptEncoding(h)
+	httpencode.Vary(h, "Range")
 
 	body := asset.raw
 	encoding := "identity"
 	isRange := r.Method == http.MethodGet && r.Header.Get("Range") != ""
 	if isRange {
-		httpencode.Vary(h, "Range")
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
 			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 			return
