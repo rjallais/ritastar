@@ -269,6 +269,9 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 	zWin := opts.ZstdWindow
 	if zWin <= 0 {
 		zWin = 17
+	} else if zWin > 23 {
+		// Browsers cap HTTP zstd window size at 8 MiB (2^23).
+		zWin = 23
 	}
 	gzLevel := opts.GzipLevel
 	if gzLevel == 0 {
