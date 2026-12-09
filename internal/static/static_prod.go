@@ -187,19 +187,21 @@ func Handler() http.Handler {
 	fallback := http.StripPrefix("/static/", hashfs.FileServer(hashedFS))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/static/") {
-			rel := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/static/")), "/")
-			if asset, ok := bundle.byHashed[rel]; ok {
-				servePrecompressedAsset(w, r, asset)
-				return
-			}
-			f, err := hashedFS.Open(rel)
-			if err != nil {
-				http.NotFound(w, r)
-				return
-			}
-			_ = f.Close()
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			http.NotFound(w, r)
+			return
 		}
+		rel := strings.TrimPrefix(path.Clean("/"+strings.TrimPrefix(r.URL.Path, "/static/")), "/")
+		if asset, ok := bundle.byHashed[rel]; ok {
+			servePrecompressedAsset(w, r, asset)
+			return
+		}
+		f, err := hashedFS.Open(rel)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		_ = f.Close()
 		httpencode.VaryAcceptEncoding(w.Header())
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
 			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
