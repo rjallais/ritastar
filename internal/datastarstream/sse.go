@@ -218,6 +218,9 @@ func (s *Stream) Keepalive() error {
 	if s == nil || s.writer == nil {
 		return nil
 	}
+	if s.IsClosed() {
+		return io.ErrClosedPipe
+	}
 	if err := s.writer.writeAndFlush([]byte(": keepalive\n\n")); err != nil {
 		return err
 	}

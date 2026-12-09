@@ -53,9 +53,9 @@ func (s *Store) Close() error {
 	if s == nil || s.Database == nil {
 		return nil
 	}
+	s.closed.Store(true)
 	s.closeMu.Lock()
 	defer s.closeMu.Unlock()
-	s.closed.Store(true)
 	return s.Database.Close()
 }
 
@@ -63,6 +63,9 @@ func (s *Store) Close() error {
 func (s *Store) ReadTX(ctx context.Context, fn toolbeltdb.TxFn) error {
 	if s == nil || s.Database == nil {
 		return errors.New("sqlite store is not initialized")
+	}
+	if s.closed.Load() {
+		return toolbeltdb.ErrDatabaseClosed
 	}
 	s.closeMu.RLock()
 	defer s.closeMu.RUnlock()

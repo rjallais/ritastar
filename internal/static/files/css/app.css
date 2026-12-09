@@ -376,6 +376,10 @@
     --_filled-border-color: var(--critical);
     --_label-color: var(--critical);
     --_end-text-color: var(--critical);
+
+    &:hover .ui-field {
+      border-color: var(--critical);
+    }
   }
 
   .field-error {
