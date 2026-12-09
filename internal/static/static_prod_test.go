@@ -112,8 +112,12 @@ func TestPrecompressedStaticAssets(t *testing.T) {
 		if got := rec.Header().Get("Content-Encoding"); got != "br" {
 			t.Fatalf("HEAD Content-Encoding = %q, want br", got)
 		}
-		if cl, err := strconv.Atoi(rec.Header().Get("Content-Length")); err != nil || cl == 0 || cl >= len(rawWant) {
-			t.Fatalf("HEAD Content-Length = %q, want >0 and <%d", rec.Header().Get("Content-Length"), len(rawWant))
+		getReq := httptest.NewRequest(http.MethodGet, jsURL, nil)
+		getReq.Header.Set("Accept-Encoding", "br")
+		getRec := httptest.NewRecorder()
+		h.ServeHTTP(getRec, getReq)
+		if cl, err := strconv.Atoi(rec.Header().Get("Content-Length")); err != nil || cl == 0 || cl >= len(rawWant) || cl != getRec.Body.Len() {
+			t.Fatalf("HEAD Content-Length = %q, GET body=%d raw=%d", rec.Header().Get("Content-Length"), getRec.Body.Len(), len(rawWant))
 		}
 	})
 

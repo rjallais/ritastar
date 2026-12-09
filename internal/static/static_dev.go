@@ -27,7 +27,11 @@ func Handler() http.Handler {
 	if info, err := os.Stat(devStaticDir); err == nil && info.IsDir() {
 		fsys = http.Dir(devStaticDir)
 	}
-	return http.StripPrefix("/static/", http.FileServer(fsys))
+	fs := http.StripPrefix("/static/", http.FileServer(fsys))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		fs.ServeHTTP(w, r)
+	})
 }
 
 // InlineCSS returns a <style> component reading live from disk during development when available.

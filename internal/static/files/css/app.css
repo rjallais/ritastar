@@ -221,7 +221,9 @@
   }
 
   .ui-motion-off .cqrs-chip--live::before,
-  .ui-motion-off .cqrs-chip--reconnecting::before {
+  .ui-motion-off.cqrs-chip--live::before,
+  .ui-motion-off .cqrs-chip--reconnecting::before,
+  .ui-motion-off.cqrs-chip--reconnecting::before {
     animation: none;
   }
 

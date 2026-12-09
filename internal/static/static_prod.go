@@ -210,13 +210,18 @@ func servePrecompressedAsset(w http.ResponseWriter, r *http.Request, asset *prec
 
 	body := asset.raw
 	encoding := "identity"
-	isRange := r.Method == http.MethodGet && r.Header.Get("Range") != ""
+	rangeHeader := r.Header.Get("Range")
+	isRange := r.Method == http.MethodGet && strings.HasPrefix(rangeHeader, "bytes=")
+	if r.Method == http.MethodGet && rangeHeader != "" && !isRange {
+		r.Header.Del("Range")
+	}
 	if isRange {
 		if _, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), []string{"identity"}); !ok {
-			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
-			return
+			isRange = false
+			r.Header.Del("Range")
 		}
-	} else {
+	}
+	if !isRange {
 		candidates := make([]string, 0, 4)
 		if asset.br != nil {
 			candidates = append(candidates, "br")
