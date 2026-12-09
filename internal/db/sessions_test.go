@@ -187,9 +187,13 @@ func TestSessionStoreConcurrentWriteBatchTX(t *testing.T) {
 			errs <- nil
 		}(i)
 	}
+	var firstErr error
 	for range workers {
-		if err := <-errs; err != nil {
-			t.Fatalf("concurrent session write: %v", err)
+		if err := <-errs; err != nil && firstErr == nil {
+			firstErr = err
 		}
+	}
+	if firstErr != nil {
+		t.Fatalf("concurrent session write: %v", firstErr)
 	}
 }
