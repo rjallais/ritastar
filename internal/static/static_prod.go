@@ -207,7 +207,12 @@ func Handler() http.Handler {
 			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 			return
 		}
-		fallback.ServeHTTP(w, r)
+		req := r
+		if r.Method != http.MethodGet && r.Header.Get("Range") != "" {
+			req = r.Clone(r.Context())
+			req.Header.Del("Range")
+		}
+		fallback.ServeHTTP(w, req)
 	})
 }
 

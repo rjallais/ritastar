@@ -40,7 +40,12 @@ func Handler() http.Handler {
 	fs := http.StripPrefix("/static/", http.FileServer(fsys))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		fs.ServeHTTP(w, r)
+		req := r
+		if r.Method != http.MethodGet && r.Header.Get("Range") != "" {
+			req = r.Clone(r.Context())
+			req.Header.Del("Range")
+		}
+		fs.ServeHTTP(w, req)
 	})
 }
 
