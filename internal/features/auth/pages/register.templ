@@ -1,0 +1,151 @@
+package pages
+
+import (
+	"strconv"
+
+	"ritastar/internal/features/common"
+	"ritastar/internal/features/common/layouts"
+)
+
+// RegisterProps configures initial and validation-error SSR for GET/POST /register.
+type RegisterProps struct {
+	Meta             common.PageMeta
+	Email            string
+	DisplayName      string
+	Next             string
+	IsFirstUser      bool
+	FormError        string
+	DisplayNameError string
+	EmailError       string
+	PasswordError    string
+}
+
+func condID(cond bool, id string) string {
+	if cond {
+		return id
+	}
+	return ""
+}
+
+templ Register(props RegisterProps) {
+	@layouts.Base(props.Meta) {
+		<section class="auth-shell" aria-labelledby="register-heading" data-signals="{_showPassword: false}">
+			<div class="ui-card ui-outlined">
+				<div class="ui-content stack">
+					<header class="auth-header">
+						<h1 id="register-heading">Create your account</h1>
+						<p>Your display name is recorded on every JetStream command you issue.</p>
+					</header>
+
+					if props.IsFirstUser {
+						<div class="ui-callout ui-neutral">
+							<div class="ui-content">
+								<p>No users exist yet. The first account registered on this server automatically receives the <strong>admin</strong> role.</p>
+							</div>
+						</div>
+					}
+
+					if props.FormError != "" {
+						<div id="register-error" class="ui-callout ui-critical" role="alert">
+							<div class="ui-content">
+								<p>{ props.FormError }</p>
+							</div>
+						</div>
+					}
+
+					<form method="post" action="/register" class="auth-form" novalidate>
+						if props.Next != "" && props.Next != "/" {
+							<input type="hidden" name="next" value={ props.Next }/>
+						}
+
+						<div class="ui-text-field">
+							<label class="ui-label" for="display-name">Display name</label>
+							<span class="ui-field">
+								<input
+									id="display-name"
+									name="display_name"
+									type="text"
+									autocomplete="name"
+									required
+									maxlength="32"
+									value={ props.DisplayName }
+									aria-invalid={ strconv.FormatBool(props.DisplayNameError != "") }
+									aria-describedby={ describedBy("display-name-hint", condID(props.DisplayNameError != "", "display-name-error")) }
+								/>
+							</span>
+							<span id="display-name-hint" class="ui-end-text">1 to 32 characters shown as event actor metadata.</span>
+							if props.DisplayNameError != "" {
+								<p id="display-name-error" class="ui-end-text field-error" role="alert">{ props.DisplayNameError }</p>
+							}
+						</div>
+
+						<div class="ui-text-field">
+							<label class="ui-label" for="email">Email</label>
+							<span class="ui-field">
+								<input
+									id="email"
+									name="email"
+									type="email"
+									autocomplete="username"
+									spellcheck="false"
+									autocapitalize="none"
+									required
+									value={ props.Email }
+									aria-invalid={ strconv.FormatBool(props.EmailError != "") }
+									if props.EmailError != "" {
+										aria-describedby="email-error"
+									}
+								/>
+							</span>
+							if props.EmailError != "" {
+								<p id="email-error" class="ui-end-text field-error" role="alert">{ props.EmailError }</p>
+							}
+						</div>
+
+						<div class="ui-text-field">
+							<label class="ui-label" for="new-password">Password</label>
+							<div class="password-row">
+								<span class="ui-field">
+									<input
+										id="new-password"
+										name="password"
+										type="password"
+										autocomplete="new-password"
+										required
+										minlength="8"
+										maxlength="128"
+										aria-invalid={ strconv.FormatBool(props.PasswordError != "") }
+										aria-describedby={ describedBy("password-hint", condID(props.PasswordError != "", "password-error")) }
+										data-attr:type="$_showPassword ? 'text' : 'password'"
+									/>
+								</span>
+								<button
+									type="button"
+									class="ui-button ui-outlined ui-small password-toggle"
+									aria-controls="new-password"
+									aria-pressed="false"
+									data-attr:aria-pressed="$_showPassword ? 'true' : 'false'"
+									data-text="$_showPassword ? 'Hide' : 'Show'"
+									data-on:click="$_showPassword = !$_showPassword"
+								>
+									Show
+								</button>
+							</div>
+							<span id="password-hint" class="ui-end-text">At least 8 characters.</span>
+							if props.PasswordError != "" {
+								<p id="password-error" class="ui-end-text field-error" role="alert">{ props.PasswordError }</p>
+							}
+						</div>
+
+						<button type="submit" class="ui-button ui-primary ui-filled auth-submit">Create account</button>
+					</form>
+
+					<p class="auth-footer">
+						Already have an account?
+						<a href={ templ.SafeURL(authSwitchHref("/login", props.Next)) }>Sign in</a>
+					</p>
+				</div>
+			</div>
+		</section>
+	}
+}
