@@ -102,6 +102,13 @@ func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...
 func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.readyMu.Lock()
+	s.ready.Store(false)
+	s.bound.Store(false)
+	s.replayTarget.Store(0)
+	s.readyMu.Unlock()
+
 	if s.reactor != nil {
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.reactor.Unbind(unbindCtx)
@@ -150,6 +157,12 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.readyMu.Lock()
+	s.ready.Store(false)
+	s.bound.Store(false)
+	s.replayTarget.Store(0)
+	s.readyMu.Unlock()
+
 	if s.reactor != nil {
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.reactor.Unbind(unbindCtx)
@@ -159,12 +172,6 @@ func (s *Service) Replay(ctx context.Context) error {
 		}
 		s.reactor = nil
 	}
-
-	s.readyMu.Lock()
-	s.ready.Store(false)
-	s.bound.Store(false)
-	s.replayTarget.Store(0)
-	s.readyMu.Unlock()
 
 	s.hub.BeginReplay()
 	defer s.hub.EndReplay()
