@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/alexedwards/scs/v2"
@@ -84,7 +85,7 @@ func RequireRole(role Role) func(http.Handler) http.Handler {
 func respondUnauthenticated(w http.ResponseWriter, r *http.Request) {
 	wantsHTML := (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
 		r.Header.Get("Datastar-Request") != "true" &&
-		strings.Contains(r.Header.Get("Accept"), "text/html")
+		acceptsHTML(r.Header.Values("Accept"))
 
 	if wantsHTML {
 		nextTarget := SafePostAuthRedirect(r.URL.RequestURI())
@@ -97,4 +98,28 @@ func respondUnauthenticated(w http.ResponseWriter, r *http.Request) {
 	}
 
 	http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+}
+
+func acceptsHTML(values []string) bool {
+	for _, raw := range values {
+		for part := range strings.SplitSeq(raw, ",") {
+			media, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+			if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
+				continue
+			}
+			rejected := false
+			for param := range strings.SplitSeq(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
+						rejected = true
+					}
+				}
+			}
+			if !rejected {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -58,6 +58,7 @@ func ValidateHashParams(params HashParams) error {
 	if params.Memory == 0 || params.Memory > maxVerifyMemoryKiB ||
 		params.Iterations == 0 || params.Iterations > maxVerifyIterations ||
 		params.Parallelism == 0 || params.Parallelism > maxVerifyParallel ||
+		params.Memory < 8*uint32(params.Parallelism) ||
 		params.SaltLength < minSaltLength || params.SaltLength > maxSaltLength ||
 		params.KeyLength < minKeyLength || params.KeyLength > maxKeyLength {
 		return errors.New("invalid argon2id parameters")
@@ -110,7 +111,7 @@ func VerifyPassword(password, encoded string) bool {
 		return false
 	}
 	expected, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(expected) == 0 || uint32(len(expected)) > maxKeyLength {
+	if err != nil || uint32(len(expected)) < minKeyLength || uint32(len(expected)) > maxKeyLength {
 		return false
 	}
 

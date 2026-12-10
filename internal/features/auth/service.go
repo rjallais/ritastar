@@ -128,6 +128,10 @@ func NewService(store *db.Store, log *slog.Logger, opts ...ServiceOption) *Servi
 			opt(s)
 		}
 	}
+	if err := ValidateHashParams(s.params); err != nil {
+		s.log.Warn("invalid argon2id hash params; falling back to defaults", slog.Any("error", err))
+		s.params = DefaultHashParams()
+	}
 	s.hashSem = make(chan struct{}, s.maxConcurrentHashes)
 	if dummy, err := HashPassword("dummy-timing-guard-value", s.params); err == nil {
 		s.dummyHash = dummy
