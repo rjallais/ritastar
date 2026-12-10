@@ -732,7 +732,12 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if h.liveEncoders != nil {
 		httpencode.VaryAcceptEncoding(w.Header())
-		if coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.LiveOrder); ok && coding != "identity" {
+		coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.LiveOrder)
+		if !ok {
+			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+			return
+		}
+		if coding != "identity" {
 			if encoded, err := h.liveEncoders.EncodeHTML(coding, buf.Bytes(), []byte("</h1>"), 32<<10); err == nil {
 				if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
 					h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))

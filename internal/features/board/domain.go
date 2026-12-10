@@ -104,12 +104,12 @@ func ParseEntityID(entity string) (string, bool) {
 
 // IsValidItemID reports whether id satisfies Rita's single-token entity ID constraint.
 func IsValidItemID(id string) bool {
-	return id != "" && !strings.ContainsAny(id, ".*> \t\r\n")
+	return id != "" && !strings.ContainsAny(id, ".*> \t\r\n\f\v")
 }
 
 // NormalizeTitle trims surrounding whitespace and validates title invariants.
 func NormalizeTitle(raw string) (string, error) {
-	title := strings.TrimSpace(raw)
+	title := strings.TrimSpace(strings.ToValidUTF8(raw, "\uFFFD"))
 	if title == "" {
 		return "", ErrTitleEmpty
 	}
@@ -124,7 +124,7 @@ func NormalizeActor(raw string) string {
 	actor := strings.TrimSpace(raw)
 	if utf8.RuneCountInString(actor) > 32 {
 		runes := []rune(actor)
-		actor = string(runes[:32])
+		actor = strings.TrimSpace(string(runes[:32]))
 	}
 	return cmp.Or(actor, "anonymous")
 }
