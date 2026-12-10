@@ -207,22 +207,23 @@ func (s *Service) Replay(ctx context.Context) error {
 
 // Close gracefully drains in-flight reactor deliveries and stops broadcaster timers.
 func (s *Service) Close(ctx context.Context) error {
-	defer s.hub.Close()
-
 	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	s.readyMu.Lock()
 	s.ready.Store(false)
 	s.bound.Store(false)
 	s.replayTarget.Store(0)
 	s.readyMu.Unlock()
-	reactor := s.reactor
-	s.reactor = nil
-	s.mu.Unlock()
 
-	if reactor == nil {
-		return nil
+	if s.reactor != nil {
+		if err := s.reactor.Unbind(ctx); err != nil {
+			return err
+		}
+		s.reactor = nil
 	}
-	return reactor.Unbind(ctx)
+	s.hub.Close()
+	return nil
 }
 
 // Ready reports whether the board projector reactor is bound and its backing SQLite store responds.

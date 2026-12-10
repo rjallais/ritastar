@@ -121,7 +121,8 @@ func NormalizeTitle(raw string) (string, error) {
 
 // NormalizeActor returns a safe non-empty actor display name.
 func NormalizeActor(raw string) string {
-	actor := strings.TrimSpace(raw)
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ").Replace(raw)
+	actor := strings.TrimSpace(cleaned)
 	if utf8.RuneCountInString(actor) > 32 {
 		runes := []rune(actor)
 		actor = strings.TrimSpace(string(runes[:32]))
