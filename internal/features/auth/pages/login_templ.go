@@ -181,14 +181,14 @@ func Login(props LoginProps) templ.Component {
 					return templ_7745c5c3_Err
 				}
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, " data-attr:type=\"$_showPassword ? 'text' : 'password'\"></span> <button type=\"button\" class=\"ui-button ui-outlined ui-small password-toggle\" style=\"display: none\" data-show=\"true\" aria-controls=\"current-password\" aria-pressed=\"false\" data-attr:aria-pressed=\"$_showPassword ? 'true' : 'false'\" data-text=\"$_showPassword ? 'Hide' : 'Show'\" data-on:click=\"$_showPassword = !$_showPassword\">Show</button></div></div><button type=\"submit\" class=\"ui-button ui-primary ui-filled auth-submit\">Sign in</button></form><p class=\"auth-footer\">Need an account? <a href=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 14, " data-attr:type=\"$_showPassword ? 'text' : 'password'\"></span> <button type=\"button\" class=\"ui-button ui-outlined ui-small password-toggle\" style=\"display: none\" data-show=\"true\" aria-controls=\"current-password\" data-text=\"$_showPassword ? 'Hide' : 'Show'\" data-on:click=\"$_showPassword = !$_showPassword\">Show</button></div></div><button type=\"submit\" class=\"ui-button ui-primary ui-filled auth-submit\">Sign in</button></form><p class=\"auth-footer\">Need an account? <a href=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
 			var templ_7745c5c3_Var8 string
 			templ_7745c5c3_Var8, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(authSwitchHref("/register", props.Next))).ResolveURL(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `login.templ`, Line: 123, Col: 70}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `login.templ`, Line: 121, Col: 70}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var8)
 			if templ_7745c5c3_Err != nil {

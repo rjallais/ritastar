@@ -264,7 +264,7 @@ func Register(props RegisterProps) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "\" data-attr:type=\"$_showPassword ? 'text' : 'password'\"></span> <button type=\"button\" class=\"ui-button ui-outlined ui-small password-toggle\" style=\"display: none\" data-show=\"true\" aria-controls=\"new-password\" aria-pressed=\"false\" data-attr:aria-pressed=\"$_showPassword ? 'true' : 'false'\" data-text=\"$_showPassword ? 'Hide' : 'Show'\" data-on:click=\"$_showPassword = !$_showPassword\">Show</button></div><span id=\"password-hint\" class=\"ui-end-text\">At least 8 characters.</span> ")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "\" data-attr:type=\"$_showPassword ? 'text' : 'password'\"></span> <button type=\"button\" class=\"ui-button ui-outlined ui-small password-toggle\" style=\"display: none\" data-show=\"true\" aria-controls=\"new-password\" data-text=\"$_showPassword ? 'Hide' : 'Show'\" data-on:click=\"$_showPassword = !$_showPassword\">Show</button></div><span id=\"password-hint\" class=\"ui-end-text\">At least 8 characters.</span> ")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -276,7 +276,7 @@ func Register(props RegisterProps) templ.Component {
 				var templ_7745c5c3_Var14 string
 				templ_7745c5c3_Var14, templ_7745c5c3_Err = templ.JoinStringErrs(props.PasswordError)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `register.templ`, Line: 137, Col: 97}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `register.templ`, Line: 135, Col: 97}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var14))
 				if templ_7745c5c3_Err != nil {
@@ -294,7 +294,7 @@ func Register(props RegisterProps) templ.Component {
 			var templ_7745c5c3_Var15 string
 			templ_7745c5c3_Var15, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(authSwitchHref("/login", props.Next))).ResolveURL(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `register.templ`, Line: 146, Col: 67}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `register.templ`, Line: 144, Col: 67}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var15)
 			if templ_7745c5c3_Err != nil {
