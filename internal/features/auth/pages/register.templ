@@ -40,7 +40,7 @@ templ Register(props RegisterProps) {
 					if props.IsFirstUser {
 						<div class="ui-callout ui-neutral">
 							<div class="ui-content">
-								<p>No users exist yet. The first account registered on this server automatically receives the <strong>admin</strong> role.</p>
+								<p>If no other account has been registered yet, the first account registered on this server automatically receives the <strong>admin</strong> role.</p>
 							</div>
 						</div>
 					}
@@ -114,7 +114,6 @@ templ Register(props RegisterProps) {
 										autocomplete="new-password"
 										required
 										minlength="8"
-										maxlength="128"
 										aria-invalid={ strconv.FormatBool(props.PasswordError != "") }
 										aria-describedby={ describedBy("password-hint", condID(props.PasswordError != "", "password-error")) }
 										data-attr:type="$_showPassword ? 'text' : 'password'"

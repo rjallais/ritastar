@@ -10,10 +10,11 @@ import (
 
 // LoginProps configures initial and validation-error SSR for GET/POST /login.
 type LoginProps struct {
-	Meta  common.PageMeta
-	Email string
-	Next  string
-	Error string
+	Meta               common.PageMeta
+	Email              string
+	Next               string
+	Error              string
+	InvalidCredentials bool
 }
 
 func authSwitchHref(base, next string) string {
@@ -73,8 +74,8 @@ templ Login(props LoginProps) {
 									autocapitalize="none"
 									required
 									value={ props.Email }
-									aria-invalid={ strconv.FormatBool(props.Error != "") }
-									if props.Error != "" {
+									aria-invalid={ strconv.FormatBool(props.InvalidCredentials) }
+									if props.InvalidCredentials && props.Error != "" {
 										aria-describedby="login-error"
 									}
 								/>
@@ -91,8 +92,8 @@ templ Login(props LoginProps) {
 										type="password"
 										autocomplete="current-password"
 										required
-										aria-invalid={ strconv.FormatBool(props.Error != "") }
-										if props.Error != "" {
+										aria-invalid={ strconv.FormatBool(props.InvalidCredentials) }
+										if props.InvalidCredentials && props.Error != "" {
 											aria-describedby="login-error"
 										}
 										data-attr:type="$_showPassword ? 'text' : 'password'"

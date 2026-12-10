@@ -54,7 +54,7 @@ func (h *Handlers) LoginPage(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, next, http.StatusSeeOther)
 		return
 	}
-	h.renderLogin(w, r, http.StatusOK, "", next, "")
+	h.renderLogin(w, r, http.StatusOK, "", next, "", false)
 }
 
 // LoginSubmit processes POST /login credentials, rotates the session token, and redirects on success.
@@ -72,7 +72,7 @@ func (h *Handlers) LoginSubmit(w http.ResponseWriter, r *http.Request) {
 	user, err := h.service.Authenticate(ctx, email, password)
 	if err != nil {
 		if errors.Is(err, ErrInvalidCredentials) {
-			h.renderLogin(w, r, http.StatusUnprocessableEntity, email, next, "Invalid email or password.")
+			h.renderLogin(w, r, http.StatusUnprocessableEntity, email, next, "Invalid email or password.", true)
 			return
 		}
 		if errors.Is(err, ErrAuthBusy) {
@@ -183,7 +183,7 @@ func (h *Handlers) RegisterSubmit(w http.ResponseWriter, r *http.Request) {
 		if err := h.sessions.RenewToken(ctx); err != nil {
 			h.log.ErrorContext(ctx, "renew session token on register", slog.Any("error", err))
 			h.renderLogin(w, r, http.StatusInternalServerError, user.Email, next,
-				"Your account was created, but we could not start your session automatically. Please sign in to continue.")
+				"Your account was created, but we could not start your session automatically. Please sign in to continue.", false)
 			return
 		}
 		h.sessions.Put(ctx, SessionUserIDKey, user.ID)
@@ -205,7 +205,7 @@ func (h *Handlers) Logout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (h *Handlers) renderLogin(w http.ResponseWriter, r *http.Request, status int, email, next, errMsg string) {
+func (h *Handlers) renderLogin(w http.ResponseWriter, r *http.Request, status int, email, next, errMsg string, invalidCredentials bool) {
 	props := pages.LoginProps{
 		Meta: common.PageMeta{
 			Title:       "Sign in",
@@ -216,9 +216,10 @@ func (h *Handlers) renderLogin(w http.ResponseWriter, r *http.Request, status in
 			AuthEnabled: true,
 			User:        UserFromContext(r.Context()).NavUser(),
 		},
-		Email: email,
-		Next:  next,
-		Error: errMsg,
+		Email:              email,
+		Next:               next,
+		Error:              errMsg,
+		InvalidCredentials: invalidCredentials,
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)

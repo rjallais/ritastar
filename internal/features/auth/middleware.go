@@ -56,13 +56,14 @@ func Middleware(svc *Service, sessions *scs.SessionManager, log *slog.Logger) fu
 			if err != nil {
 				if errors.Is(err, ErrUserNotFound) {
 					sessions.Remove(ctx, SessionUserIDKey)
-				} else {
-					logger.WarnContext(ctx, "load authenticated session user",
-						slog.String("user_id", userID),
-						slog.Any("error", err),
-					)
+					next.ServeHTTP(w, r)
+					return
 				}
-				next.ServeHTTP(w, r)
+				logger.WarnContext(ctx, "load authenticated session user",
+					slog.String("user_id", userID),
+					slog.Any("error", err),
+				)
+				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 				return
 			}
 
