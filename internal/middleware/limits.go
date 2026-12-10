@@ -272,10 +272,22 @@ func isItemMutationPath(p string) bool {
 func (l *Limiter) clientIP(r *http.Request) string {
 	if l.policy.TrustForwardedFor {
 		if forwarded := rightmostForwardedIP(r.Header.Values("X-Forwarded-For")); forwarded != "" {
-			return forwarded
+			return normalizeRateLimitKey(forwarded)
 		}
 	}
-	return hostOf(r.RemoteAddr)
+	return normalizeRateLimitKey(hostOf(r.RemoteAddr))
+}
+
+func normalizeRateLimitKey(raw string) string {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		return netip.PrefixFrom(addr, 64).Masked().String()
+	}
+	return addr.String()
 }
 
 func rightmostForwardedIP(values []string) string {

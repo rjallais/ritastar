@@ -349,6 +349,7 @@ type flushErrorWriter struct {
 	flushCalls  int
 	flushErr    error
 	onHeader    func()
+	onFlush     func()
 }
 
 func (f *flushErrorWriter) Header() http.Header { return f.header }
@@ -370,6 +371,9 @@ func (f *flushErrorWriter) Write(b []byte) (int, error) {
 
 func (f *flushErrorWriter) FlushError() error {
 	f.flushCalls++
+	if f.onFlush != nil {
+		f.onFlush()
+	}
 	return f.flushErr
 }
 
@@ -377,13 +381,16 @@ func TestSessionCommitBeforeFlushCommitsHeaderAndPreservesFlushError(t *testing.
 	t.Parallel()
 
 	wantErr := errors.New("write timeout")
-	events := make([]string, 0, 2)
+	events := make([]string, 0, 3)
 	underlying := &flushErrorWriter{
 		header:   make(http.Header),
 		flushErr: wantErr,
 	}
 	underlying.onHeader = func() {
 		events = append(events, "header")
+	}
+	underlying.onFlush = func() {
+		events = append(events, "flush")
 	}
 
 	h := Chain(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -402,7 +409,7 @@ func TestSessionCommitBeforeFlushCommitsHeaderAndPreservesFlushError(t *testing.
 	if underlying.flushCalls != 1 {
 		t.Fatalf("expected 1 underlying flush call, got %d", underlying.flushCalls)
 	}
-	if strings.Join(events, ",") != "header,flushed" {
-		t.Fatalf("expected header before flush completion, got %v", events)
+	if strings.Join(events, ",") != "header,flush,flushed" {
+		t.Fatalf("expected header before flush before completion, got %v", events)
 	}
 }

@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"cmp"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -51,6 +52,24 @@ func Logging(log *slog.Logger) Middleware {
 						}
 						n, err := next(p)
 						metrics.Written += int64(n)
+						return n, err
+					}
+				},
+				Flush: func(next httpsnoop.FlushFunc) httpsnoop.FlushFunc {
+					return func() {
+						if !wroteHeader {
+							wroteHeader = true
+						}
+						next()
+					}
+				},
+				ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
+					return func(src io.Reader) (int64, error) {
+						if !wroteHeader {
+							wroteHeader = true
+						}
+						n, err := next(src)
+						metrics.Written += n
 						return n, err
 					}
 				},
