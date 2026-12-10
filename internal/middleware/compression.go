@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -24,7 +25,8 @@ func Compression() (Middleware, error) {
 
 	return func(next http.Handler) http.Handler {
 		sniffNext := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			next.ServeHTTP(&contentTypeSniffWriter{ResponseWriter: w}, r)
+			orig, _ := r.Context().Value(origResponseWriterKey{}).(http.ResponseWriter)
+			next.ServeHTTP(&contentTypeSniffWriter{ResponseWriter: w, orig: orig}, r)
 		})
 		compressed := compress(sniffNext)
 		compressedMin0 := compressMin0(sniffNext)
@@ -54,7 +56,7 @@ func Compression() (Middleware, error) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			req := r.Clone(r.Context())
+			req := r.Clone(context.WithValue(r.Context(), origResponseWriterKey{}, w))
 			req.Header.Set("Accept-Encoding", encoding)
 			if _, identityOK := httpencode.Negotiate(acceptEncoding, []string{"identity"}); !identityOK {
 				compressedMin0.ServeHTTP(w, req)
@@ -72,12 +74,21 @@ func isSSERequest(r *http.Request) bool {
 	return r.Header.Get("Datastar-Request") == "true" || r.URL.Path == "/hotreload" || strings.HasSuffix(r.URL.Path, "/stream")
 }
 
+type origResponseWriterKey struct{}
+
 type contentTypeSniffWriter struct {
 	http.ResponseWriter
+	orig        http.ResponseWriter
 	wroteHeader bool
 }
 
 func (w *contentTypeSniffWriter) WriteHeader(code int) {
+	if code >= 100 && code < http.StatusOK && code != http.StatusSwitchingProtocols {
+		if w.orig != nil {
+			w.orig.WriteHeader(code)
+			return
+		}
+	}
 	if !w.wroteHeader && (code >= http.StatusOK || code == http.StatusSwitchingProtocols) {
 		w.wroteHeader = true
 	}
