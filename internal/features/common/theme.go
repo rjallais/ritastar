@@ -66,6 +66,7 @@ func RegisterThemeRoutes(r chi.Router, sessions *scs.SessionManager, log *slog.L
 
 	r.Post("/preferences/theme", func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
 		rawTheme, err := readThemeInput(r)
 		if err != nil {
 			if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {

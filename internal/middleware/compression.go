@@ -23,8 +23,11 @@ func Compression() (Middleware, error) {
 	}
 
 	return func(next http.Handler) http.Handler {
-		compressed := compress(next)
-		compressedMin0 := compressMin0(next)
+		sniffNext := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(&contentTypeSniffWriter{ResponseWriter: w}, r)
+		})
+		compressed := compress(sniffNext)
+		compressedMin0 := compressMin0(sniffNext)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/static/") {
 				next.ServeHTTP(w, r)
@@ -67,4 +70,33 @@ func isSSERequest(r *http.Request) bool {
 		return true
 	}
 	return r.Header.Get("Datastar-Request") == "true" || r.URL.Path == "/hotreload" || strings.HasSuffix(r.URL.Path, "/stream")
+}
+
+type contentTypeSniffWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *contentTypeSniffWriter) WriteHeader(code int) {
+	if !w.wroteHeader && (code >= http.StatusOK || code == http.StatusSwitchingProtocols) {
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *contentTypeSniffWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if !w.wroteHeader {
+		if w.Header().Get("Content-Type") == "" && w.Header().Get("Content-Encoding") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(p))
+		}
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *contentTypeSniffWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }

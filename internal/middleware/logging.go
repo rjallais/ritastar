@@ -65,11 +65,11 @@ func Logging(log *slog.Logger) Middleware {
 				},
 				ReadFrom: func(next httpsnoop.ReadFromFunc) httpsnoop.ReadFromFunc {
 					return func(src io.Reader) (int64, error) {
-						if !wroteHeader {
-							wroteHeader = true
-						}
 						n, err := next(src)
-						metrics.Written += n
+						if n > 0 {
+							wroteHeader = true
+							metrics.Written += n
+						}
 						return n, err
 					}
 				},
