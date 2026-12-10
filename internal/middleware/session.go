@@ -35,7 +35,13 @@ func (fw *sessionFlushWriter) FlushError() error {
 	if !fw.wroteHeader {
 		fw.WriteHeader(http.StatusOK)
 	}
-	return http.NewResponseController(fw.ResponseWriter).Flush()
+	target := fw.ResponseWriter
+	if unwrapper, ok := target.(interface{ Unwrap() http.ResponseWriter }); ok {
+		if inner := unwrapper.Unwrap(); inner != nil {
+			target = inner
+		}
+	}
+	return http.NewResponseController(target).Flush()
 }
 
 func (fw *sessionFlushWriter) Unwrap() http.ResponseWriter {

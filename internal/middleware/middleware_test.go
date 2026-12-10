@@ -87,7 +87,14 @@ func TestRecoverHandlesPanicsAndPreservesAbortHandler(t *testing.T) {
 		panic("mid-stream failure")
 	}))
 	recCommitted := httptest.NewRecorder()
-	hCommittedPanic.ServeHTTP(recCommitted, httptest.NewRequest(http.MethodGet, "/board/stream", nil))
+	var committedPanic any
+	func() {
+		defer func() { committedPanic = recover() }()
+		hCommittedPanic.ServeHTTP(recCommitted, httptest.NewRequest(http.MethodGet, "/board/stream", nil))
+	}()
+	if committedPanic != http.ErrAbortHandler {
+		t.Fatalf("expected http.ErrAbortHandler on mid-stream panic, got %v", committedPanic)
+	}
 	if recCommitted.Code != http.StatusOK || recCommitted.Body.String() != "event: partial\n\n" {
 		t.Fatalf("expected committed body preserved on mid-stream panic, got status=%d body=%q", recCommitted.Code, recCommitted.Body.String())
 	}
@@ -115,7 +122,14 @@ func TestRecoverHandlesPanicsAndPreservesAbortHandler(t *testing.T) {
 		panic("failure after 101")
 	}))
 	recSwitching := httptest.NewRecorder()
-	hSwitchingPanic.ServeHTTP(recSwitching, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	var switchingPanic any
+	func() {
+		defer func() { switchingPanic = recover() }()
+		hSwitchingPanic.ServeHTTP(recSwitching, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	}()
+	if switchingPanic != http.ErrAbortHandler {
+		t.Fatalf("expected http.ErrAbortHandler after 101 Switching Protocols panic, got %v", switchingPanic)
+	}
 	if recSwitching.Code != http.StatusSwitchingProtocols {
 		t.Fatalf("expected 101 Switching Protocols preserved on panic, got %d", recSwitching.Code)
 	}

@@ -30,9 +30,10 @@ func Recover(log *slog.Logger) Middleware {
 					slog.Bool("committed", rw.committed),
 					slog.String("stack", string(debug.Stack())),
 				)
-				if !rw.committed {
-					http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+				if rw.committed {
+					panic(http.ErrAbortHandler)
 				}
+				http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			}()
 
 			next.ServeHTTP(rw, r)

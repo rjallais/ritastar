@@ -17,9 +17,14 @@ func Compression() (Middleware, error) {
 	if err != nil {
 		return nil, err
 	}
+	compressMin0, err := httpcompression.DefaultAdapter(httpcompression.MinSize(0), httpcompression.Prefer(httpcompression.PreferClient))
+	if err != nil {
+		return nil, err
+	}
 
 	return func(next http.Handler) http.Handler {
 		compressed := compress(next)
+		compressedMin0 := compressMin0(next)
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if strings.HasPrefix(r.URL.Path, "/static/") {
 				next.ServeHTTP(w, r)
@@ -34,7 +39,8 @@ func Compression() (Middleware, error) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			encoding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.LiveOrder)
+			acceptEncoding := r.Header.Values("Accept-Encoding")
+			encoding, ok := httpencode.Negotiate(acceptEncoding, httpencode.LiveOrder)
 			if !ok {
 				httpencode.VaryAcceptEncoding(w.Header())
 				http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
@@ -45,7 +51,13 @@ func Compression() (Middleware, error) {
 				next.ServeHTTP(w, r)
 				return
 			}
-			compressed.ServeHTTP(w, r)
+			req := r.Clone(r.Context())
+			req.Header.Set("Accept-Encoding", encoding)
+			if _, identityOK := httpencode.Negotiate(acceptEncoding, []string{"identity"}); !identityOK {
+				compressedMin0.ServeHTTP(w, req)
+				return
+			}
+			compressed.ServeHTTP(w, req)
 		})
 	}, nil
 }

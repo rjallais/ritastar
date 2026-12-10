@@ -82,6 +82,13 @@ func RegisterThemeRoutes(r chi.Router, sessions *scs.SessionManager, log *slog.L
 			return
 		}
 
+		isDatastar := r.Header.Get("Datastar-Request") == "true"
+		if isDatastar && !datastarstream.Acceptable(r) {
+			datastarstream.VaryAcceptEncoding(w.Header())
+			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+			return
+		}
+
 		if sessions != nil {
 			if theme == ThemeAuto {
 				sessions.Remove(ctx, SessionThemeKey)
@@ -90,7 +97,7 @@ func RegisterThemeRoutes(r chi.Router, sessions *scs.SessionManager, log *slog.L
 			}
 		}
 
-		if r.Header.Get("Datastar-Request") == "true" {
+		if isDatastar {
 			sse, err := datastarstream.NewSSE(w, r)
 			if err != nil {
 				logger.DebugContext(ctx, "initialize theme Datastar SSE", slog.Any("error", err))

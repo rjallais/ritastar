@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 	"uuid"
 
 	"ritastar/pkg/logger"
@@ -30,28 +31,56 @@ func Logging(log *slog.Logger) Middleware {
 				)
 			}
 
-			metrics := httpsnoop.CaptureMetrics(next, w, r)
+			start := time.Now()
+			metrics := httpsnoop.Metrics{Code: http.StatusOK}
+			var wroteHeader bool
+			sw := httpsnoop.Wrap(w, httpsnoop.Hooks{
+				WriteHeader: func(next httpsnoop.WriteHeaderFunc) httpsnoop.WriteHeaderFunc {
+					return func(code int) {
+						next(code)
+						if !wroteHeader && (code >= http.StatusOK || code == http.StatusSwitchingProtocols) {
+							metrics.Code = code
+							wroteHeader = true
+						}
+					}
+				},
+				Write: func(next httpsnoop.WriteFunc) httpsnoop.WriteFunc {
+					return func(p []byte) (int, error) {
+						if !wroteHeader {
+							wroteHeader = true
+						}
+						n, err := next(p)
+						metrics.Written += int64(n)
+						return n, err
+					}
+				},
+			})
 
-			attrs := []any{
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.Int("status", metrics.Code),
-				slog.Duration("duration", metrics.Duration),
-				slog.Int64("bytes", metrics.Written),
-			}
+			defer func() {
+				metrics.Duration = time.Since(start)
+				attrs := []any{
+					slog.String("method", r.Method),
+					slog.String("path", r.URL.Path),
+					slog.Int("status", metrics.Code),
+					slog.Duration("duration", metrics.Duration),
+					slog.Int64("bytes", metrics.Written),
+				}
 
-			switch {
-			case metrics.Code >= http.StatusInternalServerError:
-				l.ErrorContext(ctx, "http request", attrs...)
-			case metrics.Code >= http.StatusBadRequest:
-				l.WarnContext(ctx, "http request", attrs...)
-			case isStream:
-				l.InfoContext(ctx, "sse stream closed", attrs...)
-			case strings.HasPrefix(r.URL.Path, "/static/"), r.URL.Path == "/up", r.URL.Path == "/readyz":
-				l.DebugContext(ctx, "http request", attrs...)
-			default:
-				l.InfoContext(ctx, "http request", attrs...)
-			}
+				switch {
+				case metrics.Code >= http.StatusInternalServerError:
+					l.ErrorContext(ctx, "http request", attrs...)
+				case metrics.Code >= http.StatusBadRequest:
+					l.WarnContext(ctx, "http request", attrs...)
+				case isStream:
+					l.InfoContext(ctx, "sse stream closed", attrs...)
+				case strings.HasPrefix(r.URL.Path, "/static/"), r.URL.Path == "/up", r.URL.Path == "/readyz":
+					l.DebugContext(ctx, "http request", attrs...)
+				default:
+					l.InfoContext(ctx, "http request", attrs...)
+				}
+			}()
+
+			next.ServeHTTP(sw, r)
 		})
 	}
 }
