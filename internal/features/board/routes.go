@@ -3,6 +3,8 @@ package board
 import (
 	"net/http"
 
+	"ritastar/internal/features/auth"
+
 	"github.com/go-chi/chi/v5"
 )
 
@@ -17,6 +19,14 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 	var opt RouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]
+	}
+	if h != nil && h.authEnabled {
+		if opt.RequireAuth == nil {
+			opt.RequireAuth = auth.RequireAuth
+		}
+		if opt.RequireAdmin == nil {
+			opt.RequireAdmin = auth.RequireRole(auth.RoleAdmin)
+		}
 	}
 
 	r.Get("/", h.Index)

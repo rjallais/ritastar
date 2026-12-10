@@ -102,8 +102,30 @@ func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...
 func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, err := s.startLocked(ctx, forceReplay); err != nil {
+	if forceReplay {
+		s.hub.BeginReplay()
+		defer s.hub.EndReplay()
+	}
+	pending, err := s.startLocked(ctx, forceReplay)
+	if err != nil {
 		return err
+	}
+	if forceReplay && pending > 0 {
+		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		err := s.hub.WaitReplayed(waitCtx, pending)
+		cancel()
+		if err != nil {
+			s.readyMu.Lock()
+			s.bound.Store(true)
+			s.replayTarget.Store(pending)
+			if s.hub.Replayed() >= pending {
+				s.replayTarget.Store(0)
+				s.ready.Store(true)
+			}
+			s.readyMu.Unlock()
+			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", pending, err)
+		}
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
@@ -384,6 +406,7 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 	actor := NormalizeActor(e.Meta["actor"])
 	corrID := cmp.Or(e.Meta["correlation_id"], e.ID)
 
+	var applied bool
 	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		checkpoint, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 		if err != nil {
@@ -414,14 +437,21 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 			return err
 		}
 
-		return zz.OnceSaveProjectionCheckpoint(tx, zz.SaveProjectionCheckpointParams{
+		if err := zz.OnceSaveProjectionCheckpoint(tx, zz.SaveProjectionCheckpointParams{
 			ReactorName: ReactorName,
 			LastSeq:     int64(seq),
 			UpdatedAt:   occurredAt,
-		})
+		}); err != nil {
+			return err
+		}
+		applied = true
+		return nil
 	})
 	if err != nil {
 		return err
+	}
+	if !applied {
+		return nil
 	}
 
 	s.hub.PublishScopes(seq, DefaultScope, EntityID(itemID))
