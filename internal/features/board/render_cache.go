@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,8 +128,23 @@ func (c *flightCache[K, V]) get(ctx context.Context, key K, fn func(context.Cont
 
 	c.misses.Add(1)
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedRenderTimeout)
+	defer cancel()
+	done := false
+	defer func() {
+		if !done {
+			rec := recover()
+			e.err = fmt.Errorf("render cache panic: %v", rec)
+			c.mu.Lock()
+			if cur, ok := c.m[key]; ok && cur == e {
+				delete(c.m, key)
+			}
+			c.mu.Unlock()
+			close(e.ready)
+			panic(rec)
+		}
+	}()
 	e.val, e.err = fn(readCtx)
-	cancel()
+	done = true
 	close(e.ready)
 
 	if e.err != nil {
