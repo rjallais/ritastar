@@ -1,0 +1,89 @@
+package layouts
+
+import (
+	"fmt"
+
+	"ritastar/internal/features/common"
+	"ritastar/internal/features/common/components"
+	"ritastar/internal/static"
+)
+
+templ Base(meta common.PageMeta) {
+	<!DOCTYPE html>
+	<html
+		lang="en"
+		class={ meta.ThemeRootClass() }
+		data-signals={ common.InitialThemeSignalsJSON(meta.ResolvedTheme()) }
+		data-class:ui-light="$_theme === 'light'"
+		data-class:ui-dark="$_theme === 'dark'"
+	>
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="color-scheme" content={ meta.ResolvedTheme() } data-attr:content="$_theme"/>
+			<title>{ meta.ResolvedTitle() }</title>
+			<link rel="stylesheet" href={ static.Path("vendor/opui.css") }/>
+			@static.InlineCSS("css/app.css")
+			<meta name="description" content={ meta.ResolvedDescription() }/>
+			<link rel="icon" type="image/svg+xml" href={ static.Path("assets/favicon.svg") }/>
+		</head>
+		<body>
+			<a class="skip-link ui-sr-only" href="#main">Skip to main content</a>
+			if meta.IsDev && meta.BootID != "" {
+				<div hidden data-init={ fmt.Sprintf("@get('/hotreload?boot=%s', {retry: 'always', retryInterval: 200, retryMaxCount: 999, retryScaler: 1, retryMaxWait: 1000, filterSignals: {include: /^$/}})", meta.BootID) }></div>
+			}
+			<header class="site-header">
+				<div class="shell header-bar">
+					<a class="brand" href="/" data-ignore>
+						@components.IconBolt()
+						<span>ritastar</span>
+					</a>
+					<div class="header-controls">
+						if meta.User != nil {
+							<div class="header-auth">
+								<span class="user-identity">
+									<span class="user-name">{ meta.User.DisplayName }</span>
+									if meta.User.IsAdmin() {
+										<span class="ui-chip ui-small ui-tonal">admin</span>
+									}
+								</span>
+								<form method="post" action="/logout">
+									<button type="submit" class="ui-button ui-outlined ui-small">Sign out</button>
+								</form>
+							</div>
+						} else if meta.AuthEnabled {
+							<nav class="header-auth" aria-label="Account">
+								<a class="ui-button ui-outlined ui-small" href="/login">Sign in</a>
+								<a class="ui-button ui-primary ui-filled ui-small" href="/register">Create account</a>
+							</nav>
+						}
+						@components.ThemeSwitcher(meta.ResolvedTheme())
+					</div>
+				</div>
+			</header>
+			<main id="main" class="main-content" tabindex="-1">
+				<div class="shell">
+					{ children... }
+				</div>
+			</main>
+			<footer class="site-footer" data-ignore>
+				<div class="shell footer-bar">
+					<span>Events stored in embedded NATS JetStream (Rita) · Read model projected into SQLite (Zombiezen)</span>
+					if meta.IsDev {
+						<span>Mode: dev · Air hot-reload active</span>
+					} else {
+						<span>Mode: prod · immutable assets</span>
+					}
+				</div>
+			</footer>
+			@speculationRules()
+			<script type="module" fetchpriority="low" src={ static.Path("vendor/datastar.js") }></script>
+		</body>
+	</html>
+}
+
+var speculationRulesHTML = templ.Raw(`<script type="speculationrules" data-ignore>{"tag":"ritastar-nav","prerender_until_script":[{"where":{"and":[{"href_matches":"/*"},{"not":{"href_matches":"/logout"}},{"not":{"href_matches":"/logout/*"}},{"not":{"href_matches":"/board/*"}},{"not":{"href_matches":"/hotreload"}},{"not":{"href_matches":"/hotreload/*"}},{"not":{"href_matches":"/static/*"}},{"not":{"href_matches":"/up"}},{"not":{"href_matches":"/readyz"}},{"not":{"href_matches":"/debug/*"}},{"not":{"href_matches":"/preferences/*"}},{"not":{"selector_matches":".no-prerender"}},{"not":{"selector_matches":"[rel~=nofollow]"}}]},"eagerness":"moderate"}],"prefetch":[{"where":{"and":[{"href_matches":"/*"},{"not":{"href_matches":"/logout"}},{"not":{"href_matches":"/logout/*"}},{"not":{"href_matches":"/board/*"}},{"not":{"href_matches":"/hotreload"}},{"not":{"href_matches":"/hotreload/*"}},{"not":{"href_matches":"/static/*"}},{"not":{"href_matches":"/up"}},{"not":{"href_matches":"/readyz"}},{"not":{"href_matches":"/debug/*"}},{"not":{"href_matches":"/preferences/*"}},{"not":{"selector_matches":".no-prerender"}},{"not":{"selector_matches":"[rel~=nofollow]"}}]},"eagerness":"moderate"}]}</script>`)
+
+templ speculationRules() {
+	@speculationRulesHTML
+}
