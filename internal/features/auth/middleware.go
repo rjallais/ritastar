@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -103,24 +104,47 @@ func respondUnauthenticated(w http.ResponseWriter, r *http.Request) {
 
 func acceptsHTML(values []string) bool {
 	for _, raw := range values {
-		for part := range strings.SplitSeq(raw, ",") {
-			media, params, _ := strings.Cut(strings.TrimSpace(part), ";")
-			if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
+		for _, part := range splitUnquotedCommas(raw) {
+			media, params, err := mime.ParseMediaType(strings.TrimSpace(part))
+			if err != nil || !strings.EqualFold(media, "text/html") {
 				continue
 			}
-			rejected := false
-			for param := range strings.SplitSeq(params, ";") {
-				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
-					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q <= 0 {
-						rejected = true
-					}
+			if qRaw, ok := params["q"]; ok {
+				if q, err := strconv.ParseFloat(strings.TrimSpace(qRaw), 64); err == nil && q <= 0 {
+					continue
 				}
 			}
-			if !rejected {
-				return true
-			}
+			return true
 		}
 	}
 	return false
+}
+
+func splitUnquotedCommas(s string) []string {
+	var parts []string
+	start := 0
+	inQuote := false
+	escaped := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuote {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		if c == '"' {
+			inQuote = true
+		} else if c == ',' {
+			parts = append(parts, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, s[start:])
 }

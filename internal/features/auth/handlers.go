@@ -187,6 +187,14 @@ func (h *Handlers) RegisterSubmit(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.sessions.Put(ctx, SessionUserIDKey, user.ID)
+		token, expiry, err := h.sessions.Commit(ctx)
+		if err != nil {
+			h.log.ErrorContext(ctx, "commit session on register", slog.Any("error", err))
+			h.renderLogin(w, r, http.StatusInternalServerError, user.Email, next,
+				"Your account was created, but we could not start your session automatically. Please sign in to continue.", false)
+			return
+		}
+		h.sessions.WriteSessionCookie(ctx, w, token, expiry)
 	}
 
 	http.Redirect(w, r, next, http.StatusSeeOther)

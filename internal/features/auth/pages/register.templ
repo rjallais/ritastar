@@ -67,7 +67,6 @@ templ Register(props RegisterProps) {
 									type="text"
 									autocomplete="name"
 									required
-									maxlength="32"
 									value={ props.DisplayName }
 									aria-invalid={ strconv.FormatBool(props.DisplayNameError != "") }
 									aria-describedby={ describedBy("display-name-hint", condID(props.DisplayNameError != "", "display-name-error")) }
