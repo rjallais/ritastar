@@ -1,0 +1,859 @@
+package board
+
+import (
+	"bytes"
+	"cmp"
+	"compress/gzip"
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"time"
+	"uuid"
+
+	"ritastar/internal/datastarstream"
+	"ritastar/internal/features/auth"
+	"ritastar/internal/features/board/pages"
+	"ritastar/internal/features/common"
+	"ritastar/internal/httpencode"
+	"ritastar/internal/static"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/go-chi/chi/v5"
+	"github.com/klauspost/compress/zstd"
+	"github.com/starfederation/datastar-go/datastar"
+)
+
+const (
+	sessionActorKey           = "actor"
+	defaultSSEKeepalive       = 20 * time.Second
+	defaultShutdownWriteGrace = 500 * time.Millisecond
+)
+
+type commandSignals struct {
+	Title string `json:"title"`
+	Actor string `json:"actor"`
+}
+
+// TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
+type TelemetryStats struct {
+	RenderCache    RenderCacheStats `json:"render_cache"`
+	GuestPageCache RenderCacheStats `json:"guest_page_cache"`
+	NotModified304 uint64           `json:"not_modified_304"`
+	Broadcaster    BroadcasterStats `json:"broadcaster"`
+	PatchesSent    uint64           `json:"patches_sent"`
+	DigestSkips    uint64           `json:"digest_skips"`
+}
+
+type boardAccess uint8
+
+const (
+	boardAccessGuest boardAccess = iota
+	boardAccessMember
+	boardAccessAdmin
+)
+
+type renderCacheKey struct {
+	rev    uint64
+	access boardAccess
+}
+
+type guestPageCacheKey struct {
+	rev        uint64
+	theme      string
+	encoding   string
+	cssVersion string
+}
+
+// Handlers exposes HTTP and Datastar SSE endpoints for the board feature.
+type Handlers struct {
+	service            *Service
+	session            *scs.SessionManager
+	log                *slog.Logger
+	isDev              bool
+	bootID             string
+	authEnabled        bool
+	keepalive          time.Duration
+	shutdownCtx        context.Context
+	shutdownWriteGrace time.Duration
+	renders            *flightCache[renderCacheKey, renderedBoard]
+	guestPages         *flightCache[guestPageCacheKey, renderedGuestPage]
+	cachedEncoders     *httpencode.Encoders
+	liveEncoders       *httpencode.Encoders
+	patchesSent        atomic.Uint64
+	digestSkips        atomic.Uint64
+	notModified304     atomic.Uint64
+}
+
+// NewHandlers constructs board Handlers.
+func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger, isDev bool, bootID string) *Handlers {
+	cachedEnc, _ := httpencode.NewEncoders(httpencode.EncoderOptions{
+		BrotliQuality: 5,
+		BrotliWindow:  17,
+		ZstdLevel:     zstd.SpeedDefault,
+		ZstdWindow:    17,
+		GzipLevel:     gzip.DefaultCompression,
+	})
+	liveEnc, _ := httpencode.NewEncoders(httpencode.EncoderOptions{
+		BrotliQuality: 3,
+		BrotliWindow:  17,
+		ZstdLevel:     zstd.SpeedFastest,
+		ZstdWindow:    17,
+		GzipLevel:     gzip.DefaultCompression,
+	})
+	return &Handlers{
+		service:            service,
+		session:            session,
+		log:                cmp.Or(log, slog.Default()),
+		isDev:              isDev,
+		bootID:             bootID,
+		keepalive:          defaultSSEKeepalive,
+		shutdownWriteGrace: defaultShutdownWriteGrace,
+		renders:            newFlightCache[renderCacheKey, renderedBoard](),
+		guestPages:         newFlightCacheWithCap[guestPageCacheKey, renderedGuestPage](maxCachedGuestPages),
+		cachedEncoders:     cachedEnc,
+		liveEncoders:       liveEnc,
+	}
+}
+
+// SetAuthEnabled toggles authenticated UI controls and role-scoped board rendering.
+func (h *Handlers) SetAuthEnabled(enabled bool) {
+	h.authEnabled = enabled
+}
+
+// SetKeepaliveInterval overrides the SSE comment heartbeat interval (primarily for tests).
+func (h *Handlers) SetKeepaliveInterval(d time.Duration) {
+	h.keepalive = d
+}
+
+// SetShutdownContext attaches a server shutdown context that terminates open SSE streams
+// promptly without canceling in-flight non-streaming HTTP requests.
+func (h *Handlers) SetShutdownContext(ctx context.Context) {
+	h.shutdownCtx = ctx
+}
+
+// SetShutdownWriteGrace overrides the grace window before stalled SSE writes are aborted on shutdown.
+func (h *Handlers) SetShutdownWriteGrace(d time.Duration) {
+	h.shutdownWriteGrace = d
+}
+
+// RenderCacheStats returns single-flight board render cache counters.
+func (h *Handlers) RenderCacheStats() RenderCacheStats {
+	return h.renders.stats()
+}
+
+// Telemetry returns a snapshot of board render-cache, broadcaster, and SSE frame counters.
+func (h *Handlers) Telemetry() TelemetryStats {
+	var broadcaster BroadcasterStats
+	if h.service != nil && h.service.Broadcaster() != nil {
+		broadcaster = h.service.Broadcaster().Stats()
+	}
+	return TelemetryStats{
+		RenderCache:    h.renders.stats(),
+		GuestPageCache: h.guestPages.stats(),
+		NotModified304: h.notModified304.Load(),
+		Broadcaster:    broadcaster,
+		PatchesSent:    h.patchesSent.Load(),
+		DigestSkips:    h.digestSkips.Load(),
+	}
+}
+
+func (h *Handlers) accessForContext(ctx context.Context) boardAccess {
+	if !h.authEnabled {
+		return boardAccessAdmin
+	}
+	u := auth.UserFromContext(ctx)
+	switch {
+	case CanReplay(u):
+		return boardAccessAdmin
+	case CanMutate(u):
+		return boardAccessMember
+	default:
+		return boardAccessGuest
+	}
+}
+
+func (h *Handlers) renderBoardForRevision(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, error) {
+	return h.renders.get(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
+		snap, err := h.service.Snapshot(readCtx)
+		if err != nil {
+			return renderedBoard{}, err
+		}
+		return renderBoardRegion(readCtx, toBoardView(snap, access))
+	})
+}
+
+// Index renders the initial SSR board page from the SQLite read model.
+func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rev := h.service.Broadcaster().Revision()
+	access := h.accessForContext(ctx)
+
+	if h.authEnabled && access == boardAccessGuest {
+		h.serveGuestIndex(w, r, rev)
+		return
+	}
+
+	before := h.renders.stats()
+	started := time.Now()
+	rendered, err := h.renderBoardForRevision(ctx, rev, access)
+	dur := time.Since(started)
+	if err != nil {
+		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
+		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		return
+	}
+
+	cacheDesc := "miss"
+	if h.renders.stats().Hits > before.Hits {
+		cacheDesc = "hit"
+	}
+	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
+
+	actor := h.actorForDisplay(ctx)
+	h.renderIndex(w, r, indexRenderOpts{
+		rendered: &rendered,
+		actor:    actor,
+		status:   http.StatusOK,
+	})
+}
+
+func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64) {
+	ctx := r.Context()
+	httpencode.Vary(w.Header(), "Cookie")
+	httpencode.VaryAcceptEncoding(w.Header())
+
+	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.StaticOrder)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+
+	key := guestPageCacheKey{
+		rev:        rev,
+		theme:      common.ThemeFromSession(ctx, h.session),
+		encoding:   coding,
+		cssVersion: static.AssetVersion("css/app.css"),
+	}
+
+	before := h.guestPages.stats()
+	started := time.Now()
+	page, err := h.guestPages.get(ctx, key, func(readCtx context.Context) (renderedGuestPage, error) {
+		rendered, err := h.renderBoardForRevision(readCtx, rev, boardAccessGuest)
+		if err != nil {
+			return renderedGuestPage{}, err
+		}
+		props := h.buildIndexProps(readCtx, indexRenderOpts{
+			rendered: &rendered,
+			actor:    "anonymous",
+			status:   http.StatusOK,
+		})
+		props.Meta.Theme = key.theme
+
+		buf := httpencode.AcquireBuffer()
+		defer httpencode.ReleaseBuffer(buf)
+		if err := pages.Index(props).Render(readCtx, buf); err != nil {
+			return renderedGuestPage{}, err
+		}
+
+		body := bytes.Clone(buf.Bytes())
+		if coding != "identity" {
+			if h.cachedEncoders != nil {
+				encoded, err := h.cachedEncoders.EncodeHTML(coding, body, []byte("</h1>"), 32<<10)
+				if err != nil {
+					return renderedGuestPage{}, err
+				}
+				body = encoded
+			} else {
+				coding = "identity"
+			}
+		}
+		return renderedGuestPage{
+			body: body,
+			etag: httpencode.WeakETag(body),
+		}, nil
+	})
+	dur := time.Since(started)
+	if err != nil {
+		h.log.ErrorContext(ctx, "render guest board page", slog.Any("error", err))
+		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		return
+	}
+
+	cacheDesc := "miss"
+	if h.guestPages.stats().Hits > before.Hits {
+		cacheDesc = "hit"
+	}
+	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", page.etag)
+
+	if httpencode.MatchesETag(r.Header.Values("If-None-Match"), page.etag) {
+		h.notModified304.Add(1)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := httpencode.WriteEncoded(w, r, http.StatusOK, coding, page.body); err != nil {
+		h.log.DebugContext(ctx, "write guest index response", slog.Any("error", err))
+	}
+}
+
+// CreateItem validates and executes CmdCreateItem through Rita.
+func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+
+	sigs, err := h.readCommandInput(r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+
+	actor := h.resolveActor(ctx, sigs.Actor)
+	if _, err := h.service.CreateItem(ctx, sigs.Title, actor); err != nil {
+		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
+			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
+			return
+		}
+		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
+		http.Error(w, "failed to create item", http.StatusInternalServerError)
+		return
+	}
+
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(ctx, sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"title":       "",
+			"_error":      "",
+			"_boardError": "",
+			"actor":       actor,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ToggleItem toggles completion for an item through Rita.
+func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
+	h.mutateItem(w, r, h.service.ToggleItem)
+}
+
+// RenameItem renames an existing item through Rita, treating identical titles as an idempotent no-op.
+func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+
+	actor := h.resolveActor(ctx, sigs.Actor)
+	if err := h.service.RenameItem(ctx, id, sigs.Title, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, err.Error())
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, actor)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "rename item command failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "failed to rename item", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(ctx, sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_editingId":   "",
+			"_renameError": "",
+			"_boardError":  "",
+			"actor":        actor,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// DeleteItem deletes an item through Rita.
+func (h *Handlers) DeleteItem(w http.ResponseWriter, r *http.Request) {
+	h.mutateItem(w, r, h.service.DeleteItem)
+}
+
+// Replay wipes the SQLite projection and rebuilds it from the JetStream EventStore.
+func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := h.service.Replay(ctx); err != nil {
+		h.log.ErrorContext(ctx, "replay read model failed", slog.Any("error", err))
+		http.Error(w, "failed to replay read model", http.StatusInternalServerError)
+		return
+	}
+
+	if isDatastarRequest(r) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// Stream pushes live SQLite read-model updates over Datastar SSE whenever the Rita reactor commits.
+func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
+	reqCtx := r.Context()
+	if h.shutdownCtx != nil && h.shutdownCtx.Err() != nil {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if scope != "" {
+		if _, ok := ParseEntityID(scope); !ok {
+			http.Error(w, ErrInvalidItemID.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	streamCtx, cancelStream := mergeShutdownContext(w, reqCtx, h.shutdownCtx, h.shutdownWriteGrace)
+	defer cancelStream()
+
+	sse := h.newSSE(w, r)
+	if sse == nil {
+		return
+	}
+
+	var connPatches, connSkips uint64
+	defer func() {
+		h.closeSSE(reqCtx, sse)
+		st := sse.Stats()
+		h.log.DebugContext(reqCtx, "board sse telemetry",
+			slog.String("scope", scope),
+			slog.String("encoding", st.Encoding),
+			slog.Uint64("raw_bytes", st.RawBytes),
+			slog.Uint64("wire_bytes", st.WireBytes),
+			slog.Float64("savings_ratio", compressionSavingsRatio(st.RawBytes, st.WireBytes)),
+			slog.Uint64("patches", connPatches),
+			slog.Uint64("digest_skips", connSkips),
+			slog.Uint64("keepalives", st.Keepalives),
+		)
+	}()
+
+	sub := h.service.Broadcaster().Subscribe(scope)
+	defer sub.Close()
+
+	access := h.accessForContext(reqCtx)
+	keepalive := cmp.Or(h.keepalive, defaultSSEKeepalive)
+	primedDigest := strings.TrimSpace(r.URL.Query().Get("d"))
+	primedPending := primedDigest != ""
+	var lastDigest string
+
+	for {
+		_, scopeGenBefore := sub.State()
+		rev := h.service.Broadcaster().Revision()
+		rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
+		if err != nil {
+			if streamCtx.Err() == nil {
+				h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
+			}
+			return
+		}
+
+		if primedPending {
+			primedPending = false
+			if subtle.ConstantTimeCompare([]byte(primedDigest), []byte(rendered.Digest)) == 1 {
+				lastDigest = rendered.Digest
+			}
+		}
+
+		if rendered.Digest != lastDigest {
+			if err := sse.PatchElements(rendered.HTML); err != nil {
+				return
+			}
+			lastDigest = rendered.Digest
+			connPatches++
+			h.patchesSent.Add(1)
+		} else {
+			connSkips++
+			h.digestSkips.Add(1)
+		}
+
+		for {
+			waitCtx, cancel := context.WithTimeout(streamCtx, keepalive)
+			_, _, waitErr := sub.WaitAfterGen(waitCtx, scopeGenBefore)
+			cancel()
+			if waitErr == nil {
+				break
+			}
+			if streamCtx.Err() != nil {
+				return
+			}
+			if err := sse.Keepalive(); err != nil {
+				return
+			}
+		}
+
+		if sse.IsClosed() {
+			return
+		}
+	}
+}
+
+func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {
+	if shutdownCtx == nil {
+		return reqCtx, func() {}
+	}
+	ctx, cancel := context.WithCancel(reqCtx)
+	done := make(chan struct{})
+	stop := context.AfterFunc(shutdownCtx, func() {
+		defer close(done)
+		cancel()
+		if w != nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
+		}
+	})
+	return ctx, func() {
+		if !stop() {
+			<-done
+		}
+		cancel()
+	}
+}
+
+func (h *Handlers) mutateItem(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(ctx context.Context, id, actor string) error,
+) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+
+	if err := fn(ctx, id, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, actor)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "item mutation failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "command failed", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string) {
+	sse := h.newSSE(w, r)
+	if sse == nil {
+		return
+	}
+	defer h.closeSSE(r.Context(), sse)
+	_ = sse.MarshalAndPatchSignals(map[string]any{
+		"_editingId":   "",
+		"_renameError": "",
+		"_boardError":  "That item was already deleted or no longer exists.",
+		"actor":        actor,
+	})
+}
+
+func (h *Handlers) respondValidationError(
+	w http.ResponseWriter,
+	r *http.Request,
+	isDatastar bool,
+	actor, title, msg string,
+) {
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(r.Context(), sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_error": msg,
+			"actor":  actor,
+		})
+		return
+	}
+
+	rev := h.service.Broadcaster().Revision()
+	rendered, err := h.renderBoardForRevision(r.Context(), rev, h.accessForContext(r.Context()))
+	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	h.renderIndex(w, r, indexRenderOpts{
+		rendered:   &rendered,
+		actor:      actor,
+		formTitle:  title,
+		titleError: msg,
+		status:     http.StatusUnprocessableEntity,
+	})
+}
+
+func (h *Handlers) respondRenameValidationError(
+	w http.ResponseWriter,
+	r *http.Request,
+	isDatastar bool,
+	itemID, actor, title, msg string,
+) {
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(r.Context(), sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_editingId":   itemID,
+			"_renameError": msg,
+			"actor":        actor,
+		})
+		return
+	}
+
+	snap, err := h.service.Snapshot(r.Context())
+	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	h.renderIndex(w, r, indexRenderOpts{
+		snap:         snap,
+		actor:        actor,
+		renameItemID: itemID,
+		renameTitle:  title,
+		renameError:  msg,
+		status:       http.StatusUnprocessableEntity,
+	})
+}
+
+type indexRenderOpts struct {
+	snap         Snapshot
+	rendered     *renderedBoard
+	actor        string
+	formTitle    string
+	titleError   string
+	renameItemID string
+	renameTitle  string
+	renameError  string
+	status       int
+}
+
+func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pages.IndexProps {
+	access := h.accessForContext(ctx)
+	view := toBoardView(opts.snap, access)
+	view.RenameItemID = opts.renameItemID
+	view.RenameTitle = opts.renameTitle
+	view.RenameError = opts.renameError
+
+	var boardHTML, boardDigest string
+	switch {
+	case opts.renameItemID != "":
+		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
+	case opts.rendered != nil:
+		boardHTML = opts.rendered.HTML
+		boardDigest = opts.rendered.Digest
+	default:
+		if rendered, err := renderBoardRegion(ctx, view); err == nil {
+			boardHTML = rendered.HTML
+			boardDigest = rendered.Digest
+		}
+	}
+
+	return pages.IndexProps{
+		Meta: common.PageMeta{
+			Title:       "Board",
+			Theme:       common.ThemeFromSession(ctx, h.session),
+			BootID:      h.bootID,
+			IsDev:       h.isDev,
+			AuthEnabled: h.authEnabled,
+			User:        navUserFromContext(ctx),
+		},
+		Board:       view,
+		BoardHTML:   boardHTML,
+		BoardDigest: boardDigest,
+		AuthEnabled: h.authEnabled,
+		CanMutate:   access >= boardAccessMember,
+		Actor:       opts.actor,
+		FormTitle:   opts.formTitle,
+		TitleError:  opts.titleError,
+	}
+}
+
+func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts indexRenderOpts) {
+	ctx := r.Context()
+	props := h.buildIndexProps(ctx, opts)
+
+	buf := httpencode.AcquireBuffer()
+	defer httpencode.ReleaseBuffer(buf)
+	if err := pages.Index(props).Render(ctx, buf); err != nil {
+		h.log.ErrorContext(ctx, "render index page", slog.Any("error", err))
+		http.Error(w, "failed to render board", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if h.liveEncoders != nil {
+		httpencode.VaryAcceptEncoding(w.Header())
+		if coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.LiveOrder); ok && coding != "identity" {
+			if encoded, err := h.liveEncoders.EncodeHTML(coding, buf.Bytes(), []byte("</h1>"), 32<<10); err == nil {
+				if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
+					h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
+				}
+				return
+			}
+		}
+	}
+
+	if err := httpencode.WriteEncoded(w, r, opts.status, "identity", buf.Bytes()); err != nil {
+		h.log.DebugContext(ctx, "write index page", slog.Any("error", err))
+	}
+}
+
+func (h *Handlers) readCommandInput(r *http.Request, isDatastar bool) (commandSignals, error) {
+	var sigs commandSignals
+	if isDatastar && strings.Contains(r.Header.Get("Content-Type"), "application/json") {
+		if err := datastar.ReadSignals(r, &sigs); err != nil {
+			return sigs, err
+		}
+		return sigs, nil
+	}
+	if err := r.ParseForm(); err != nil {
+		return sigs, err
+	}
+	sigs.Title = r.PostFormValue("title")
+	sigs.Actor = r.PostFormValue("actor")
+	return sigs, nil
+}
+
+func (h *Handlers) actorForDisplay(ctx context.Context) string {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return NormalizeActor(user.DisplayName)
+	}
+	if h.authEnabled {
+		return "anonymous"
+	}
+	if h.session != nil {
+		if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
+			return existing
+		}
+	}
+	return "anonymous"
+}
+
+func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return NormalizeActor(user.DisplayName)
+	}
+	if h.authEnabled {
+		return "anonymous"
+	}
+
+	trimmed := strings.TrimSpace(requested)
+	if h.session == nil {
+		return NormalizeActor(trimmed)
+	}
+
+	if trimmed != "" {
+		actor := NormalizeActor(trimmed)
+		h.session.Put(ctx, sessionActorKey, actor)
+		return actor
+	}
+
+	if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
+		return existing
+	}
+
+	generated := "dev-" + uuid.New().String()[:6]
+	h.session.Put(ctx, sessionActorKey, generated)
+	return generated
+}
+
+func isDatastarRequest(r *http.Request) bool {
+	return r.Header.Get("Datastar-Request") == "true"
+}
+
+func (h *Handlers) newSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {
+	sse, err := datastarstream.NewSSE(w, r)
+	if err != nil {
+		h.log.DebugContext(r.Context(), "initialize Datastar SSE", slog.Any("error", err))
+		return nil
+	}
+	return sse
+}
+
+func (h *Handlers) closeSSE(ctx context.Context, sse *datastarstream.Stream) {
+	if err := sse.Close(); err != nil {
+		h.log.DebugContext(ctx, "close Datastar SSE", slog.Any("error", err))
+	}
+}
+
+func navUserFromContext(ctx context.Context) *common.NavUser {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return user.NavUser()
+	}
+	return nil
+}
+
+func toBoardView(snap Snapshot, access boardAccess) pages.BoardView {
+	return pages.BoardView{
+		Items:         snap.Items,
+		Events:        snap.Events,
+		CheckpointSeq: snap.CheckpointSeq,
+		ActiveCount:   snap.ActiveCount(),
+		CanMutate:     access >= boardAccessMember,
+		CanReplay:     access >= boardAccessAdmin,
+	}
+}
+
+func respondPayloadReadError(w http.ResponseWriter, err error) {
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "invalid request payload", http.StatusBadRequest)
+}
+
+func compressionSavingsRatio(raw, wire uint64) float64 {
+	if raw == 0 || wire > raw {
+		return 0
+	}
+	return float64(raw-wire) / float64(raw)
+}

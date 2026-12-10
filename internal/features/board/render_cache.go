@@ -1,0 +1,155 @@
+package board
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"ritastar/internal/features/board/pages"
+	"ritastar/internal/httpencode"
+)
+
+const (
+	maxCachedBoardRenders = 24
+	maxCachedGuestPages   = 96
+	maxCachedPageBytes    = 256 << 10
+	sharedRenderTimeout   = 5 * time.Second
+)
+
+// RenderCacheStats reports single-flight board render cache counters.
+type RenderCacheStats struct {
+	Hits   uint64 `json:"hits"`
+	Misses uint64 `json:"misses"`
+	Waits  uint64 `json:"waits"`
+}
+
+type renderedBoard struct {
+	HTML   string
+	Digest string
+	Seq    uint64
+}
+
+type renderedGuestPage struct {
+	body []byte
+	etag string
+}
+
+func renderBoardRegion(ctx context.Context, view pages.BoardView) (renderedBoard, error) {
+	buf := httpencode.AcquireBuffer()
+	defer httpencode.ReleaseBuffer(buf)
+	if err := pages.BoardRegion(view).Render(ctx, buf); err != nil {
+		return renderedBoard{}, err
+	}
+	sum := sha256.Sum256(buf.Bytes())
+	return renderedBoard{
+		HTML:   buf.String(),
+		Digest: hex.EncodeToString(sum[:]),
+		Seq:    view.CheckpointSeq,
+	}, nil
+}
+
+type flight[V any] struct {
+	ready chan struct{}
+	val   V
+	err   error
+}
+
+// flightCache deduplicates concurrent snapshot/render work per key so N SSE viewers
+// woken by one projection share a single SQLite read and templ render.
+type flightCache[K comparable, V any] struct {
+	mu     sync.Mutex
+	max    int
+	m      map[K]*flight[V]
+	hits   atomic.Uint64
+	misses atomic.Uint64
+	waits  atomic.Uint64
+}
+
+func newFlightCache[K comparable, V any]() *flightCache[K, V] {
+	return newFlightCacheWithCap[K, V](maxCachedBoardRenders)
+}
+
+func newFlightCacheWithCap[K comparable, V any](maxEntries int) *flightCache[K, V] {
+	if maxEntries <= 0 {
+		maxEntries = maxCachedBoardRenders
+	}
+	return &flightCache[K, V]{
+		max: maxEntries,
+		m:   make(map[K]*flight[V], maxEntries),
+	}
+}
+
+func (c *flightCache[K, V]) get(ctx context.Context, key K, fn func(context.Context) (V, error)) (V, error) {
+	var zero V
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	if c == nil {
+		return fn(ctx)
+	}
+
+	c.mu.Lock()
+	if e, ok := c.m[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-e.ready:
+		default:
+			c.waits.Add(1)
+			select {
+			case <-e.ready:
+			case <-ctx.Done():
+				return zero, ctx.Err()
+			}
+		}
+		if e.err != nil {
+			c.misses.Add(1)
+			return zero, e.err
+		}
+		c.hits.Add(1)
+		return e.val, nil
+	}
+
+	if len(c.m) >= c.max {
+		for k, existing := range c.m {
+			select {
+			case <-existing.ready:
+				delete(c.m, k)
+			default:
+			}
+		}
+	}
+	e := &flight[V]{ready: make(chan struct{})}
+	c.m[key] = e
+	c.mu.Unlock()
+
+	c.misses.Add(1)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedRenderTimeout)
+	e.val, e.err = fn(readCtx)
+	cancel()
+	close(e.ready)
+
+	if e.err != nil {
+		c.mu.Lock()
+		if cur, ok := c.m[key]; ok && cur == e {
+			delete(c.m, key)
+		}
+		c.mu.Unlock()
+		return zero, e.err
+	}
+
+	return e.val, nil
+}
+
+func (c *flightCache[K, V]) stats() RenderCacheStats {
+	if c == nil {
+		return RenderCacheStats{}
+	}
+	return RenderCacheStats{
+		Hits:   c.hits.Load(),
+		Misses: c.misses.Load(),
+		Waits:  c.waits.Load(),
+	}
+}

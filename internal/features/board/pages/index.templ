@@ -1,0 +1,535 @@
+package pages
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"strconv"
+	"time"
+
+	"ritastar/internal/db/zz"
+	"ritastar/internal/features/common"
+	"ritastar/internal/features/common/components"
+	"ritastar/internal/features/common/layouts"
+)
+
+// BoardView holds the SQLite-projected read model rendered into the page and SSE patches.
+type BoardView struct {
+	Items         []*zz.ItemModel
+	Events        []*zz.EventLogModel
+	CheckpointSeq uint64
+	ActiveCount   int
+	CanMutate     bool
+	CanReplay     bool
+	RenameItemID  string
+	RenameTitle   string
+	RenameError   string
+}
+
+// IndexProps configures initial full-page SSR for the board feature.
+type IndexProps struct {
+	Meta  common.PageMeta
+	Board BoardView
+	// BoardHTML holds trusted server-rendered HTML from BoardRegion so SSR and
+	// SSE streams share the exact same single-flight render bytes.
+	BoardHTML   string
+	BoardDigest string
+	AuthEnabled bool
+	CanMutate   bool
+	Actor       string
+	FormTitle   string
+	TitleError  string
+}
+
+type formSignals struct {
+	Title           string            `json:"title"`
+	Actor           string            `json:"actor"`
+	Error           string            `json:"_error"`
+	BoardError      string            `json:"_boardError"`
+	StatusNotice    string            `json:"_statusNotice"`
+	EditingID       string            `json:"_editingId"`
+	RenameError     string            `json:"_renameError"`
+	StreamState     string            `json:"_streamState"`
+	CreatePending   bool              `json:"_createPending"`
+	ReplayPending   bool              `json:"_replayPending"`
+	ConfirmReplay   bool              `json:"_confirmReplay"`
+	ConfirmDeleteID string            `json:"_confirmDeleteId"`
+	PendingItems    map[string]string `json:"_pendingItems"`
+}
+
+func initialSignalsJSON(props IndexProps) string {
+	raw, err := json.Marshal(formSignals{
+		Title:        props.FormTitle,
+		Actor:        props.Actor,
+		Error:        props.TitleError,
+		EditingID:    props.Board.RenameItemID,
+		RenameError:  props.Board.RenameError,
+		StreamState:  "connecting",
+		PendingItems: map[string]string{},
+	})
+	if err != nil {
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_streamState":"connecting","_createPending":false,"_replayPending":false,"_confirmReplay":false,"_confirmDeleteId":"","_pendingItems":{}}`
+	}
+	return string(raw)
+}
+
+func formatEventTime(raw string) string {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return raw
+	}
+	return t.Local().Format(time.TimeOnly)
+}
+
+func renameDraftTitle(item *zz.ItemModel, board BoardView) string {
+	if board.RenameItemID == item.Id {
+		return board.RenameTitle
+	}
+	return item.Title
+}
+
+func formatEventMeta(ev *zz.EventLogModel) string {
+	if ev.CorrelationId == "" {
+		return fmt.Sprintf("%s · actor=%s", ev.Entity, ev.Actor)
+	}
+	shortCorr := ev.CorrelationId
+	if len(shortCorr) > 8 {
+		shortCorr = shortCorr[:8]
+	}
+	return fmt.Sprintf("%s · actor=%s · corr=%s", ev.Entity, ev.Actor, shortCorr)
+}
+
+func streamURL(digest string) string {
+	if digest == "" {
+		return "/board/stream"
+	}
+	return "/board/stream?d=" + digest
+}
+
+templ Index(props IndexProps) {
+	@layouts.Base(props.Meta) {
+		<div
+			data-signals={ initialSignalsJSON(props) }
+			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if (t === 'started') $_streamState = 'live'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') $_createPending = false; if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { $_replayPending = false; $_confirmReplay = false; } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } const itemId = d.el.dataset?.itemId; if (itemId && $_pendingItems[itemId]) { const act = $_pendingItems[itemId]; if (t === 'finished' || t === 'error' || t === 'retries-failed') { $_pendingItems[itemId] = ''; if ($_confirmDeleteId === itemId) $_confirmDeleteId = ''; } if (t === 'finished') $_statusNotice = act === 'delete' ? 'Item deleted.' : 'Item updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
+		>
+			<p class="ui-sr-only" role="status" aria-live="polite" data-text="$_statusNotice"></p>
+			<section class="hero" aria-labelledby="page-heading">
+				<hgroup class="ui-hgroup" data-ignore>
+					<h1 id="page-heading">Event-Sourced Hypermedia Board</h1>
+					<p>
+						Commands validate through Rita deciders, append to NATS JetStream, project into SQLite, and stream DOM patches over Datastar SSE.
+					</p>
+				</hgroup>
+				<div class="cqrs-pill-row">
+					<span
+						class="ui-chip ui-small ui-tonal cqrs-chip--connecting"
+						role="status"
+						aria-live="polite"
+						data-class:cqrs-chip--live="$_streamState === 'live'"
+						data-class:cqrs-chip--reconnecting="$_streamState === 'reconnecting'"
+						data-class:cqrs-chip--offline="$_streamState === 'offline'"
+						data-text="$_streamState === 'live' ? 'SSE Stream Live' : ($_streamState === 'reconnecting' ? 'SSE Reconnecting…' : ($_streamState === 'offline' ? 'SSE Offline' : 'SSE Connecting…'))"
+					>
+						Live Updates
+					</span>
+					<button
+						type="button"
+						class="ui-button ui-outlined ui-small"
+						style="display: none"
+						data-show="$_streamState === 'offline'"
+						data-on:click="window.location.reload()"
+					>
+						Reconnect
+					</button>
+				</div>
+			</section>
+
+			<section class="ui-card ui-outlined command-card" aria-labelledby="command-heading">
+				<div class="ui-content">
+					if props.CanMutate {
+						<h2 id="command-heading" class="ui-sr-only">Send Board Command</h2>
+						<form
+							id="new-item-form"
+							class="command-form"
+							method="post"
+							action="/board/items"
+							data-on:submit__prevent="if (!$_createPending) { $_createPending = true; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
+							data-on:datastar-fetch="if (evt.detail?.el === el && evt.detail.type === 'finished' && $_error === '' && $title === '') { const a = el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const t = el.elements.namedItem('title'); if (t) t.defaultValue = ''; el.reset(); }"
+							novalidate
+						>
+							if props.AuthEnabled {
+								<p class="actor-banner">
+									Signed in as <strong>{ props.Actor }</strong> · recorded as event actor
+								</p>
+							} else {
+								<div class="ui-text-field ui-small actor-field">
+									<label class="ui-label" for="actor-name">Actor name</label>
+									<span class="ui-field">
+										<input
+											id="actor-name"
+											name="actor"
+											type="text"
+											maxlength="32"
+											value={ props.Actor }
+											data-bind:actor
+											autocomplete="nickname"
+										/>
+									</span>
+									<span class="ui-end-text">Recorded as the event actor on JetStream events</span>
+								</div>
+							}
+
+							<div class="ui-text-field title-field">
+								<label class="ui-label" for="item-title">New item title</label>
+								<div class="field-row">
+									<span class="ui-field">
+										<input
+											id="item-title"
+											name="title"
+											type="text"
+											required
+											maxlength="120"
+											value={ props.FormTitle }
+											data-bind:title
+											autocomplete="off"
+											placeholder="e.g. Project JetStream events into SQLite"
+											if props.TitleError != "" {
+												aria-describedby="item-title-error"
+											}
+											data-attr:aria-describedby="$_error !== '' ? 'item-title-error' : null"
+											aria-invalid={ strconv.FormatBool(props.TitleError != "") }
+											data-attr:aria-invalid="$_error !== '' ? 'true' : 'false'"
+										/>
+									</span>
+									<button
+										type="submit"
+										class="ui-button ui-primary ui-filled"
+										data-attr:aria-busy="$_createPending ? 'true' : 'false'"
+										data-attr:aria-disabled="$_createPending ? 'true' : 'false'"
+									>
+										@components.IconPlus()
+										<span data-text="$_createPending ? 'Appending…' : 'Append Item'">Append Item</span>
+									</button>
+								</div>
+								<p
+									id="item-title-error"
+									class="ui-end-text field-error"
+									role="alert"
+									if props.TitleError == "" {
+										style="display: none"
+									}
+									data-show="$_error !== ''"
+									data-text="$_error"
+								>
+									{ props.TitleError }
+								</p>
+							</div>
+						</form>
+					} else {
+						<div class="guest-cta" data-ignore>
+							<div>
+								<h2 id="command-heading" class="card-title">Read-only Live Board</h2>
+								<p>Real-time SSE projections are live below. Sign in or create an account to append, complete, rename, or delete items.</p>
+							</div>
+							<div class="guest-cta-actions">
+								<a class="ui-button ui-outlined" href="/login">Sign in</a>
+								<a class="ui-button ui-primary ui-filled" href="/register">Create account</a>
+							</div>
+						</div>
+					}
+				</div>
+			</section>
+
+			<div class="ui-callout ui-critical board-alert" role="alert" style="display: none" data-show="$_boardError !== ''">
+				<div class="ui-content board-alert-row">
+					<p data-text="$_boardError"></p>
+					<button type="button" class="ui-button ui-outlined ui-small" data-on:click="$_boardError = ''">Dismiss</button>
+				</div>
+			</div>
+
+			<div id="board-stream-host" data-init={ fmt.Sprintf("@get('%s', {retry: 'always', retryInterval: 500, retryMaxCount: 999, retryScaler: 1.5, retryMaxWait: 5000, filterSignals: {include: /^$/}})", streamURL(props.BoardDigest)) }>
+				if props.BoardHTML != "" {
+					@templ.Raw(props.BoardHTML)
+				} else {
+					@BoardRegion(props.Board)
+				}
+			</div>
+		</div>
+	}
+}
+
+templ BoardRegion(board BoardView) {
+	<div id="board-region" class="stack">
+		<p class="ui-sr-only">
+			{ fmt.Sprintf("%d open items, %d total projected, JetStream checkpoint sequence %d", board.ActiveCount, len(board.Items), board.CheckpointSeq) }
+		</p>
+
+		<div class="board-grid">
+			<section class="ui-card ui-outlined" aria-labelledby="items-heading">
+				<div class="ui-content">
+					<div class="card-header">
+						<h2 id="items-heading" class="card-title">
+							@components.IconCheck()
+							<span>Projected Items</span>
+						</h2>
+						<span class="card-meta">
+							{ fmt.Sprintf("%d open · %d total", board.ActiveCount, len(board.Items)) }
+						</span>
+					</div>
+
+					if len(board.Items) == 0 {
+						<div class="ui-callout ui-neutral">
+							<div class="ui-content">
+								if board.CanMutate {
+									<p>No items projected yet. Append an item above or open a second tab to watch multi-client SSE sync.</p>
+								} else {
+									<p>No items projected yet. Sign in to append an item or watch live updates stream automatically.</p>
+								}
+							</div>
+						</div>
+					} else {
+						<ul
+							id="items-list"
+							class="ui-list ui-transparent ui-bordered item-list"
+							data-on:click="const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row) row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }"
+							data-on:keydown="if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete')) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }"
+							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } row.classList.add('item-row--pending'); if (act === 'delete') row.classList.add('item-row--deleting'); const btn = form.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_pendingItems[id] = act; $_boardError = ''; if (act === 'rename') { $_renameError = ''; const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', retry: 'never'}); } else { @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); }"
+						>
+							for _, item := range board.Items {
+								<li
+									id={ "item-" + item.Id }
+									class={ "item-row", templ.KV("item-row--done", item.Completed != 0) }
+								>
+									<div class="item-main">
+										<div class="item-title" data-ignore>{ item.Title }</div>
+										<div class="item-meta" data-ignore>
+											<span>{ fmt.Sprintf("seq #%d", item.LastSeq) }</span>
+											<span>{ fmt.Sprintf("by %s", item.UpdatedBy) }</span>
+										</div>
+										if board.CanMutate {
+											<details
+												id={ "rename-" + item.Id }
+												name="item-rename"
+												class="item-rename"
+												open?={ board.RenameItemID == item.Id }
+												data-preserve-attr="open"
+											>
+												<summary
+													id={ "rename-summary-" + item.Id }
+													class="item-rename-summary"
+													aria-label={ fmt.Sprintf("Rename %s", item.Title) }
+													data-item-id={ item.Id }
+													data-title={ item.Title }
+												>
+													Rename
+												</summary>
+												<label class="ui-sr-only" for={ "rename-title-" + item.Id }>
+													{ fmt.Sprintf("Rename %s", item.Title) }
+												</label>
+												<form
+													id={ "rename-form-" + item.Id }
+													method="post"
+													action={ templ.SafeURL(fmt.Sprintf("/board/items/%s/rename", item.Id)) }
+													class="item-rename-form"
+													data-item-id={ item.Id }
+													data-item-action="rename"
+													data-ignore-morph
+													novalidate
+												>
+													<input type="hidden" name="actor" value=""/>
+													<div class="item-rename-row">
+														<span class="ui-field">
+															<input
+																id={ "rename-title-" + item.Id }
+																name="title"
+																type="text"
+																required
+																maxlength="120"
+																value={ renameDraftTitle(item, board) }
+																autocomplete="off"
+																if board.RenameItemID == item.Id && board.RenameError != "" {
+																	aria-describedby={ "rename-error-" + item.Id }
+																}
+																aria-invalid={ strconv.FormatBool(board.RenameItemID == item.Id && board.RenameError != "") }
+															/>
+														</span>
+														<button
+															type="submit"
+															class="ui-button ui-primary ui-outlined ui-small"
+															aria-busy="false"
+														>Save</button>
+														<button
+															type="button"
+															class="ui-button ui-outlined ui-small"
+															data-cancel-rename={ item.Id }
+														>Cancel</button>
+													</div>
+													<p
+														id={ "rename-error-" + item.Id }
+														class="ui-end-text field-error"
+														role="alert"
+														if board.RenameItemID != item.Id || board.RenameError == "" {
+															style="display: none"
+														}
+													>
+														if board.RenameItemID == item.Id {
+															{ board.RenameError }
+														}
+													</p>
+												</form>
+											</details>
+										}
+									</div>
+									if board.CanMutate {
+										<div class="item-actions">
+											<form
+												method="post"
+												action={ templ.SafeURL(fmt.Sprintf("/board/items/%s/toggle", item.Id)) }
+												data-item-id={ item.Id }
+												data-item-action="toggle"
+											>
+												if item.Completed != 0 {
+													<button
+														type="submit"
+														class="ui-button ui-outlined ui-small"
+														aria-label={ fmt.Sprintf("Reopen %s", item.Title) }
+														aria-busy="false"
+													>
+														@components.IconUndo()
+														<span>Reopen</span>
+													</button>
+												} else {
+													<button
+														type="submit"
+														class="ui-button ui-outlined ui-small"
+														aria-label={ fmt.Sprintf("Complete %s", item.Title) }
+														aria-busy="false"
+													>
+														@components.IconCheck()
+														<span>Done</span>
+													</button>
+												}
+											</form>
+											<form
+												method="post"
+												action={ templ.SafeURL(fmt.Sprintf("/board/items/%s/delete", item.Id)) }
+												data-item-id={ item.Id }
+												data-item-action="delete"
+											>
+												<button
+													id={ "delete-trigger-" + item.Id }
+													type="submit"
+													class="ui-icon-button ui-critical ui-outlined ui-small delete-trigger-btn"
+													aria-label={ fmt.Sprintf("Delete %s", item.Title) }
+													aria-busy="false"
+												>
+													@components.IconTrash()
+												</button>
+												<button
+													id={ "delete-confirm-" + item.Id }
+													type="submit"
+													class="ui-button ui-critical ui-filled ui-small delete-confirm-btn"
+													aria-label={ fmt.Sprintf("Confirm delete %s", item.Title) }
+													aria-busy="false"
+												>Confirm</button>
+												<button
+													type="button"
+													class="ui-button ui-outlined ui-small delete-cancel-btn"
+													aria-label={ fmt.Sprintf("Cancel delete %s", item.Title) }
+													data-cancel-delete={ item.Id }
+												>Cancel</button>
+											</form>
+										</div>
+									}
+								</li>
+							}
+						</ul>
+					}
+				</div>
+			</section>
+
+			<section class="ui-card ui-outlined" aria-labelledby="events-heading">
+				<div class="ui-content">
+					<div class="card-header">
+						<div>
+							<h2 id="events-heading" class="card-title">
+								@components.IconStream()
+								<span>Rita Event Stream</span>
+							</h2>
+							<div class="card-meta">
+								{ fmt.Sprintf("checkpoint seq #%d · %d recent", board.CheckpointSeq, len(board.Events)) }
+							</div>
+							<div class="event-card-chips">
+								<span class="ui-chip ui-small ui-tonal">Store: <strong>ES_ritastar</strong></span>
+								<span class="ui-chip ui-small ui-tonal">Projector: <strong>SQLite WAL</strong></span>
+							</div>
+						</div>
+						if board.CanReplay {
+							<form
+								id="replay-form"
+								method="post"
+								action="/board/replay"
+								data-on:keydown="if (evt.key === 'Escape' && $_confirmReplay) { $_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); }"
+								data-on:submit__prevent="if (!$_confirmReplay) { $_confirmReplay = true; requestAnimationFrame(() => document.getElementById('replay-confirm')?.focus()); return; } if (!$_replayPending) { $_replayPending = true; $_boardError = ''; @post('/board/replay', {filterSignals: {include: /^$/}, retry: 'never'}) }"
+							>
+								<button
+									id="replay-trigger"
+									type="submit"
+									class="ui-button ui-outlined ui-small"
+									data-show="!$_confirmReplay"
+									data-attr:aria-busy="$_replayPending ? 'true' : 'false'"
+									data-attr:aria-disabled="$_replayPending ? 'true' : 'false'"
+								>Replay Read Model</button>
+								<button
+									id="replay-confirm"
+									type="submit"
+									class="ui-button ui-primary ui-filled ui-small"
+									style="display: none"
+									data-show="$_confirmReplay"
+									data-attr:aria-busy="$_replayPending ? 'true' : 'false'"
+									data-attr:aria-disabled="$_replayPending ? 'true' : 'false'"
+									data-text="$_replayPending ? 'Replaying…' : 'Confirm Replay'"
+								>Confirm Replay</button>
+								<button
+									type="button"
+									class="ui-button ui-outlined ui-small"
+									style="display: none"
+									data-show="$_confirmReplay && !$_replayPending"
+									data-on:click="$_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus());"
+								>Cancel</button>
+							</form>
+						}
+					</div>
+					if board.CanReplay {
+						<p class="replay-hint" style="display: none" data-show="$_confirmReplay">
+							Rebuilds SQLite projections from JetStream; sessions and users are preserved.
+						</p>
+					}
+
+					if len(board.Events) == 0 {
+						<div class="ui-callout ui-neutral">
+							<div class="ui-content">
+								<p>No JetStream events recorded yet.</p>
+							</div>
+						</div>
+					} else {
+						<ol class="ui-list ui-transparent ui-bordered event-feed" tabindex="0" aria-label="Rita event log" data-ignore>
+							for _, ev := range board.Events {
+								<li id={ "event-" + strconv.FormatInt(ev.Seq, 10) } class="event-row">
+									<div class="event-row-top">
+										<span class="event-seq">{ fmt.Sprintf("#%d", ev.Seq) }</span>
+										<span class="event-type">{ ev.EventType }</span>
+										<time datetime={ ev.OccurredAt } class="card-meta">{ formatEventTime(ev.OccurredAt) }</time>
+									</div>
+									<div class="event-summary">{ ev.Summary }</div>
+									<div class="event-meta">
+										{ formatEventMeta(ev) }
+									</div>
+								</li>
+							}
+						</ol>
+					}
+				</div>
+			</section>
+		</div>
+	</div>
+}

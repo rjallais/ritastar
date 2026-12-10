@@ -1,0 +1,423 @@
+package board
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+)
+
+// DefaultScope identifies the root board read-model invalidation scope.
+const DefaultScope = ""
+
+// BroadcasterOption configures a Broadcaster.
+type BroadcasterOption func(*Broadcaster)
+
+// WithCoalesceWindow sets the minimum interval between consecutive SSE wakeups
+// on a given scope. The first update after an idle gap releases immediately;
+// burst updates arriving inside the window coalesce into a single trailing-edge
+// wakeup so rapid writes never drop the final state or stampede SSE renders.
+func WithCoalesceWindow(d time.Duration) BroadcasterOption {
+	return func(b *Broadcaster) {
+		if d >= 0 {
+			b.coalesceWindow = d
+		}
+	}
+}
+
+// BroadcasterStats reports read-model invalidation and coalescing counters.
+type BroadcasterStats struct {
+	ActiveScopes int    `json:"active_scopes"`
+	Publishes    uint64 `json:"publishes"`
+	Releases     uint64 `json:"releases"`
+	Coalesced    uint64 `json:"coalesced"`
+}
+
+type scopeState struct {
+	seq         uint64
+	gen         uint64
+	changed     chan struct{}
+	dirty       bool
+	lastRelease time.Time
+	timer       *time.Timer
+	timerEpoch  uint64
+	refs        int
+}
+
+// ScopeSubscription keeps a scoped invalidation channel registered while an SSE
+// stream or listener is active and releases non-default scope state on Close.
+type ScopeSubscription struct {
+	b     *Broadcaster
+	scope string
+	once  sync.Once
+}
+
+// State returns the scope's latest released sequence and generation.
+func (s *ScopeSubscription) State() (seq, gen uint64) {
+	return s.b.ScopeState(s.scope)
+}
+
+// WaitAfterGen blocks until this scope's generation exceeds afterGen or ctx ends.
+func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, gen uint64, err error) {
+	return s.b.WaitAfterScopeGen(ctx, s.scope, afterGen)
+}
+
+// Close releases this subscription reference. Safe to call multiple times.
+func (s *ScopeSubscription) Close() {
+	s.once.Do(func() {
+		s.b.releaseSubscription(s.scope)
+	})
+}
+
+// Broadcaster coordinates real-time read-model updates between the Rita SQLite reactor,
+// synchronous progressive-enhancement waiters, and scoped Datastar SSE streams.
+type Broadcaster struct {
+	mu                sync.Mutex
+	seq               uint64
+	rev               uint64
+	replayed          uint64
+	suppressBroadcast bool
+	closed            bool
+	coalesceWindow    time.Duration
+	projected         chan struct{}
+	scopes            map[string]*scopeState
+
+	publishes uint64
+	releases  uint64
+	coalesced uint64
+}
+
+// NewBroadcaster constructs a ready Broadcaster seeded with the initial projected sequence.
+func NewBroadcaster(initialSeq uint64, opts ...BroadcasterOption) *Broadcaster {
+	b := &Broadcaster{
+		seq:       initialSeq,
+		projected: make(chan struct{}),
+		scopes: map[string]*scopeState{
+			DefaultScope: {
+				seq:     initialSeq,
+				changed: make(chan struct{}),
+			},
+		},
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(b)
+		}
+	}
+	return b
+}
+
+// Close stops any pending coalescing timers cleanly on shutdown.
+func (b *Broadcaster) Close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.closed = true
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		s.dirty = false
+	}
+}
+
+// Stats returns a snapshot of active scope count and publish/coalesce counters.
+func (b *Broadcaster) Stats() BroadcasterStats {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return BroadcasterStats{
+		ActiveScopes: len(b.scopes),
+		Publishes:    b.publishes,
+		Releases:     b.releases,
+		Coalesced:    b.coalesced,
+	}
+}
+
+// Subscribe registers interest in scope so invalidations targeting that scope
+// are tracked until Close is called.
+func (b *Broadcaster) Subscribe(scope string) *ScopeSubscription {
+	b.mu.Lock()
+	s := b.ensureScopeLocked(scope)
+	s.refs++
+	b.mu.Unlock()
+	return &ScopeSubscription{b: b, scope: scope}
+}
+
+// Revision returns a monotonic counter advancing on every committed projection,
+// replay transition, or reset, independent of SSE notification coalescing.
+func (b *Broadcaster) Revision() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.rev
+}
+
+// Replayed returns the number of events projected since the last BeginReplay or Reset.
+func (b *Broadcaster) Replayed() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.replayed
+}
+
+// State returns the default board scope's projected JetStream sequence and monotonic generation.
+func (b *Broadcaster) State() (seq, gen uint64) {
+	return b.ScopeState(DefaultScope)
+}
+
+// ScopeState returns the projected sequence and monotonic generation for scope.
+func (b *Broadcaster) ScopeState(scope string) (seq, gen uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if s, ok := b.scopes[scope]; ok {
+		return s.seq, s.gen
+	}
+	return 0, 0
+}
+
+// BeginReplay mutes intermediate SSE stream wakeups while the read model rebuilds from JetStream.
+func (b *Broadcaster) BeginReplay() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.suppressBroadcast = true
+	b.seq = 0
+	b.rev++
+	b.replayed = 0
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		s.dirty = false
+		s.seq = 0
+	}
+	close(b.projected)
+	b.projected = make(chan struct{})
+}
+
+// EndReplay re-enables SSE broadcasts and wakes all active scopes once with the rebuilt state.
+func (b *Broadcaster) EndReplay() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.suppressBroadcast = false
+	b.rev++
+	now := time.Now()
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		b.releaseScopeLocked(s, b.seq, now)
+	}
+	close(b.projected)
+	b.projected = make(chan struct{})
+}
+
+// Publish records a committed projection update through seq on the default board scope.
+func (b *Broadcaster) Publish(seq uint64) {
+	b.PublishScopes(seq, DefaultScope)
+}
+
+// PublishScopes records a committed projection update through seq and wakes the given scopes.
+// Unwatched non-default scopes are ignored so dynamic entity keys never grow memory.
+func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+
+	if seq > b.seq {
+		b.seq = seq
+	}
+	b.rev++
+	b.replayed++
+	close(b.projected)
+	b.projected = make(chan struct{})
+
+	if b.suppressBroadcast {
+		return
+	}
+
+	b.publishes++
+	now := time.Now()
+	seen := scopes[:0:0]
+	for _, scope := range scopes {
+		if slices.Contains(seen, scope) {
+			continue
+		}
+		seen = append(seen, scope)
+
+		s, ok := b.scopes[scope]
+		if !ok {
+			continue
+		}
+		b.notifyScopeLocked(scope, s, seq, now)
+	}
+}
+
+// Reset notifies waiters after the read model was cleared back to sequence 0.
+func (b *Broadcaster) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.suppressBroadcast = false
+	b.seq = 0
+	b.rev++
+	b.replayed = 0
+	now := time.Now()
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		b.releaseScopeLocked(s, 0, now)
+	}
+	close(b.projected)
+	b.projected = make(chan struct{})
+}
+
+// WaitAfterGen blocks until the default board scope generation exceeds afterGen or ctx ends.
+func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, gen uint64, err error) {
+	return b.WaitAfterScopeGen(ctx, DefaultScope, afterGen)
+}
+
+// WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
+func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
+	b.mu.Lock()
+	s := b.ensureScopeLocked(scope)
+	s.refs++
+	b.mu.Unlock()
+	defer b.releaseSubscription(scope)
+
+	for {
+		b.mu.Lock()
+		curSeq := s.seq
+		curGen := s.gen
+		ch := s.changed
+		b.mu.Unlock()
+
+		if curGen > afterGen {
+			return curSeq, curGen, nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return curSeq, curGen, ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+// WaitAtLeast blocks until the projected sequence reaches at least targetSeq or ctx ends.
+func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
+	for {
+		b.mu.Lock()
+		cur := b.seq
+		ch := b.projected
+		b.mu.Unlock()
+
+		if cur >= targetSeq {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+// WaitReplayed blocks until at least targetCount events have been projected since BeginReplay or ctx ends.
+func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) error {
+	for {
+		b.mu.Lock()
+		cur := b.replayed
+		ch := b.projected
+		b.mu.Unlock()
+
+		if cur >= targetCount {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+func (b *Broadcaster) ensureScopeLocked(scope string) *scopeState {
+	if s, ok := b.scopes[scope]; ok {
+		return s
+	}
+	s := &scopeState{
+		seq:     b.seq,
+		changed: make(chan struct{}),
+	}
+	b.scopes[scope] = s
+	return s
+}
+
+func (b *Broadcaster) releaseSubscription(scope string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s, ok := b.scopes[scope]
+	if !ok {
+		return
+	}
+	if s.refs > 0 {
+		s.refs--
+	}
+	if scope != DefaultScope && s.refs == 0 {
+		stopScopeTimerLocked(s)
+		s.dirty = false
+		delete(b.scopes, scope)
+	}
+}
+
+func (b *Broadcaster) notifyScopeLocked(scope string, s *scopeState, seq uint64, now time.Time) {
+	if seq > s.seq {
+		s.seq = seq
+	}
+
+	if b.coalesceWindow <= 0 || s.lastRelease.IsZero() || now.Sub(s.lastRelease) >= b.coalesceWindow {
+		stopScopeTimerLocked(s)
+		b.releaseScopeLocked(s, s.seq, now)
+		return
+	}
+
+	if s.dirty {
+		b.coalesced++
+	}
+	s.dirty = true
+	if s.timer == nil {
+		epoch := s.timerEpoch
+		delay := b.coalesceWindow - now.Sub(s.lastRelease)
+		s.timer = time.AfterFunc(delay, func() {
+			b.flushScope(scope, s, epoch)
+		})
+	}
+}
+
+func (b *Broadcaster) flushScope(scope string, target *scopeState, epoch uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.suppressBroadcast {
+		return
+	}
+	s, ok := b.scopes[scope]
+	if !ok || s != target || !s.dirty || s.timerEpoch != epoch {
+		return
+	}
+	s.timer = nil
+	b.releaseScopeLocked(s, s.seq, time.Now())
+}
+
+func (b *Broadcaster) releaseScopeLocked(s *scopeState, seq uint64, now time.Time) {
+	s.seq = seq
+	s.dirty = false
+	s.lastRelease = now
+	s.gen++
+	b.releases++
+	close(s.changed)
+	s.changed = make(chan struct{})
+}
+
+func stopScopeTimerLocked(s *scopeState) {
+	s.timerEpoch++
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+}
