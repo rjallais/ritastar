@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -584,6 +585,13 @@ type failingDeleteSessionStore struct {
 }
 
 func (failingDeleteSessionStore) Delete(string) error {
+	return errors.New("simulated session delete failure")
+}
+
+// DeleteCtx must fail too: scs prefers the context-aware delete when the
+// store provides it, so overriding only Delete would let the embedded
+// SessionStore.DeleteCtx succeed and RenewToken would not fail.
+func (failingDeleteSessionStore) DeleteCtx(context.Context, string) error {
 	return errors.New("simulated session delete failure")
 }
 

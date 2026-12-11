@@ -16,6 +16,11 @@ type RouteOptions struct {
 
 // RegisterRoutes mounts the board page, command endpoints, and live SSE stream on r.
 func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
+	if h == nil {
+		// Fail fast at wiring time: registering routes bound to a nil
+		// Handlers would otherwise panic on the first request.
+		panic("board: RegisterRoutes requires non-nil Handlers")
+	}
 	var opt RouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]

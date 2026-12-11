@@ -399,7 +399,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor, true)
+				h.respondStaleItemError(w, r, actor, id)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -417,11 +417,11 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":     "",
-			"_renameError":   "",
-			"_renamePending": false,
-			"_boardError":    "",
-			"actor":          actor,
+			"_editingId":       "",
+			"_renameError":     "",
+			"_renameSettledId": id,
+			"_boardError":      "",
+			"actor":            actor,
 		})
 		return
 	}
@@ -696,7 +696,7 @@ func (h *Handlers) mutateItem(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor, false)
+				h.respondStaleItemError(w, r, actor, "")
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -714,7 +714,7 @@ func (h *Handlers) mutateItem(
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string, clearRenamePending bool) {
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string, settledRenameID string) {
 	sse := h.newSSE(w, r)
 	if sse == nil {
 		return
@@ -726,10 +726,10 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 		"_boardError":  "That item was already deleted or no longer exists.",
 		"actor":        actor,
 	}
-	if clearRenamePending {
-		// Only rename-originated stale responses settle the rename-pending
-		// actor lock; toggle/delete settles must not.
-		patch["_renamePending"] = false
+	if settledRenameID != "" {
+		// Only rename-originated stale responses settle that item's
+		// rename-pending actor lock; toggle/delete settles must not.
+		patch["_renameSettledId"] = settledRenameID
 	}
 	_ = sse.MarshalAndPatchSignals(patch)
 }
@@ -781,10 +781,10 @@ func (h *Handlers) respondRenameValidationError(
 		}
 		defer h.closeSSE(r.Context(), sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":     itemID,
-			"_renameError":   msg,
-			"_renamePending": false,
-			"actor":          actor,
+			"_editingId":       itemID,
+			"_renameError":     msg,
+			"_renameSettledId": itemID,
+			"actor":            actor,
 		})
 		return
 	}

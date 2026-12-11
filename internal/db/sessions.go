@@ -17,6 +17,7 @@ const sessionOpTimeout = 5 * time.Second
 
 var (
 	_ scs.Store         = (*SessionStore)(nil)
+	_ scs.CtxStore      = (*SessionStore)(nil)
 	_ scs.IterableStore = (*SessionStore)(nil)
 )
 
@@ -74,6 +75,9 @@ func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool,
 	}
 	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 
 	var rows [][]byte
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
@@ -95,8 +99,17 @@ func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool,
 
 // Commit stores or updates a session token payload and its expiration timestamp.
 func (s *SessionStore) Commit(token string, b []byte, expiry time.Time) error {
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	return s.CommitCtx(context.Background(), token, b, expiry)
+}
+
+// CommitCtx is Commit with a caller-supplied context (capped at
+// sessionOpTimeout), preferred by scs when the store provides it.
+func (s *SessionStore) CommitCtx(ctx context.Context, token string, b []byte, expiry time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceCommitSession(tx, zz.CommitSessionParams{
@@ -109,11 +122,20 @@ func (s *SessionStore) Commit(token string, b []byte, expiry time.Time) error {
 
 // Delete removes token from the session table.
 func (s *SessionStore) Delete(token string) error {
+	return s.DeleteCtx(context.Background(), token)
+}
+
+// DeleteCtx is Delete with a caller-supplied context (capped at
+// sessionOpTimeout), preferred by scs when the store provides it.
+func (s *SessionStore) DeleteCtx(ctx context.Context, token string) error {
 	if token == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceDeleteSessionByToken(tx, token)
