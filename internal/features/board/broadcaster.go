@@ -59,11 +59,17 @@ type ScopeSubscription struct {
 
 // State returns the scope's latest released sequence and generation.
 func (s *ScopeSubscription) State() (seq, gen uint64) {
+	if s == nil || s.b == nil {
+		return 0, 0
+	}
 	return s.b.ScopeState(s.scope)
 }
 
 // WaitAfterGen blocks until this scope's generation exceeds afterGen or ctx ends.
 func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, gen uint64, err error) {
+	if s == nil || s.b == nil {
+		return 0, 0, ErrBroadcasterClosed
+	}
 	return s.b.WaitAfterScopeGen(ctx, s.scope, afterGen)
 }
 
