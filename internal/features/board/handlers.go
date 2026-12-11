@@ -312,7 +312,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
 
-	sigs, err := h.readCommandInput(r, isDatastar)
+	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
 		respondPayloadReadError(w, err)
 		return
@@ -363,7 +363,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	isDatastar := isDatastarRequest(r)
 	id := chi.URLParam(r, "id")
 
-	sigs, err := h.readCommandInput(r, isDatastar)
+	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
 		respondPayloadReadError(w, err)
 		return
@@ -563,7 +563,7 @@ func (h *Handlers) mutateItem(
 	isDatastar := isDatastarRequest(r)
 	id := chi.URLParam(r, "id")
 
-	sigs, err := h.readCommandInput(r, isDatastar)
+	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
 		respondPayloadReadError(w, err)
 		return
@@ -765,7 +765,8 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	}
 }
 
-func (h *Handlers) readCommandInput(r *http.Request, isDatastar bool) (commandSignals, error) {
+func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDatastar bool) (commandSignals, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var sigs commandSignals
 	if isDatastar && strings.Contains(r.Header.Get("Content-Type"), "application/json") {
 		if err := datastar.ReadSignals(r, &sigs); err != nil {
