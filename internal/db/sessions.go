@@ -89,6 +89,13 @@ func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool,
 		return err
 	})
 	if err != nil {
+		// Normalize cancellation: a step interrupted by ctx expiry surfaces
+		// as a wrapped SQLite interrupt error; callers checking
+		// errors.Is(err, context.Canceled/DeadlineExceeded) should see the
+		// context error itself when the context is done.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		return nil, false, err
 	}
 	if len(rows) == 0 {
@@ -111,13 +118,19 @@ func (s *SessionStore) CommitCtx(ctx context.Context, token string, b []byte, ex
 		return err
 	}
 
-	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
+	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceCommitSession(tx, zz.CommitSessionParams{
 			Token:          token,
 			Data:           b,
 			ExpiryUnixNano: expiry.UnixNano(),
 		})
 	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
 }
 
 // Delete removes token from the session table.
@@ -137,9 +150,15 @@ func (s *SessionStore) DeleteCtx(ctx context.Context, token string) error {
 		return err
 	}
 
-	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
+	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceDeleteSessionByToken(tx, token)
 	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
 }
 
 // All returns all active, unexpired sessions keyed by token.

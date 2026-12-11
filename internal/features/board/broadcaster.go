@@ -242,6 +242,12 @@ func (b *Broadcaster) Seed(seq uint64) {
 	}
 	b.rev++
 	if def, ok := b.scopes[DefaultScope]; ok && seq > def.seq {
+		// Stop any pending coalesce timer before releasing: leaving it
+		// armed would let it fire later, see dirty=false, and return
+		// without clearing s.timer — the next publish would then mistake
+		// the expired timer for a scheduled trailing release and never
+		// wake waiters for the final update.
+		stopScopeTimerLocked(def)
 		b.releaseScopeLocked(def, seq, time.Now())
 	}
 	if advanced {

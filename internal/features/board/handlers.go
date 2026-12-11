@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"uuid"
@@ -88,32 +89,48 @@ type Handlers struct {
 	patchesSent        atomic.Uint64
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
-	// sessionLookupInFlight caps background session revalidation goroutines
-	// at one per Handlers; overlapping calls fail open (see
-	// sessionStillAuthenticated).
-	sessionLookupInFlight atomic.Bool
+	// sessionLookup tracks the single in-flight background session
+	// revalidation (see sessionStillAuthenticated). It is keyed by token:
+	// streams presenting different tokens never share a result.
+	sessionLookupMu sync.Mutex
+	sessionLookup   *sessionLookup
+}
+
+// sessionLookup is one in-flight session revalidation: done is closed
+// after valid is set, so waiters may read valid after <-done.
+type sessionLookup struct {
+	token string
+	done  chan struct{}
+	valid bool
 }
 
 // NewHandlers constructs board Handlers.
 func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger, isDev bool, bootID string) *Handlers {
-	cachedEnc, _ := httpencode.NewEncoders(httpencode.EncoderOptions{
+	lg := cmp.Or(log, slog.Default())
+	cachedEnc, cachedErr := httpencode.NewEncoders(httpencode.EncoderOptions{
 		BrotliQuality: 5,
 		BrotliWindow:  17,
 		ZstdLevel:     zstd.SpeedDefault,
 		ZstdWindow:    17,
 		GzipLevel:     gzip.DefaultCompression,
 	})
-	liveEnc, _ := httpencode.NewEncoders(httpencode.EncoderOptions{
+	if cachedErr != nil {
+		lg.Error("init cached encoders failed; falling back to identity encoding", slog.Any("error", cachedErr))
+	}
+	liveEnc, liveErr := httpencode.NewEncoders(httpencode.EncoderOptions{
 		BrotliQuality: 3,
 		BrotliWindow:  17,
 		ZstdLevel:     zstd.SpeedFastest,
 		ZstdWindow:    17,
 		GzipLevel:     gzip.DefaultCompression,
 	})
+	if liveErr != nil {
+		lg.Error("init live encoders failed; falling back to identity encoding", slog.Any("error", liveErr))
+	}
 	return &Handlers{
 		service:            service,
 		session:            session,
-		log:                cmp.Or(log, slog.Default()),
+		log:                lg,
 		isDev:              isDev,
 		bootID:             bootID,
 		keepalive:          defaultSSEKeepalive,
@@ -610,47 +627,69 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // Store errors are treated as "still authenticated" so a transient failure
 // does not kill live streams; the next patch revalidates again.
 //
-// The lookup runs on a goroutine with a bounded, session-data-free context
-// that propagates ctx cancellation (the session store's FindCtx honors it
-// for pool checkout): the caller abandons the wait when ctx ends (e.g.
-// stream shutdown), so patches and heartbeats never block on the lookup.
-// An already-executing SQLite step cannot be interrupted by ctx (toolbelt
-// does not wire ctx into sqlite3_interrupt), but it is a point query
-// bounded by the store's busy_timeout, and at most one lookup goroutine
-// is ever in flight — concurrent revalidations fail open until it lands.
-// The buffered result channel ensures the goroutine can always send and
-// exit instead of leaking.
+// At most one lookup runs at a time, but it is keyed by token: concurrent
+// streams sharing a token share its result, while a stream with a
+// different token waits for the in-flight lookup to finish and then runs
+// its own — another stream's result is never accepted as proof for this
+// token. If ctx ends while waiting (stream shutdown or disconnect), the
+// caller abandons the wait and reports false so no further frame is sent
+// on a stream that is going away.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
-	if !h.sessionLookupInFlight.CompareAndSwap(false, true) {
-		return true
-	}
-	resultCh := make(chan bool, 1)
-	go func() {
-		defer h.sessionLookupInFlight.Store(false)
-		// Derive the lookup context from Background, NOT from ctx: the
-		// stream context carries connect-time session data, and scs Load
-		// returns that snapshot unchanged without querying the store when
-		// the context already has session data — revocation in another
-		// request would never be observed. Cancellation from ctx is
-		// propagated explicitly instead.
-		loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		stop := context.AfterFunc(ctx, cancel)
-		defer stop()
-		freshCtx, err := h.session.Load(loadCtx, token)
-		if err != nil {
-			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
-			resultCh <- true
-			return
+	for {
+		h.sessionLookupMu.Lock()
+		lk := h.sessionLookup
+		if lk == nil {
+			lk = &sessionLookup{token: token, done: make(chan struct{})}
+			h.sessionLookup = lk
+			h.sessionLookupMu.Unlock()
+			go h.runSessionLookup(ctx, lk)
+		} else {
+			h.sessionLookupMu.Unlock()
 		}
-		resultCh <- h.session.Exists(freshCtx, auth.SessionUserIDKey)
-	}()
-	select {
-	case valid := <-resultCh:
-		return valid
-	case <-ctx.Done():
-		return true
+		select {
+		case <-lk.done:
+			if lk.token == token {
+				return lk.valid
+			}
+			// Another token's lookup finished; loop to start our own.
+			continue
+		case <-ctx.Done():
+			return false
+		}
 	}
+}
+
+// runSessionLookup executes one session revalidation for lk and publishes
+// the result by closing lk.done. The lookup context is bounded and derived
+// from Background, NOT from the caller's ctx: the stream context carries
+// connect-time session data, and scs Load returns that snapshot unchanged
+// without querying the store when the context already has session data —
+// revocation in another request would never be observed. Cancellation from
+// the launching stream's context is propagated explicitly instead. An
+// already-executing SQLite step cannot be interrupted by ctx (toolbelt
+// does not wire ctx into sqlite3_interrupt), but it is a point query
+// bounded by the store's busy_timeout.
+func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
+	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+
+	valid := true
+	freshCtx, err := h.session.Load(loadCtx, lk.token)
+	if err != nil {
+		h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+	} else {
+		valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
+	}
+
+	lk.valid = valid
+	h.sessionLookupMu.Lock()
+	if h.sessionLookup == lk {
+		h.sessionLookup = nil
+	}
+	h.sessionLookupMu.Unlock()
+	close(lk.done)
 }
 
 func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {

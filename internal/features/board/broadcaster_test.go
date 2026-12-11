@@ -373,6 +373,49 @@ func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
 	}
 }
 
+// Regression: Seed must stop a pending coalesce timer before releasing.
+// Otherwise the timer later fires, sees dirty=false, and returns without
+// clearing s.timer; the next publish then mistakes the expired timer for a
+// scheduled trailing release and the final update never wakes waiters.
+func TestBroadcasterSeedStopsPendingCoalesceTimer(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0, board.WithCoalesceWindow(200*time.Millisecond))
+	defer b.Close()
+
+	sub := b.Subscribe(board.DefaultScope)
+	defer sub.Close()
+
+	b.Publish(1) // immediate release (idle gap), gen 1
+	_, genAfterFirst := sub.State()
+	b.Publish(2) // coalesced: dirty, timer armed for ~200ms
+
+	// Let the timer arm sit outstanding, then seed-release seq 2 before it
+	// fires. The fix stops the timer here.
+	time.Sleep(100 * time.Millisecond)
+	b.Seed(2)
+	_, genSeeded := sub.State()
+	if genSeeded != genAfterFirst+1 {
+		t.Fatalf("generation after Seed(2) = %d, want %d", genSeeded, genAfterFirst+1)
+	}
+
+	// Let the original timer fire (it must not strand a stale handle),
+	// then publish seq 3 inside the window since the seed release. With
+	// the timer stopped, this schedules a fresh trailing release.
+	time.Sleep(150 * time.Millisecond)
+	b.Publish(3)
+
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelWait()
+	seq, gen, err := sub.WaitAfterGen(waitCtx, genSeeded)
+	if err != nil {
+		t.Fatalf("wait after Seed+Publish(3): %v", err)
+	}
+	if seq != 3 || gen != genSeeded+1 {
+		t.Fatalf("trailing release = (seq=%d, gen=%d), want (3, %d)", seq, gen, genSeeded+1)
+	}
+}
+
 func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := board.NewBroadcaster(0)

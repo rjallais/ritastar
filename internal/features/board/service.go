@@ -143,10 +143,12 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		}
 		s.reactor = nil
 	}
-	// Reopen publishing: every Start bumps the broadcaster epoch and render
-	// revision, so projections committed after a previous Close notify SSE
-	// streams again and pre-restart renders are never served. Subscriptions
-	// from before the Close stay closed via their stale epoch.
+	// Reopen publishing: every Start advances the render revision so
+	// pre-restart renders are never served, and a Start after Close also
+	// bumps the broadcaster epoch so projections committed afterwards
+	// notify SSE streams again. Subscriptions from before a Close stay
+	// closed via their stale epoch; subscriptions across a plain restart
+	// (no Close) survive it.
 	s.hub.Reopen()
 	if forceReplay {
 		s.hub.BeginReplay()
