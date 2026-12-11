@@ -99,12 +99,46 @@ func TestItemAggregateLifecycle(t *testing.T) {
 func TestIsValidItemID(t *testing.T) {
 	t.Parallel()
 
-	for _, invalid := range []string{"", "a.b", "a*b", "a>b", "a b", "bad\nid"} {
+	for _, invalid := range []string{
+		"", "a.b", "a*b", "a>b", "a b", "bad\nid",
+		"a/b", `a\b`, "a\x00b", "a\x1fb", "a b", "café", "\xff\xfe",
+	} {
 		if IsValidItemID(invalid) {
 			t.Fatalf("expected %q to be invalid item ID", invalid)
 		}
 	}
-	if !IsValidItemID("550e8400-e29b-41d4-a716-446655440000") {
-		t.Fatalf("expected UUID item ID to be valid")
+	for _, valid := range []string{"550e8400-e29b-41d4-a716-446655440000", "item-1", "ABC_123-x"} {
+		if !IsValidItemID(valid) {
+			t.Fatalf("expected %q to be a valid item ID", valid)
+		}
+	}
+}
+
+func TestItemAggregateEvolveUsesEntityID(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	agg := &ItemAggregate{}
+
+	// The entity is authoritative: a mismatched payload ID must not
+	// re-target the aggregate to a different item.
+	ev := &rita.Event{
+		Entity: "item.item-1",
+		Data:   &ItemCreated{ID: "different-id", Title: "Built", CreatedBy: "alice"},
+	}
+	if err := agg.Evolve(ctx, ev); err != nil {
+		t.Fatalf("Evolve: %v", err)
+	}
+	if agg.ID != "item-1" {
+		t.Fatalf("aggregate ID = %q, want entity-derived %q", agg.ID, "item-1")
+	}
+
+	// A created event on a malformed entity cannot be folded safely.
+	bad := &rita.Event{
+		Entity: "bogus",
+		Data:   &ItemCreated{ID: "item-1", Title: "Built", CreatedBy: "alice"},
+	}
+	if err := agg.Evolve(ctx, bad); !errors.Is(err, rita.ErrUnprocessable) {
+		t.Fatalf("Evolve(malformed entity) err = %v, want ErrUnprocessable", err)
 	}
 }

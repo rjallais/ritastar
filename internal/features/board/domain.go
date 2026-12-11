@@ -103,11 +103,26 @@ func ParseEntityID(entity string) (string, bool) {
 }
 
 // IsValidItemID reports whether id satisfies Rita's single-token entity ID constraint.
+// IDs are server-generated UUIDs, so restrict them to a conservative ASCII
+// token charset: anything else (invalid UTF-8 such as %FF-decoded URL
+// bytes, control characters, path separators, multi-byte runes) risks
+// being silently mangled by downstream subject/filter encoders, which
+// would look up a different item than the caller asked for.
 func IsValidItemID(id string) bool {
-	// Reject invalid UTF-8 (e.g. %FF-decoded URL bytes): downstream
-	// encoders (JetStream consumer filters) would silently replace such
-	// bytes with U+FFFD, looking up a different item than the caller asked for.
-	return id != "" && utf8.ValidString(id) && !strings.ContainsAny(id, ".*> \t\r\n\f\v")
+	if id == "" {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if c == '-' || c == '_' ||
+			('0' <= c && c <= '9') ||
+			('a' <= c && c <= 'z') ||
+			('A' <= c && c <= 'Z') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // NormalizeTitle trims surrounding whitespace and validates title invariants.
@@ -146,7 +161,15 @@ type ItemAggregate struct {
 func (a *ItemAggregate) Evolve(_ context.Context, e *rita.Event) error {
 	switch ev := e.Data.(type) {
 	case *ItemCreated:
-		a.ID = ev.ID
+		// The entity is authoritative for aggregate identity (the projector
+		// derives item IDs from it the same way); never trust the payload
+		// ID, which a corrupt or migrated event could point at a different
+		// item than the stream it was appended to.
+		id, ok := ParseEntityID(e.Entity)
+		if !ok {
+			return fmt.Errorf("%w: invalid entity %q", rita.ErrUnprocessable, e.Entity)
+		}
+		a.ID = id
 		a.Title = ev.Title
 		a.Completed = false
 		a.Exists = true
