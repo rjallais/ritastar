@@ -35,6 +35,7 @@ type BroadcasterStats struct {
 
 type scopeState struct {
 	seq         uint64
+	pendingSeq  uint64
 	gen         uint64
 	changed     chan struct{}
 	dirty       bool
@@ -137,10 +138,36 @@ func (b *Broadcaster) Stats() BroadcasterStats {
 // are tracked until Close is called.
 func (b *Broadcaster) Subscribe(scope string) *ScopeSubscription {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return &ScopeSubscription{}
+	}
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
 	return &ScopeSubscription{b: b, scope: scope}
+}
+
+// Seed initializes the broadcaster's sequence and revision from a startup checkpoint
+// without incrementing the projected-event counter used by Replayed().
+func (b *Broadcaster) Seed(seq uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	if seq > b.seq {
+		b.seq = seq
+	}
+	b.rev++
+	if def, ok := b.scopes[DefaultScope]; ok {
+		if seq > def.seq {
+			def.seq = seq
+		}
+		if seq > def.pendingSeq {
+			def.pendingSeq = seq
+		}
+	}
 }
 
 // Revision returns a monotonic counter advancing on every committed projection,
@@ -367,13 +394,13 @@ func (b *Broadcaster) releaseSubscription(scope string) {
 }
 
 func (b *Broadcaster) notifyScopeLocked(scope string, s *scopeState, seq uint64, now time.Time) {
-	if seq > s.seq {
-		s.seq = seq
+	if seq > s.pendingSeq {
+		s.pendingSeq = seq
 	}
 
 	if b.coalesceWindow <= 0 || s.lastRelease.IsZero() || now.Sub(s.lastRelease) >= b.coalesceWindow {
 		stopScopeTimerLocked(s)
-		b.releaseScopeLocked(s, s.seq, now)
+		b.releaseScopeLocked(s, s.pendingSeq, now)
 		return
 	}
 
@@ -401,11 +428,14 @@ func (b *Broadcaster) flushScope(scope string, target *scopeState, epoch uint64)
 		return
 	}
 	s.timer = nil
-	b.releaseScopeLocked(s, s.seq, time.Now())
+	b.releaseScopeLocked(s, s.pendingSeq, time.Now())
 }
 
 func (b *Broadcaster) releaseScopeLocked(s *scopeState, seq uint64, now time.Time) {
-	s.seq = seq
+	if seq > s.seq {
+		s.seq = seq
+	}
+	s.pendingSeq = s.seq
 	s.dirty = false
 	s.lastRelease = now
 	s.gen++

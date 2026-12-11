@@ -326,7 +326,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 	}
 
 	if checkpoint > 0 {
-		s.hub.Publish(checkpoint)
+		s.hub.Seed(checkpoint)
 	}
 
 	reactor, err := s.es.CreateOrUpdateReactor(ctx, rita.ReactorConfig{

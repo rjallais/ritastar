@@ -33,10 +33,14 @@ type renderedBoard struct {
 	Seq    uint64
 }
 
+func (r renderedBoard) cachedBytes() int { return len(r.HTML) }
+
 type renderedGuestPage struct {
 	body []byte
 	etag string
 }
+
+func (r renderedGuestPage) cachedBytes() int { return len(r.body) }
 
 func renderBoardRegion(ctx context.Context, view pages.BoardView) (renderedBoard, error) {
 	buf := httpencode.AcquireBuffer()
@@ -160,6 +164,13 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 		}
 		c.mu.Unlock()
 		return zero, false, e.err
+	}
+	if sized, ok := any(e.val).(interface{ cachedBytes() int }); ok && sized.cachedBytes() > maxCachedPageBytes {
+		c.mu.Lock()
+		if cur, ok := c.m[key]; ok && cur == e {
+			delete(c.m, key)
+		}
+		c.mu.Unlock()
 	}
 
 	return e.val, false, nil
