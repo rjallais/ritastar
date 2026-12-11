@@ -606,16 +606,24 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // Store errors are treated as "still authenticated" so a transient failure
 // does not kill live streams; the next patch revalidates again.
 //
-// The lookup runs on a goroutine with a bounded context derived from ctx
-// (the session store's FindCtx honors it): the caller abandons the wait
-// when ctx ends (e.g. stream shutdown) while the goroutine finishes
-// promptly on its deadline; the buffered result channel ensures it can
-// always send and exit instead of leaking.
+// The lookup runs on a goroutine with a bounded, session-data-free context
+// that propagates ctx cancellation (the session store's FindCtx honors
+// it): the caller abandons the wait when ctx ends (e.g. stream shutdown)
+// while the goroutine finishes promptly on its deadline; the buffered
+// result channel ensures it can always send and exit instead of leaking.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
 	resultCh := make(chan bool, 1)
 	go func() {
-		loadCtx, cancel := context.WithTimeout(ctx, time.Second)
+		// Derive the lookup context from Background, NOT from ctx: the
+		// stream context carries connect-time session data, and scs Load
+		// returns that snapshot unchanged without querying the store when
+		// the context already has session data — revocation in another
+		// request would never be observed. Cancellation from ctx is
+		// propagated explicitly instead.
+		loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
+		stop := context.AfterFunc(ctx, cancel)
+		defer stop()
 		freshCtx, err := h.session.Load(loadCtx, token)
 		if err != nil {
 			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
