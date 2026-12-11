@@ -41,33 +41,28 @@ type IndexProps struct {
 }
 
 type formSignals struct {
-	Title           string            `json:"title"`
-	Actor           string            `json:"actor"`
-	Error           string            `json:"_error"`
-	BoardError      string            `json:"_boardError"`
-	StatusNotice    string            `json:"_statusNotice"`
-	EditingID       string            `json:"_editingId"`
-	RenameError     string            `json:"_renameError"`
-	StreamState     string            `json:"_streamState"`
-	CreatePending   bool              `json:"_createPending"`
-	ReplayPending   bool              `json:"_replayPending"`
-	ConfirmReplay   bool              `json:"_confirmReplay"`
-	ConfirmDeleteID string            `json:"_confirmDeleteId"`
-	PendingItems    map[string]string `json:"_pendingItems"`
+	Title         string `json:"title"`
+	Actor         string `json:"actor"`
+	Error         string `json:"_error"`
+	BoardError    string `json:"_boardError"`
+	StatusNotice  string `json:"_statusNotice"`
+	EditingID     string `json:"_editingId"`
+	RenameError   string `json:"_renameError"`
+	StreamState   string `json:"_streamState"`
+	ConfirmReplay bool   `json:"_confirmReplay"`
 }
 
 func initialSignalsJSON(props IndexProps) string {
 	raw, err := json.Marshal(formSignals{
-		Title:        props.FormTitle,
-		Actor:        props.Actor,
-		Error:        props.TitleError,
-		EditingID:    props.Board.RenameItemID,
-		RenameError:  props.Board.RenameError,
-		StreamState:  "connecting",
-		PendingItems: map[string]string{},
+		Title:       props.FormTitle,
+		Actor:       props.Actor,
+		Error:       props.TitleError,
+		EditingID:   props.Board.RenameItemID,
+		RenameError: props.Board.RenameError,
+		StreamState: "connecting",
 	})
 	if err != nil {
-		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_streamState":"connecting","_createPending":false,"_replayPending":false,"_confirmReplay":false,"_confirmDeleteId":"","_pendingItems":{}}`
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_streamState":"connecting","_confirmReplay":false}`
 	}
 	return string(raw)
 }
@@ -109,7 +104,7 @@ templ Index(props IndexProps) {
 	@layouts.Base(props.Meta) {
 		<div
 			data-signals={ initialSignalsJSON(props) }
-			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if (t === 'started') $_streamState = 'live'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') $_createPending = false; if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { $_replayPending = false; $_confirmReplay = false; } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } const itemId = d.el.dataset?.itemId; if (itemId && $_pendingItems[itemId]) { const act = $_pendingItems[itemId]; if (t === 'finished' || t === 'error' || t === 'retries-failed') { $_pendingItems[itemId] = ''; if ($_confirmDeleteId === itemId) $_confirmDeleteId = ''; } if (t === 'finished') $_statusNotice = act === 'delete' ? 'Item deleted.' : 'Item updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
+			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if (t === 'started') $_streamState = 'live'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') $_confirmReplay = false; if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id === 'items-list') { if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
 		>
 			<p class="ui-sr-only" role="status" aria-live="polite" data-text="$_statusNotice"></p>
 			<section class="hero" aria-labelledby="page-heading">
@@ -152,7 +147,8 @@ templ Index(props IndexProps) {
 							class="command-form"
 							method="post"
 							action="/board/items"
-							data-on:submit__prevent="if (!$_createPending) { $_createPending = true; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
+							data-indicator:_create-pending
+							data-on:submit__prevent="if (!$_createPending) { $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
 							data-on:datastar-fetch="if (evt.detail?.el === el && evt.detail.type === 'finished' && $_error === '' && $title === '') { const a = el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const t = el.elements.namedItem('title'); if (t) t.defaultValue = ''; el.reset(); }"
 							novalidate
 						>
@@ -190,6 +186,7 @@ templ Index(props IndexProps) {
 											maxlength="120"
 											value={ props.FormTitle }
 											data-bind:title
+											data-attr:readonly="$_createPending"
 											autocomplete="off"
 											placeholder="e.g. Project JetStream events into SQLite"
 											if props.TitleError != "" {
@@ -292,7 +289,7 @@ templ BoardRegion(board BoardView) {
 							class="ui-list ui-transparent ui-bordered item-list"
 							data-on:click="const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row) row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }"
 							data-on:keydown="if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete')) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }"
-							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } row.classList.add('item-row--pending'); if (act === 'delete') row.classList.add('item-row--deleting'); const btn = form.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_pendingItems[id] = act; $_boardError = ''; if (act === 'rename') { $_renameError = ''; const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', retry: 'never'}); } else { @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); }"
+							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } row.classList.add('item-row--pending'); if (act === 'delete') row.classList.add('item-row--deleting'); const btn = form.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_boardError = ''; if (act === 'rename') { $_renameError = ''; const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', retry: 'never'}); } else { @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); }"
 						>
 							for _, item := range board.Items {
 								<li
@@ -468,8 +465,9 @@ templ BoardRegion(board BoardView) {
 								id="replay-form"
 								method="post"
 								action="/board/replay"
+								data-indicator:_replay-pending
 								data-on:keydown="if (evt.key === 'Escape' && $_confirmReplay) { $_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); }"
-								data-on:submit__prevent="if (!$_confirmReplay) { $_confirmReplay = true; requestAnimationFrame(() => document.getElementById('replay-confirm')?.focus()); return; } if (!$_replayPending) { $_replayPending = true; $_boardError = ''; @post('/board/replay', {filterSignals: {include: /^$/}, retry: 'never'}) }"
+								data-on:submit__prevent="if (!$_confirmReplay) { $_confirmReplay = true; requestAnimationFrame(() => document.getElementById('replay-confirm')?.focus()); return; } if (!$_replayPending) { $_boardError = ''; @post('/board/replay', {filterSignals: {include: /^$/}, retry: 'never'}) }"
 							>
 								<button
 									id="replay-trigger"

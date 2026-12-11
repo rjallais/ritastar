@@ -286,6 +286,8 @@ func (b *Broadcaster) Reset() {
 	now := time.Now()
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
+		s.seq = 0
+		s.pendingSeq = 0
 		b.releaseScopeLocked(s, 0, now)
 	}
 	close(b.projected)
