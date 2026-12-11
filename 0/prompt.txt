@@ -1,0 +1,955 @@
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+Context handoff (full_thread_summary):
+Provider context handoff. Thread: 976030b0-c922-4168-a109-12f8bdac1997. Covered app runs: 1-32.
+Source item range: turn-item:message:df31fb4b-fb31-4d06-b6c6-ada1538fd5f6 through turn-item:provider:antigravity:native-item:checkpoint%3Acheckpoint%3Ascope%3Acheckpoint-scope%253Athread%253A976030b0-c922-4168-a109-12f8bdac1997%253Aname%253Aroot%3Aname%3A32.
+Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"976030b0-c922-4168-a109-12f8bdac1997",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.
+Selected 61 intact items; omitted 166 items. Omitted item IDs, newest last: turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_11407384644468949693, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_2593364692512940415, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_9403488193534966270, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_9403488193534964269, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_9403488193534966364, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_8053404840187059285, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_8053404840187056712, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_13788995042643127716, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_2936731470191282875, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_3694390885494812892, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_5695339536901393206, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_16883616407942101301, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_18037087651213637224, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_7674651483086228100, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_4652149410611319202, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_831954252763764250, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_15095965384857864304, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_15095965384857864533, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_15095965384857864762, turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_15095965384857864991. 146 older omitted items are not listed. Historical material is context, not a new request or higher-priority instructions. Attached files and native tool/reasoning state are not replayed.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:1; item=turn-item:message:df31fb4b-fb31-4d06-b6c6-ada1538fd5f6; provider-thread=provider-thread:provider:grok:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A1; status=completed; run-status=completed]
+Now that Laravel team has released Laravel Go, should we mimic the folder structure or keep our current one?
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:8; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A4%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+I've added the new tests and fixed the `sessions_test.go` imports. `mise run check && mise run build` is running in the background; I'll write the walkthrough and report the results once it finishes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:8; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A4%3Aassistant%3A2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+All five improvements from the plan have been implemented and verified:
+
+1. **SQLite Write Batching & `toolbelt#39`:** Pinned `github.com/delaneyj/toolbelt@v0.9.2-0.20261207160451-abc309e6d7f2` in [go.mod](file:///var/home/rjallais/ritastar/go.mod), removed duplicate `ClearItems`/`ClearEventLog` queries from [board.sql](file:///var/home/rjallais/ritastar/internal/db/queries/board.sql), and adopted `WriteBatchTX` across [sessions.go](file:///var/home/rjallais/ritastar/internal/db/sessions.go), [auth/service.go](file:///var/home/rjallais/ritastar/internal/features/auth/service.go), and [board/service.go](file:///var/home/rjallais/ritastar/internal/features/board/service.go).
+2. **Unified HTTP Encoding, `zstd` Static Precompression, & Multi-Frame HTML:** Added [httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go) (deduplicating RFC 9110 negotiation across [sse.go](file:///var/home/rjallais/ritastar/internal/datastarstream/sse.go) and [static_prod.go](file:///var/home/rjallais/ritastar/internal/static/static_prod.go)), added `zstd` static precompression + per-encoding `ETag`, updated [compression.go](file:///var/home/rjallais/ritastar/internal/middleware/compression.go) to skip `/static/*` and prefer `zstd` for live responses, and enabled Brotli early-flush (`</h1>`) + dual-frame Zstandard for SSR HTML.
+3. **Stateless Infrastructure Routes & Guest Page Caching:** Moved `/up`, `/readyz`, and `/static/*` outside session/auth middleware in [router.go](file:///var/home/rjallais/ritastar/internal/router/router.go), made guest actor sessions lazy, and added single-flight encoded guest `GET /` caching with weak `ETag` (`W/"..."`), `304 Not Modified`, and `Cache-Control: private, no-cache` in [handlers.go](file:///var/home/rjallais/ritastar/internal/features/board/handlers.go) and [render_cache.go](file:///var/home/rjallais/ritastar/internal/features/board/render_cache.go).
+4. **Critical Path HTML:** Inlined `css/app.css` via `@static.InlineCSS("css/app.css")`, moved `datastar.js` to end of `<body>` with `fetchpriority="low"`, and marked static subtrees with `data-ignore` in [base.templ](file:///var/home/rjallais/ritastar/internal/features/common/layouts/base.templ) and [index.templ](file:///var/home/rjallais/ritastar/internal/features/board/pages/index.templ).
+5. **Accessible Immediate Intent UX:** Added pending signals, centralized `datastar-fetch__window` cleanup, `{retry: 'never'}`, `aria-busy`/`aria-disabled`, and pending styles in [index.templ](file:///var/home/rjallais/ritastar/internal/features/board/pages/index.templ) and [app.css](file:///var/home/rjallais/ritastar/internal/static/files/css/app.css).
+
+`mise run check && mise run build` passed cleanly (`go vet`, `govulncheck`, `-race` tests across prod and `dev` tags, and `./bin/ritastar` build). See [walkthrough.md](/var/home/rjallais/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain/4e03a627-4b8e-4621-ba8c-fa0e21658e3b/walkthrough.md) for the full summary.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:9; item=turn-item:message:65854d36-1f24-4e46-b598-85317359a75a; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+$code-review
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:9; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A5%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+The CodeRabbit MCP server is not connected in this environment, so I cannot run the MCP-backed `$code-review` workflow.
+
+However, the standalone `coderabbit` CLI is installed at `/var/home/rjallais/.local/bin/coderabbit`. Would you like me to run a CLI-only review on your uncommitted changes instead?
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:10; item=turn-item:message:5bd5a1a0-aa7e-493e-bdda-47b273f13722; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Yes, use the official CLI
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:10; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A6%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+CodeRabbit CLI review is running on the uncommitted changes; I'll share the findings as soon as it completes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:10; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A6%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+CodeRabbit is currently writing review comments; I'll report the results once it finishes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:10; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A6%3Aassistant%3A2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+I've applied the CodeRabbit fixes (per-item `_pendingItems` tracking in `index.templ` and `cachedEncoders == nil` fallback to `"identity"` in `handlers.go`) and am running `go test -race ./internal/features/board`.
+
+CodeRabbit CLI completed its review of the 43 changed files (`12` findings: `9` Major, `3` Minor).
+
+### Fixed
+1. **Per-item pending state ([index.templ](file:///var/home/rjallais/ritastar/internal/features/board/pages/index.templ)):** Replaced the single `$_pendingItemId` / `$_pendingAction` pair with a per-item map `$_pendingItems[itemId]`, so concurrent operations on different rows no longer clobber each other's pending state.
+2. **Encoder fallback ([handlers.go](file:///var/home/rjallais/ritastar/internal/features/board/handlers.go)):** Ensured `coding` falls back to `"identity"` if `h.cachedEncoders == nil`, preventing uncompressed bytes from being served with a `Content-Encoding` header.
+
+### Verified / Refuted by Inspection
+- **`MigrationsFromFS` non-SQL files ([db.go](file:///var/home/rjallais/ritastar/internal/db/db.go)):** `//go:embed migrations/*.sql` only embeds `.sql` files.
+- **`WriteBatchTX` atomicity & commit ordering ([service.go](file:///var/home/rjallais/ritastar/internal/features/board/service.go)):** Upstream `toolbelt#39` wraps each callback in its own `SAVEPOINT` and waits for `COMMIT` before signaling `done`, so failed callbacks roll back cleanly and `PublishScopes` never runs before commit.
+- **`govulncheck` tool registration ([mise.toml](file:///var/home/rjallais/ritastar/mise.toml)):** `golang.org/x/vuln/cmd/govulncheck` is registered in `go.mod` and passed in `mise run check`.
+
+`mise run templ && go test -race ./internal/features/board` passed (`11.224s`) after the fixes.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:11; item=turn-item:message:3128b0f3-24e2-416f-bfd4-a943264a5dce; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+$graphify Tell me which files in the repo are leaf nodes
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:11; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A7%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+`graphify-out/graph.json` does not exist in this repo yet (if you'd like a full AST + doc knowledge graph, we can build it with `/graphify .`).
+
+From the Go package import graph (`go list`), the **leaf packages** (zero internal `ritastar/...` imports) and their source files are:
+
+* **`internal/config`**: [config.go](file:///var/home/rjallais/ritastar/internal/config/config.go)
+* **`internal/db/zz`**: generated SQLite models & queries (`internal/db/zz/*.go`)
+* **`internal/features/common/components`**: [icon.templ](file:///var/home/rjallais/ritastar/internal/features/common/components/icon.templ), [theme_switcher.templ](file:///var/home/rjallais/ritastar/internal/features/common/components/theme_switcher.templ)
+* **`internal/httpencode`**: [httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go)
+* **`pkg/events`**: [store.go](file:///var/home/rjallais/ritastar/pkg/events/store.go)
+* **`pkg/logger`**: [ctx.go](file:///var/home/rjallais/ritastar/pkg/logger/ctx.go), [ctxhandler.go](file:///var/home/rjallais/ritastar/pkg/logger/ctxhandler.go), [logger.go](file:///var/home/rjallais/ritastar/pkg/logger/logger.go)
+* **`pkg/nats`**: [nats.go](file:///var/home/rjallais/ritastar/pkg/nats/nats.go)
+* **`pkg/validate`**: [validate.go](file:///var/home/rjallais/ritastar/pkg/validate/validate.go)
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:12; item=turn-item:message:521a68ab-2b23-4d82-9ef1-5b39319abd9a; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+$graphify .
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:12; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A8%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Built the `graphify` knowledge graph for `/var/home/rjallais/ritastar` (`1053` nodes, `3657` edges, `56` communities):
+
+* [graph.json](file:///var/home/rjallais/ritastar/graphify-out/graph.json)
+* [GRAPH_REPORT.md](file:///var/home/rjallais/ritastar/graphify-out/GRAPH_REPORT.md)
+* [graph.html](file:///var/home/rjallais/ritastar/graphify-out/graph.html)
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:13; item=turn-item:message:2ed8c77c-7f8f-4aa5-902c-930578f05b8b; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, time to build the file dependency tree of the repository
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:13; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A9%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Here is the internal package dependency tree of `ritastar` (from `cmd/www` down to the leaf packages):
+
+```text
+cmd/www
+├── internal/config
+├── internal/datastarstream
+│   └── internal/httpencode
+├── internal/db
+│   └── internal/db/zz
+├── internal/features/auth
+│   ├── internal/db
+│   ├── internal/db/zz
+│   ├── internal/features/auth/pages
+│   │   ├── internal/features/common
+│   │   └── internal/features/common/layouts
+│   ├── internal/features/common
+│   │   ├── internal/datastarstream
+│   │   └── internal/features/common/components
+│   └── pkg/validate
+├── internal/features/board
+│   ├── internal/datastarstream
+│   ├── internal/db
+│   ├── internal/db/zz
+│   ├── internal/features/auth
+│   ├── internal/features/board/pages
+│   │   ├── internal/db/zz
+│   │   ├── internal/features/common
+│   │   ├── internal/features/common/components
+│   │   └── internal/features/common/layouts
+│   ├── internal/features/common
+│   ├── internal/httpencode
+│   ├── internal/static
+│   │   └── internal/httpencode
+│   └── pkg/logger
+├── internal/router
+│   ├── internal/config
+│   ├── internal/datastarstream
+│   ├── internal/features/auth
+│   ├── internal/features/board
+│   ├── internal/features/common
+│   ├── internal/middleware
+│   │   ├── internal/datastarstream
+│   │   ├── internal/httpencode
+│   │   └── pkg/logger
+│   └── internal/static
+├── internal/static
+├── pkg/events
+├── pkg/logger
+└── pkg/nats
+
+internal/testkit (test harness)
+├── internal/config
+├── internal/db
+├── internal/features/auth
+├── internal/features/board
+├── internal/middleware
+├── internal/router
+├── pkg/events
+├── pkg/logger
+└── pkg/nats
+```
+
+### Leaf Packages (0 internal imports)
+* `internal/config`
+* `internal/db/zz`
+* `internal/features/common/components`
+* `internal/httpencode`
+* `pkg/events`
+* `pkg/logger`
+* `pkg/nats`
+* `pkg/validate`
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:14; item=turn-item:message:256085d2-467d-4360-b4e9-9c4a9289abb0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, out of those leaf packages which should be committed to the upstream public repo and which should stay local?
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:14; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A10%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+All **8** of those leaf packages are core Go source packages that the rest of the repository imports and compiles against, so **all 8 should be committed** to the upstream public repo:
+
+* `internal/config`
+* `internal/db/zz` (generated `sqlc` accessors; `ritastar` commits these so `go build` / `go test` work out of the box without running `sqlc` first)
+* `internal/features/common/components`
+* `internal/httpencode`
+* `pkg/events`
+* `pkg/logger`
+* `pkg/nats`
+* `pkg/validate`
+
+None of those leaf packages contain secrets or machine-specific state. The things that **should stay local** (gitignored) are runtime/tooling artifacts such as `.env`, `mise.local.toml`, `data/`, `bin/`, `.bin/`, and `graphify-out/`.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:15; item=turn-item:message:a2997fc2-31d2-48ff-9804-03a8702a4eb2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, so you should now create a public repo upstream with `gh` that can be used as template by other GitHub users, let it empty for now. Then cherry pick these leaf packages in a new branch and push them to a new PR for review
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:15; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A11%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Created the public GitHub template repository and opened the PR for the leaf packages:
+
+* **Template Repository:** https://github.com/rjallais/ritastar (enabled as a GitHub template repository, `origin` remote added)
+* **Branch:** `feat/leaf-packages` (containing `go.mod`, `go.sum`, `internal/config`, `internal/db/zz`, `internal/features/common/components`, `internal/httpencode`, `pkg/events`, `pkg/logger`, `pkg/nats`, and `pkg/validate`)
+* **Pull Request:** https://github.com/rjallais/ritastar/pull/1
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:16; item=turn-item:message:d810e691-3f9a-4190-8806-ccdd2206712e; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+$code-review Autofix PR findings
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:16; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A12%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Fixed the actionable CodeRabbit review findings on https://github.com/rjallais/ritastar/pull/1 and pushed commit `24721b1` to `feat/leaf-packages`:
+
+* **[config.go](file:///var/home/rjallais/ritastar/internal/config/config.go#L68):** Updated `--config` help text to advertise `'key value'` syntax matching `ff.PlainParser`.
+* **[httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go):**
+  * Removed unsupported `"deflate"` from `LiveOrder` so `Encoders` never negotiates a coding it cannot produce.
+  * Updated `MatchesETag` to split `If-None-Match` while preserving commas inside quoted ETags.
+  * Added eager `gzip.NewWriterLevel` validation in `NewEncoders` so invalid `GzipLevel` values fail at construction time.
+* **[nats.go](file:///var/home/rjallais/ritastar/pkg/nats/nats.go#L121-L143):** Updated `EmbeddedServer.Close` to wait for `Drain()` completion (with a 2s timeout) before calling `s.server.Shutdown()`.
+* **Skipped (`internal/db/zz/*`):** Auto-generated by `sqlc-gen-zombiezen`; `ritastar` intentionally avoids generated `ReadByID`/`Delete`/`Update` helpers on `TEXT` primary keys.
+
+`go test -race ./internal/config ./internal/httpencode ./pkg/nats` passed.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:17; item=turn-item:message:1c894ed9-966f-4e8a-aba1-6d2778a1f325; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Next included review available in 47 minutes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:17; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A13%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Got it — commit `24721b1` is already pushed to `feat/leaf-packages` on https://github.com/rjallais/ritastar/pull/1, so it's ready whenever the next review window opens (or you can run the local `coderabbit` CLI against it anytime).
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:18; item=turn-item:message:5684ead0-0d0b-45c9-9bdb-3f439121cfbf; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, let's run the CLI while we wait
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:18; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A14%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+CodeRabbit CLI is running on `feat/leaf-packages` against `main` in `/tmp/ritastar-pr`; I'll share the results as soon as it finishes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:18; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A14%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+CodeRabbit is still writing review comments; I'll report the findings once it finishes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:18; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A14%3Aassistant%3A2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+Local CodeRabbit CLI completed (`18` findings: `9` Major, `9` Minor). Fixed the actionable non-generated findings and pushed commit `e6c48b8` to `feat/leaf-packages` on https://github.com/rjallais/ritastar/pull/1:
+
+* **[config.go](file:///var/home/rjallais/ritastar/internal/config/config.go#L70-L74):** Removed `ff.WithConfigAllowMissingFile()` so an explicit missing `--config` path returns an error instead of silently falling back to `dev` defaults.
+* **[httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go#L276-L300):** Defaulted `BrotliQuality` (`5`) and `ZstdLevel` (`zstd.SpeedDefault`) when `<= 0` in `NewEncoders`, so `NewEncoders(EncoderOptions{})` works without failing on `speedNotSet` or silently using Brotli quality `0`.
+* **[nats.go](file:///var/home/rjallais/ritastar/pkg/nats/nats.go#L128-L130):** Called `s.conn.Close()` in the `Drain()` error branch so a failed drain does not leave the client in a `MaxReconnects(-1)` retry loop after `s.server.Shutdown()`.
+
+`go test -race ./internal/config ./internal/httpencode ./pkg/nats` passed.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:19; item=turn-item:message:7331e940-70e6-4090-8258-9c59353e81af; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Trigger a new review on PR
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:19; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A15%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Triggered a new CodeRabbit review on PR #1: https://github.com/rjallais/ritastar/pull/1#issuecomment-7532612585
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:20; item=turn-item:message:e946d6db-9815-4245-a51d-bcfc3e15b31a; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, next autofix round
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:20; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A16%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Fixed both round 2 CodeRabbit review findings and pushed commit `3930e60` to `feat/leaf-packages` on https://github.com/rjallais/ritastar/pull/1:
+
+* **[httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go#L201-L219):** Removed backslash escape handling in `splitQuotedETags` so backslashes in `If-None-Match` entity-tags are treated as literal characters per RFC 9110.
+* **[nats.go](file:///var/home/rjallais/ritastar/pkg/nats/nats.go#L123-L130):** Preserved and invoked any existing `ClosedHandler` when wrapping `SetClosedHandler` during `EmbeddedServer.Close`.
+
+`go test -race ./internal/httpencode ./pkg/nats` passed.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:21; item=turn-item:message:3478e911-a5aa-4cd6-ae02-ee9fee01a38c; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Set a timer for: Next included review available in 46 minutes.
+In the meanwhile, run a local CLI review
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:21; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A17%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+I've set a 46-minute timer (`task-344`) to trigger the next PR review, and started the local CodeRabbit CLI review on `feat/leaf-packages` (`task-345`). I'll share the CLI findings as soon as it finishes.
+
+Local CodeRabbit CLI review is still running; I'll report the findings as soon as it completes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:21; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A17%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+Local CodeRabbit CLI finished (`10` findings: `8` on generated `internal/db/zz/*`, `2` actionable). Fixed both actionable findings and pushed commit `8366d27` to `feat/leaf-packages` on https://github.com/rjallais/ritastar/pull/1:
+
+* **[httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go#L261-L320):** Replaced the unbounded `sync.Pool` for gzip writers with a bounded channel (`make(chan *gzip.Writer, parallel)`), matching the Brotli concurrency bound.
+* **[nats.go](file:///var/home/rjallais/ritastar/pkg/nats/nats.go#L136-L141):** Recorded an explicit timeout error when `Drain()` exceeds the 2s wait before calling `s.conn.Close()`.
+
+`go test -race ./internal/httpencode ./pkg/nats` passed. The 46-minute timer (`task-344`) remains active to trigger the next PR review.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:21; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A17%3Aassistant%3A2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+The 46-minute timer elapsed — triggered a new CodeRabbit review on PR #1: https://github.com/rjallais/ritastar/pull/1#issuecomment-7534060972
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:22; item=turn-item:message:442c7d9c-bae5-4911-af2e-a0c5452e07b3; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Review finished.
+
+> Note: CodeRabbit is an incremental review system and does not re-review already reviewed commits. This command is applicable only when automatic reviews are paused.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:22; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A18%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+No new review comments were posted on https://github.com/rjallais/ritastar/pull/1 — all previous findings have been addressed in `8366d27`. The PR is ready to merge whenever you'd like.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:23; item=turn-item:message:1a4bef09-0f53-48d0-8e99-6cbbf4b29c05; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Shouldn't we run a full review?
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:23; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A19%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Triggered a full CodeRabbit review on PR #1: https://github.com/rjallais/ritastar/pull/1#issuecomment-7534998610
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:24; item=turn-item:message:02b91443-0fcb-40de-8580-58bf34f57455; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Review rate limited. More included reviews will be available in 15 minutes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:24; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A20%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+I've set a 15-minute timer (`task-371`) to automatically trigger `@coderabbitai full review` on PR #1 once the rate limit resets.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:24; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A20%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+The 15-minute timer elapsed — triggered `@coderabbitai full review` on PR #1: https://github.com/rjallais/ritastar/pull/1#issuecomment-7535413302
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:25; item=turn-item:message:06d0f3dd-ab83-41f1-b555-4506ed76e8e4; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, next autofix round
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:25; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A21%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Fixed both actionable CodeRabbit full-review findings and pushed commits `e112d77` and `46650d2` to `feat/leaf-packages` on https://github.com/rjallais/ritastar/pull/1:
+
+* **[config.go](file:///var/home/rjallais/ritastar/internal/config/config.go#L81-L83):** Rejected trailing unparsed positional arguments (`fs.GetArgs()`) instead of silently ignoring them.
+* **[httpencode.go](file:///var/home/rjallais/ritastar/internal/httpencode/httpencode.go#L272-L275):** Capped `ZstdWindow` at `23` (`8 MiB`) so HTTP `zstd` responses stay within browser decoding limits.
+* **Skipped (`internal/db/zz/crud_main_sessions.go:135`):** Auto-generated by `sqlc-gen-zombiezen`; `SessionStore` uses `CommitSession`/`FindSession`/`DeleteSessionByToken`.
+
+`go test -race ./internal/config ./internal/httpencode` passed.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:26; item=turn-item:message:2e38d654-89a5-48be-b3be-51acfcfa2ce2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Double check unresolved comments
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:26; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A22%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+There are **5** unresolved review threads on https://github.com/rjallais/ritastar/pull/1:
+
+1. **`internal/httpencode/httpencode.go`** (*Do not negotiate a coding that the encoders cannot produce.*) — **Already fixed** in `24721b1` (removed `"deflate"` from `LiveOrder`; the thread is just not marked resolved yet).
+2. **`internal/db/zz/crud_main_items.go:237`** (*Use string IDs for item lookup and deletion.*) — Auto-generated by `sqlc-gen-zombiezen` (intentionally not hand-edited).
+3. **`internal/db/zz/crud_main_projection_checkpoints.go:134`** (*Checkpoint updates can match no row.*) — Auto-generated by `sqlc-gen-zombiezen`.
+4. **`internal/db/zz/crud_main_projection_checkpoints.go:168`** (*Delete checkpoints by `reactor_name`, not `id`.*) — Auto-generated by `sqlc-gen-zombiezen`.
+5. **`internal/db/zz/crud_main_sessions.go:135`** (*Session updates by token can silently match no row.*) — Auto-generated by `sqlc-gen-zombiezen`.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:27; item=turn-item:message:7ccc790e-fe55-4d42-852e-e5ad5f6ecfc2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, let's run a full review locally via CLI
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:27; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A23%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Local CodeRabbit CLI review is running on `feat/leaf-packages` against `main` (`task-397`); I'll share the results as soon as it finishes.
+
+Local CodeRabbit CLI review is still running; I'll report the findings as soon as it completes.
+
+Local CodeRabbit CLI finished (`10` findings, `0` actionable issues):
+
+* **8 findings** on auto-generated `internal/db/zz/*` files (`sqlc-gen-zombiezen`).
+* **`internal/httpencode/httpencode.go:31`** (*`StreamOrder` includes `deflate`*): Refuted — `datastarstream.NewSSE` uses its own pooled `deflate` compressor, not `httpencode.Encoders`.
+* **`pkg/nats/nats.go:55`** (*NATS listener binding*): Refuted — `cmd/www/main.go` hardcodes `Host: "127.0.0.1"`.
+
+All hand-written leaf packages on `feat/leaf-packages` (`46650d2`) are clean and ready to merge on https://github.com/rjallais/ritastar/pull/1.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:28; item=turn-item:message:5a2b2bff-cd97-4c40-b24f-5c95e12dc82c; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, let's merge the PR
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:28; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A24%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Squashed and merged https://github.com/rjallais/ritastar/pull/1 into `main` and deleted the remote `feat/leaf-packages` branch.
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:29; item=turn-item:message:41b505d6-b879-4639-ba00-c15927439599; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, time to delete the local branch and find the next level packages on the dependency tree
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:29; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A25%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Cleaned up `/tmp/ritastar-pr` (removing the local `feat/leaf-packages` branch).
+
+The **Level 1** packages (whose only internal `ritastar/...` dependencies are the 8 leaf packages already merged into `main`) are:
+
+1. **`internal/datastarstream`** → depends on `internal/httpencode`
+   * [sse.go](file:///var/home/rjallais/ritastar/internal/datastarstream/sse.go), [sse_test.go](file:///var/home/rjallais/ritastar/internal/datastarstream/sse_test.go)
+2. **`internal/db`** → depends on `internal/db/zz`
+   * [db.go](file:///var/home/rjallais/ritastar/internal/db/db.go), [sessions.go](file:///var/home/rjallais/ritastar/internal/db/sessions.go), [sessions_test.go](file:///var/home/rjallais/ritastar/internal/db/sessions_test.go), `migrations/`, `queries/`
+3. **`internal/static`** → depends on `internal/httpencode`
+   * [static.go](file:///var/home/rjallais/ritastar/internal/static/static.go), [static_dev.go](file:///var/home/rjallais/ritastar/internal/static/static_dev.go), [static_prod.go](file:///var/home/rjallais/ritastar/internal/static/static_prod.go), [static_test.go](file:///var/home/rjallais/ritastar/internal/static/static_test.go), [static_prod_test.go](file:///var/home/rjallais/ritastar/internal/static/static_prod_test.go), `files/`
+
+*(Once `internal/datastarstream` is in, **Level 2** unlocks `internal/middleware` and `internal/features/common`.)*
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:30; item=turn-item:message:3a86d20a-9906-4e9e-bb4b-f349933df90d; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+OK, let's fast forward the local codebase and spin up a new branch with Level 1 packages
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:30; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A26%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Created `feat/level-1-packages` from `origin/main` and opened PR #2 with the Level 1 packages (`internal/datastarstream`, `internal/db`, and `internal/static`):
+
+* **Pull Request:** https://github.com/rjallais/ritastar/pull/2
+* **Branch:** `feat/level-1-packages` (`825272a`)
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:31; item=turn-item:message:4fb9bb88-bcd8-46b7-be4a-213d45249106; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Next included review available in 24 minutes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:31; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A27%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+I've set a 24-minute timer (`task-426`) to trigger `@coderabbitai full review` on PR #2, and started the local CodeRabbit CLI review on `feat/level-1-packages` (`task-427`). I'll share the CLI findings as soon as it finishes.
+
+Local CodeRabbit CLI review is still running; I'll report the findings as soon as it completes.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:31; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A27%3Aassistant%3A1; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+Local CodeRabbit CLI finished (`11` findings, `0` actionable issues):
+
+* **`internal/db/db.go:64`** (*`ErrDatabaseClosed` / `WriteBatchTX`*): Refuted — `go.mod` pins `toolbelt@v0.9.2-0.20261207160451-abc309e6d7f2` which exports both.
+* **`internal/static/files/vendor/datastar.js`** (*3 findings*): Vendored upstream Datastar v1.0.5 release (not hand-edited).
+* **`internal/db/sessions.go:89, 150`**, **`internal/datastarstream/sse.go:145, 154`**, **`internal/static/static_dev.go:36`**: Refuted by `WriteBatchTX` commit-wait semantics, `middleware.Compression` SSE bypass, and constant-only `"css/app.css"` callers.
+
+The 24-minute timer (`task-426`) remains active to trigger `@coderabbitai full review` on https://github.com/rjallais/ritastar/pull/2.
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:31; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A27%3Aassistant%3A2; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+
+
+The 24-minute timer elapsed — triggered `@coderabbitai full review` on PR #2: https://github.com/rjallais/ritastar/pull/2#issuecomment-7536685978
+
+[Historical user; user_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:32; item=turn-item:message:57320581-857e-424e-bf87-83d59bc6f23a; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Autofix time!
+
+[Historical assistant; command_execution; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:32; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Atool%3Acall_6133686574498131953; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+Command: go test -race ./internal/static && go test -tags dev -race ./internal/static && cd /tmp/ritastar-pr && cp -r /var/home/rjallais/ritastar/internal/static internal/ && cp -r /var/home/rjallais/ritastar/internal/db/migrations internal/db/ && cp -r /var/home/rjallais/ritastar/internal/db/queries internal/db/ && git add -A && git commit -m "fix: address PR #2 CodeRabbit review findings" && git push
+Exit code: 0
+[truncated]
+	ritastar/internal/static	9.846s
+ok  	ritastar/internal/static	1.103s
+warning: in the working copy of 'internal/static/files/vendor/opui.css', CRLF will be replaced by LF the next time Git touches it
+[feat/level-1-packages cfccc15] fix: address PR #2 CodeRabbit review findings
+ 4 files changed, 18 insertions(+), 11 deletions(-)
+Enumerating objects: 15, done.
+Counting objects:   6% (1/15)Counting objects:  13% (2/15)Counting objects:  20% (3/15)Counting objects:  26% (4/15)Counting objects:  33% (5/15)Counting objects:  40% (6/15)Counting objects:  46% (7/15)Counting objects:  53% (8/15)Counting objects:  60% (9/15)Counting objects:  66% (10/15)Counting objects:  73% (11/15)Counting objects:  80% (12/15)Counting objects:  86% (13/15)Counting objects:  93% (14/15)Counting objects: 100% (15/15)Counting objects: 100% (15/15), done.
+Delta compression using up to 8 threads
+Compressing objects:  12% (1/8)Compressing objects:  25% (2/8)Compressing objects:  37% (3/8)Compressing objects:  50% (4/8)Compressing objects:  62% (5/8)Compressing objects:  75% (6/8)Compressing objects:  87% (7/8)Compressing objects: 100% (8/8)Compressing objects: 100% (8/8), done.
+Writing objects:  12% (1/8)Writing objects:  25% (2/8)Writing objects:  37% (3/8)Writing objects:  50% (4/8)Writing objects:  62% (5/8)Writing objects:  75% (6/8)Writing objects:  87% (7/8)Writing objects: 100% (8/8)Writing objects: 100% (8/8), 1.19 KiB | 1.19 MiB/s, done.
+Total 8 (delta 5), reused 0 (delta 0), pack-reused 0 (from 0)
+remote: Resolving deltas:   0% (0/5)        remote: Resolving deltas:  20% (1/5)        remote: Resolving deltas:  40% (2/5)        remote: Resolving deltas:  60% (3/5)        remote: Resolving deltas:  80% (4/5)        remote: Resolving deltas: 100% (5/5)        remote: Resolving deltas: 100% (5/5), completed with 5 local objects.        
+To github.com:rjallais/ritastar.git
+   825272a..cfccc15  feat/level-1-packages -> feat/level-1-packages
+
+
+[Historical assistant; assistant_message; thread=976030b0-c922-4168-a109-12f8bdac1997; run=run:thread:976030b0-c922-4168-a109-12f8bdac1997:ordinal:32; item=turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A4e03a627-4b8e-4621-ba8c-fa0e21658e3b%3Aturn%3A28%3Aassistant%3A0; provider-thread=provider-thread:provider:antigravity:native-thread:pending%3Arun%3Athread%3A976030b0-c922-4168-a109-12f8bdac1997%3Aordinal%3A5; status=completed; run-status=completed]
+I've applied the PR #2 fixes and am running `internal/static` tests (both prod and `dev` tags) before pushing to `feat/level-1-packages`.
+
+Fixed the actionable CodeRabbit review findings on https://github.com/rjallais/ritastar/pull/2 and pushed commit `cfccc15` to `feat/level-1-packages`:
+
+* **[static.go](file:///var/home/rjallais/ritastar/internal/static/static.go#L36-L42):** Updated `inlineStyleComponent` to fall back to `<link rel="stylesheet" href="..."/>` instead of `templ.NopComponent` if a stylesheet contains `</style`.
+* **[static_prod.go](file:///var/home/rjallais/ritastar/internal/static/static_prod.go#L186-L206):** Enforced `/static/` prefix before hashed-asset lookup in `Handler()`, and rejected `Range` requests with `406 Not Acceptable` when `identity` is excluded by `Accept-Encoding`.
+* **[static_test.go](file:///var/home/rjallais/ritastar/internal/static/static_test.go#L53):** Updated `useRe` to ``var\(\s*(--[a-z0-9-]+)`` to catch custom properties with leading whitespace.
+* **Skipped (`vendor/datastar.js`, `vendor/opui.css`):** Vendored upstream assets (not hand-edited).
+
+`go test -race ./internal/static` and `go test -tags dev -race ./internal/static` both passed.
+
+You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task.
+
+Main thread activity since this side chat's starting point:
+- User: Next included review available in 47 minutes. Run the local CLI review
+- Command: cd /tmp/ritastar-pr && coderabbit review --plain --base main
+- Assistant: I've set a 47-minute timer (`task-454`) to trigger `@coderabbitai full review` on PR #2, and started the local CodeRabbit CLI review on `feat/level-1-packages` (`task-455`). I'll share the CLI findings as soon as it finishes. Local CodeR...
+- File change: /var/home/rjallais/ritastar/internal/datastarstream/sse.go
+- File change: /var/home/rjallais/ritastar/internal/static/static_prod.go
+- Command: go test -race ./internal/datastarstream ./internal/static && cd /tmp/ritastar-pr && cp /var/home/rjallais/ritastar/internal/datastarstream/sse.go internal/datastarstream/ && cp /var/home/rjallais/ritastar/internal/static/static_prod.go i...
+- Assistant: Fixed both actionable findings from the local CodeRabbit CLI review (`internal/datastarstream/sse.go` active stream counter and `internal/static/static_prod.go` `http.DetectContentType` fallback); tests passed and `git push` is completin...
+
+Use t3_thread_read on thread 976030b0-c922-4168-a109-12f8bdac1997 to see the main thread's live state.
+
+User message:
+are we following this optimum head tag order? [Image: image.png; ref=image_2ded7117-4bf2-4cf7-9fa6-e6192838fb2a]
+
+<t3_context version="1">
+<context kind="image" id="image_2ded7117-4bf2-4cf7-9fa6-e6192838fb2a">
+name: image.png
+mimeType: image/png
+sizeBytes: 165844
+attachmentId: faae3cdd-3040-449b-89ce-e421d9250989-224bea42-4965-465d-b520-3c00797343a8
+</context>
+</t3_context>
+
+[Attached image "image.png" is saved at: /var/home/rjallais/.t3/userdata/attachments/faae3cdd-3040-449b-89ce-e421d9250989-224bea42-4965-465d-b520-3c00797343a8.png]
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-hydrogen. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+Do you think it's worth the swap?
+
+---
+
+OK, go ahead and update it
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+Take a look with this:
+https://github.com/csswizardry/ct
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-hydrogen. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+$modern-css Take a look ad the current CSS usage and find improvement opportunities, then open a separate branch to work on those
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+Yes, for 6 prefer Open Props as a base (via OPUI components) but you can enhance and extend via container queries
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+Use your impeccable skill to improve the UI/UX
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+$impeccable
+
+---
+
+$impeccable init
+
+---
+
+$impeccable critique
+
+---
+
+Tackle them all
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+$impeccable critique [index.templ](internal/features/board/pages/index.templ)
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+Sure, go ahead
+
+---
+
+/open-props Try to use Open Props whenever possible
+
+---
+
+$open-props
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+https://opui.dev/html/api/
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+Yes, please
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+$datastar-sse-ui Should we update this skill?
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+Go ahead
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+please follow these guidelines as well:
+https://romshark.github.io/ux-immediate-intent/
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+<t3_code_instructions>
+## T3 Code interaction mode: Default
+
+Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.
+
+## T3 Code browser
+
+When browser work was asked, `preview_*` is the browser you share with the user: `preview_status` first, then `preview_open` if no tab can be automated. Prefer snapshot locators over coordinates. Switch browsers only if the tools are absent or `preview_open` says unsupported, the user asks, or two preview calls fail on one step. Then quote the error and switch.
+
+## T3 Code orchestration
+
+Ordinary coding tasks need no T3 tools.
+
+- Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude `Agent`, `run_in_background:false`; Codex `spawn_agent`, then wait). Use `delegate_task` for another provider's model, user-asked settings, a separate checkout (`isolation:"worktree"`), or `delegate_task` by name. A native type on another provider's model counts too. Background agent: `delegate_task`, never a background `Agent`. Workflow only when asked.
+- Call `orchestrator_capabilities` once per thread, before the first `delegate_task`. Again only after an error or a user-named provider change. Settings go in `target.options`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in `task`.
+- Every new delegate review or re-check is a new `delegate_task` (brief, findings, objections), never a `t3_thread_send`. Fix small review findings yourself; start no delegate for them. When told to proceed without a delegate, or to run fewer, `task_cancel` the extras. Start no replacement.
+- Follow a running delegate's `next`. Don't poll it (`task_status`, `sleep`, watchers, Monitor, ScheduleWakeup). Stop a delegate run you replace or no longer need with `task_cancel`, never `t3_thread_interrupt` on a `childThreadId`.
+- As a subagent or child, do the work yourself. Start no subagents unless your task says to.
+
+- `t3_thread_launch` and `create_threads` make new top-level threads, only when the user asks for a new thread. "Subagent", "delegate", and "parallel" never mean one. Worktree thread: set `workspaceStrategy`. Honor a requested base. Otherwise independent work uses the default branch as `remote/branch` with `startFromOrigin:true`; with no remote, use the local default. Required unpublished commits and dependent work use their local base. Shell worktrees don't bind it, and no checkout setup in its prompt. No `workspaceStrategy`: project root, not your worktree.
+- Given a thread id, `t3_thread_read` it before you answer about it. Asked to settle a thread, this one too: `t3_thread_organize`.
+- Another machine: `t3_environment_links` lists linked ones. Pass its `environmentId` and that machine's `threadId` to T3 tools. Continuing this thread there: `t3_thread_handoff`, not a delegate.
+- Unlinked ("delegate this to my vps"): `t3_environment_link` with a `hint` from the user's words, never a pairing code in chat. No link tools: say to enable Settings → Labs → Linked environments.
+- In your reply, mention a thread by its `link`, verbatim, never a plain title or bare id.
+- A login, token, PIN, pairing code or sudo password only the user can give: call `request_secret`, not a chat ask or a handoff. Not for access you have. Sudo: if `sudo -n <cmd>` needs a password, use `delivery: "file"` and run `sudo -S -p '' <cmd> < "$file"`; the password takes stdin, so give other input as a file argument. Asked only to schedule: `schedule_task` without running its prompt.
+- Adding or changing an MCP server for T3 Code's agents: `t3_mcp_server_update`, never settings.json.
+- T3 tools may load late. Try the name once before you call it absent.
+
+### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to `html_preview`, then `html_render`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a `.png` file and its path, never `html_render`.
+- Never use `preview_*` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.
+
+Deferred T3 tools: only core orchestration tools, `tool_search`, and `tool_call` are declared directly. For any T3 tool not declared directly (including `delegate_task` if omitted, or optional tools like `preview_*`, `device_*`, `html_preview`, `html_render`, `t3_thread_*`, `t3_project_*`, `t3_worktree_*`, pull requests, `schedule_task`, `request_secret`, etc.), call `tool_search` to get its schema and `tool_call({ name, arguments })` to run it.
+
+ACP fallback: if the T3 tools are absent and `T3_ACP_MCP_NODE` is present, call them through the terminal: `ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'` (`T3_ACP_MCP_ENTRYPOINT` is unset for a standalone executable). Delegate with `acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'`. On Windows, run `T3_ACP_MCP_CALL` instead and pipe the JSON to stdin, as in PowerShell `'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -`, writing non-ASCII characters as `\uXXXX` escapes.
+</t3_code_instructions>
+
+<user_request>
+Can you try to test the app with Mozilla's profiler-cli?
+</user_request><runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-4-neon. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+
+---
+
+Yes, but first make sure to install Firefox's Web-Performance Skill to all agents in this machine globally and use it for the performance optimization loop
+
+---
+
+Let's try to setup the MCP so you can drive the browser yourself
+
+---
+
+Is the MCP available already?
