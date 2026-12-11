@@ -2,10 +2,14 @@ package board
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
 )
+
+// ErrBroadcasterClosed is returned by unsatisfied broadcaster waits after Close.
+var ErrBroadcasterClosed = errors.New("board broadcaster closed")
 
 // DefaultScope identifies the root board read-model invalidation scope.
 const DefaultScope = ""
@@ -79,6 +83,7 @@ type Broadcaster struct {
 	replayed          uint64
 	suppressBroadcast bool
 	closed            bool
+	closedCh          chan struct{}
 	coalesceWindow    time.Duration
 	projected         chan struct{}
 	scopes            map[string]*scopeState
@@ -92,6 +97,7 @@ type Broadcaster struct {
 func NewBroadcaster(initialSeq uint64, opts ...BroadcasterOption) *Broadcaster {
 	b := &Broadcaster{
 		seq:       initialSeq,
+		closedCh:  make(chan struct{}),
 		projected: make(chan struct{}),
 		scopes: map[string]*scopeState{
 			DefaultScope: {
@@ -116,6 +122,7 @@ func (b *Broadcaster) Close() {
 		return
 	}
 	b.closed = true
+	close(b.closedCh)
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.dirty = false
@@ -302,6 +309,10 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
 	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return 0, 0, ErrBroadcasterClosed
+	}
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
@@ -312,15 +323,21 @@ func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, after
 		curSeq := s.seq
 		curGen := s.gen
 		ch := s.changed
+		closed := b.closed
 		b.mu.Unlock()
 
 		if curGen > afterGen {
 			return curSeq, curGen, nil
 		}
+		if closed {
+			return curSeq, curGen, ErrBroadcasterClosed
+		}
 
 		select {
 		case <-ctx.Done():
 			return curSeq, curGen, ctx.Err()
+		case <-b.closedCh:
+			return curSeq, curGen, ErrBroadcasterClosed
 		case <-ch:
 		}
 	}
@@ -332,15 +349,21 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 		b.mu.Lock()
 		cur := b.seq
 		ch := b.projected
+		closed := b.closed
 		b.mu.Unlock()
 
 		if cur >= targetSeq {
 			return nil
 		}
+		if closed {
+			return ErrBroadcasterClosed
+		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-b.closedCh:
+			return ErrBroadcasterClosed
 		case <-ch:
 		}
 	}
@@ -352,15 +375,21 @@ func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) erro
 		b.mu.Lock()
 		cur := b.replayed
 		ch := b.projected
+		closed := b.closed
 		b.mu.Unlock()
 
 		if cur >= targetCount {
 			return nil
 		}
+		if closed {
+			return ErrBroadcasterClosed
+		}
 
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-b.closedCh:
+			return ErrBroadcasterClosed
 		case <-ch:
 		}
 	}
