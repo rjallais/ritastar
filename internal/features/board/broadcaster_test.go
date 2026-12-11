@@ -256,6 +256,83 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	}
 }
 
+func TestBroadcasterReopenWakesBlockedSubscriptionWait(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	sub := b.Subscribe(board.DefaultScope)
+	defer sub.Close()
+	_, genBefore := sub.State()
+
+	type waitRes struct {
+		err error
+	}
+	resCh := make(chan waitRes, 1)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	go func() {
+		_, _, err := sub.WaitAfterGen(waitCtx, genBefore)
+		resCh <- waitRes{err: err}
+	}()
+
+	// Give the wait a moment to block on the scope channel.
+	time.Sleep(20 * time.Millisecond)
+
+	// Reopen without a preceding Close must still wake the blocked wait so
+	// it can observe the epoch change instead of hanging until ctx ends.
+	b.Reopen()
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, board.ErrBroadcasterClosed) {
+			t.Fatalf("blocked subscription wait after Reopen = %v, want ErrBroadcasterClosed", res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked subscription wait was not woken by Reopen")
+	}
+}
+
+func TestBroadcasterReopenTerminatesBlockedRawScopeWait(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	type waitRes struct {
+		err error
+	}
+	resCh := make(chan waitRes, 1)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelWait()
+	go func() {
+		_, _, err := b.WaitAfterScopeGen(waitCtx, "item.alpha", 0)
+		resCh <- waitRes{err: err}
+	}()
+
+	// Give the raw wait a moment to register its scope reference and block.
+	time.Sleep(20 * time.Millisecond)
+
+	// The reopen resets scope references; a fresh subscribe/release cycle
+	// then deletes the scope the raw wait was watching. The wait must
+	// terminate with ErrBroadcasterClosed at the reopen, not hang on the
+	// removed scope pointer.
+	b.Reopen()
+	fresh := b.Subscribe("item.alpha")
+	fresh.Close()
+	b.PublishScopes(1, "item.alpha")
+
+	select {
+	case res := <-resCh:
+		if !errors.Is(res.err, board.ErrBroadcasterClosed) {
+			t.Fatalf("blocked raw scope wait after Reopen = %v, want ErrBroadcasterClosed", res.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked raw scope wait was not terminated by Reopen")
+	}
+}
+
 func TestBroadcasterCloseStopsPendingTimers(t *testing.T) {
 	t.Parallel()
 

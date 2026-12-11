@@ -371,7 +371,11 @@ func reactorConfig() rita.ReactorConfig {
 
 // createAndBindReactor provisions a fresh reactor handle, reads its pending
 // backlog, and binds the projection handler, retrying transient JetStream
-// failures with a short bounded backoff. Retrying here is the service-owned
+// failures with a short bounded backoff. Discarding a failed attempt's
+// handle is safe: Rita's Bind cleans up fully on failure (bound stays
+// false, handler context cancelled), so no failed attempt leaves a live
+// consumer behind; only the returned handle ever needs Unbind. Retrying
+// here is the service-owned
 // recovery for a provisioning failure that happens after resetReactorCursor
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint

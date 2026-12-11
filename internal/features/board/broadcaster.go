@@ -83,7 +83,7 @@ func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (
 	if s == nil || s.b == nil {
 		return 0, 0, ErrBroadcasterClosed
 	}
-	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, true, s.epoch)
+	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, s.epoch, true)
 }
 
 // Close releases this subscription reference. Safe to call multiple times.
@@ -157,15 +157,18 @@ func (b *Broadcaster) Close() {
 // keep reporting ErrBroadcasterClosed and no longer hold scope references,
 // while new subscriptions work against the reopened broadcaster. The
 // revision always advances so renders cached under pre-restart keys are
-// never served again.
+// never served again. Blocked waits are woken by closing the current
+// closedCh (unless Close already closed it) so they can observe the epoch
+// change instead of hanging until their context expires.
 func (b *Broadcaster) Reopen() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.epoch++
-	if b.closed {
-		b.closed = false
-		b.closedCh = make(chan struct{})
+	if !b.closed {
+		close(b.closedCh)
 	}
+	b.closed = false
+	b.closedCh = make(chan struct{})
 	b.suppressBroadcast = false
 	b.rev++
 	for _, s := range b.scopes {
@@ -382,17 +385,24 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 }
 
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
+// The wait is bound to the broadcaster epoch current when it starts: a
+// Reopen (restart) terminates blocked waits with ErrBroadcasterClosed
+// instead of leaving them watching a scope whose references were reset,
+// so callers should retry against the reopened broadcaster.
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
-	return b.waitAfterScopeGen(ctx, scope, afterGen, false, 0)
+	return b.waitAfterScopeGen(ctx, scope, afterGen, 0, false)
 }
 
-func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, afterGen uint64, useEpoch bool, epoch uint64) (seq, gen uint64, err error) {
+func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, afterGen uint64, boundEpoch uint64, hasBoundEpoch bool) (seq, gen uint64, err error) {
 	b.mu.Lock()
-	if useEpoch && epoch != b.epoch {
+	if hasBoundEpoch && boundEpoch != b.epoch {
 		b.mu.Unlock()
 		return 0, 0, ErrBroadcasterClosed
 	}
-	entryEpoch := b.epoch
+	epoch := boundEpoch
+	if !hasBoundEpoch {
+		epoch = b.epoch
+	}
 	if b.closed {
 		defer b.mu.Unlock()
 		if existing, ok := b.scopes[scope]; ok && existing.gen > afterGen {
@@ -403,7 +413,7 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
-	defer b.releaseSubscription(scope, entryEpoch)
+	defer b.releaseSubscription(scope, epoch)
 
 	for {
 		b.mu.Lock()
@@ -415,7 +425,7 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 		curEpoch := b.epoch
 		b.mu.Unlock()
 
-		if useEpoch && curEpoch != epoch {
+		if curEpoch != epoch {
 			return curSeq, curGen, ErrBroadcasterClosed
 		}
 		if curGen > afterGen {
