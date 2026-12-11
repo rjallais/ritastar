@@ -102,6 +102,9 @@ func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...
 func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
@@ -156,6 +159,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 func (s *Service) Replay(ctx context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	s.readyMu.Lock()
 	s.ready.Store(false)

@@ -318,6 +318,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
 	actor := h.resolveActor(ctx, sigs.Actor)
 	if _, err := h.service.CreateItem(ctx, sigs.Title, actor); err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
@@ -364,6 +369,11 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
 	actor := h.resolveActor(ctx, sigs.Actor)
 	if err := h.service.RenameItem(ctx, id, sigs.Title, actor); err != nil {
 		switch {
