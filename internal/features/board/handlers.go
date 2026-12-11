@@ -523,7 +523,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if waitErr == nil {
 				break
 			}
-			if streamCtx.Err() != nil {
+			if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
 				return
 			}
 			if err := sse.Keepalive(); err != nil {
