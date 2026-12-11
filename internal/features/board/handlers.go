@@ -636,6 +636,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // on a stream that is going away.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
 	for {
+		if ctx.Err() != nil {
+			return false
+		}
 		h.sessionLookupMu.Lock()
 		lk := h.sessionLookup
 		if lk == nil {
@@ -649,6 +652,11 @@ func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) 
 		select {
 		case <-lk.done:
 			if lk.token == token {
+				// Both cases may have become ready together; never
+				// authorize a new frame on a cancelled stream.
+				if ctx.Err() != nil {
+					return false
+				}
 				return lk.valid
 			}
 			// Another token's lookup finished; loop to start our own.
