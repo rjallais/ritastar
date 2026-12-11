@@ -57,10 +57,19 @@ func (s *SessionStore) Close() {
 
 // Find returns the encoded session payload for token when present and unexpired.
 func (s *SessionStore) Find(token string) ([]byte, bool, error) {
+	return s.FindCtx(context.Background(), token)
+}
+
+// FindCtx is Find with a caller-supplied context: the lookup honors ctx
+// cancellation/deadline (capped at sessionOpTimeout) instead of always
+// running against a fresh background timeout. scs.SessionManager prefers
+// this method over Find when the store provides it (see doStoreFind), so
+// LoadAndSave and explicit Load calls become cancellable end to end.
+func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool, error) {
 	if token == "" {
 		return nil, false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
 
 	var rows [][]byte
