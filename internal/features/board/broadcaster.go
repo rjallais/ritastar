@@ -171,10 +171,16 @@ func (b *Broadcaster) Reopen() {
 	b.closedCh = make(chan struct{})
 	b.suppressBroadcast = false
 	b.rev++
-	for _, s := range b.scopes {
+	for scope, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.dirty = false
 		s.refs = 0
+		if scope != DefaultScope {
+			// The owners are epoch-invalidated and their deferred Close is
+			// a no-op in the new epoch, so nothing else can ever remove
+			// these entries (scope names can be client-supplied).
+			delete(b.scopes, scope)
+		}
 	}
 	close(b.projected)
 	b.projected = make(chan struct{})
@@ -445,19 +451,27 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 }
 
 // WaitAtLeast blocks until the projected sequence reaches at least targetSeq or ctx ends.
+// The wait is bound to the epoch current when it starts: a Reopen (restart)
+// terminates an unsatisfied wait with ErrBroadcasterClosed instead of
+// silently resuming it against the new epoch. A wait already satisfied in
+// its starting epoch still succeeds, including after Close.
 func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
+	b.mu.Lock()
+	epoch := b.epoch
+	b.mu.Unlock()
 	for {
 		b.mu.Lock()
 		cur := b.seq
 		ch := b.projected
 		closed := b.closed
 		closedCh := b.closedCh
+		curEpoch := b.epoch
 		b.mu.Unlock()
 
 		if cur >= targetSeq {
 			return nil
 		}
-		if closed {
+		if curEpoch != epoch || closed {
 			return ErrBroadcasterClosed
 		}
 
@@ -471,19 +485,25 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 }
 
 // WaitReplayed blocks until at least targetCount events have been projected since BeginReplay or ctx ends.
+// Like WaitAtLeast, it is bound to its starting epoch; a satisfied wait
+// still succeeds, including after Close.
 func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) error {
+	b.mu.Lock()
+	epoch := b.epoch
+	b.mu.Unlock()
 	for {
 		b.mu.Lock()
 		cur := b.replayed
 		ch := b.projected
 		closed := b.closed
 		closedCh := b.closedCh
+		curEpoch := b.epoch
 		b.mu.Unlock()
 
 		if cur >= targetCount {
 			return nil
 		}
-		if closed {
+		if curEpoch != epoch || closed {
 			return ErrBroadcasterClosed
 		}
 

@@ -2,6 +2,8 @@ package httpencode
 
 import (
 	"compress/gzip"
+	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,7 +68,7 @@ func TestEncodeHTMLRoundTrip(t *testing.T) {
 		"</body></html>")
 
 	t.Run("brotli early flush decodes identically", func(t *testing.T) {
-		out, err := enc.EncodeHTML("br", raw, []byte("</h1>"), 8<<10)
+		out, err := enc.EncodeHTML(t.Context(), "br", raw, []byte("</h1>"), 8<<10)
 		if err != nil {
 			t.Fatalf("EncodeHTML(br): %v", err)
 		}
@@ -77,7 +79,7 @@ func TestEncodeHTMLRoundTrip(t *testing.T) {
 	})
 
 	t.Run("zstd multi-frame decodes identically", func(t *testing.T) {
-		out, err := enc.EncodeHTML("zstd", raw, []byte("</h1>"), 4<<10)
+		out, err := enc.EncodeHTML(t.Context(), "zstd", raw, []byte("</h1>"), 4<<10)
 		if err != nil {
 			t.Fatalf("EncodeHTML(zstd): %v", err)
 		}
@@ -93,7 +95,7 @@ func TestEncodeHTMLRoundTrip(t *testing.T) {
 	})
 
 	t.Run("gzip decodes identically", func(t *testing.T) {
-		out, err := enc.EncodeHTML("gzip", raw, []byte("</h1>"), 8<<10)
+		out, err := enc.EncodeHTML(t.Context(), "gzip", raw, []byte("</h1>"), 8<<10)
 		if err != nil {
 			t.Fatalf("EncodeHTML(gzip): %v", err)
 		}
@@ -107,6 +109,34 @@ func TestEncodeHTMLRoundTrip(t *testing.T) {
 			t.Fatalf("gzip decode mismatch: err=%v", err)
 		}
 	})
+}
+
+func TestEncodeHTMLPoolAcquisitionRespectsContext(t *testing.T) {
+	t.Parallel()
+
+	enc, err := NewEncoders(EncoderOptions{Parallel: 1})
+	if err != nil {
+		t.Fatalf("NewEncoders: %v", err)
+	}
+	t.Cleanup(func() { _ = enc.Close() })
+
+	raw := []byte("<html><body><h1>Board</h1></body></html>")
+
+	// Exhaust each single-writer pool, then prove a cancelled context
+	// fails acquisition immediately instead of blocking past its deadline.
+	brWriter := <-enc.br
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := enc.EncodeHTML(ctx, "br", raw, []byte("</h1>"), 8<<10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EncodeHTML(br) with exhausted pool + cancelled ctx = %v, want context.Canceled", err)
+	}
+	enc.br <- brWriter
+
+	gzWriter := <-enc.gzip
+	if _, err := enc.EncodeHTML(ctx, "gzip", raw, []byte("</h1>"), 8<<10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("EncodeHTML(gzip) with exhausted pool + cancelled ctx = %v, want context.Canceled", err)
+	}
+	enc.gzip <- gzWriter
 }
 
 func TestETagAndWriteEncoded(t *testing.T) {

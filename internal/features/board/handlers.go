@@ -267,7 +267,7 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 		body := bytes.Clone(buf.Bytes())
 		if coding != "identity" {
 			if h.cachedEncoders != nil {
-				encoded, err := h.cachedEncoders.EncodeHTML(coding, body, []byte("</h1>"), 32<<10)
+				encoded, err := h.cachedEncoders.EncodeHTML(readCtx, coding, body, []byte("</h1>"), 32<<10)
 				if err != nil {
 					return renderedGuestPage{}, err
 				}
@@ -483,6 +483,16 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	defer sub.Close()
 
 	access := h.accessForContext(reqCtx)
+	// An authenticated stream must not keep rendering member/admin controls
+	// after its session is destroyed elsewhere (e.g. logout in another
+	// tab). Remember the session token and revalidate it against the store
+	// before each patch; guests and auth-disabled deployments skip this.
+	sessionToken := ""
+	if h.authEnabled && access != boardAccessGuest && h.session != nil {
+		if cookie, err := r.Cookie(h.session.Cookie.Name); err == nil {
+			sessionToken = cookie.Value
+		}
+	}
 	keepalive := cmp.Or(h.keepalive, defaultSSEKeepalive)
 	primedDigest := strings.TrimSpace(r.URL.Query().Get("d"))
 	primedPending := primedDigest != ""
@@ -493,6 +503,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for {
+		if sessionToken != "" && !h.sessionStillAuthenticated(reqCtx, sessionToken) {
+			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+			return
+		}
 		_, scopeGenBefore := sub.State()
 		rev := h.service.Broadcaster().Revision()
 		rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
@@ -541,6 +555,23 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// sessionStillAuthenticated reports whether token still resolves to a stored
+// session carrying an authenticated user. It loads a fresh copy from the
+// store because the stream's request context holds the connect-time snapshot,
+// which cannot observe a later Destroy or RenewToken from another request.
+// Store errors are treated as "still authenticated" so a transient failure
+// does not kill live streams; the next patch revalidates again.
+func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
+	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	freshCtx, err := h.session.Load(loadCtx, token)
+	if err != nil {
+		h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+		return true
+	}
+	return h.session.Exists(freshCtx, auth.SessionUserIDKey)
 }
 
 func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {
@@ -761,7 +792,7 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 			return
 		}
 		if coding != "identity" {
-			if encoded, err := h.liveEncoders.EncodeHTML(coding, buf.Bytes(), []byte("</h1>"), 32<<10); err == nil {
+			if encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10); err == nil {
 				if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
 					h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
 				}
