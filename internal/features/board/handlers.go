@@ -178,7 +178,12 @@ func (h *Handlers) accessForContext(ctx context.Context) boardAccess {
 }
 
 func (h *Handlers) renderBoardForRevision(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, error) {
-	return h.renders.get(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
+	rendered, _, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
+	return rendered, err
+}
+
+func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, bool, error) {
+	return h.renders.getWithHit(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
 		snap, err := h.service.Snapshot(readCtx)
 		if err != nil {
 			return renderedBoard{}, err
@@ -198,9 +203,8 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	before := h.renders.stats()
 	started := time.Now()
-	rendered, err := h.renderBoardForRevision(ctx, rev, access)
+	rendered, hit, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
 	dur := time.Since(started)
 	if err != nil {
 		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
@@ -209,7 +213,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cacheDesc := "miss"
-	if h.renders.stats().Hits > before.Hits {
+	if hit {
 		cacheDesc = "hit"
 	}
 	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
@@ -240,9 +244,8 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 		cssVersion: static.AssetVersion("css/app.css"),
 	}
 
-	before := h.guestPages.stats()
 	started := time.Now()
-	page, err := h.guestPages.get(ctx, key, func(readCtx context.Context) (renderedGuestPage, error) {
+	page, hit, err := h.guestPages.getWithHit(ctx, key, func(readCtx context.Context) (renderedGuestPage, error) {
 		rendered, err := h.renderBoardForRevision(readCtx, rev, boardAccessGuest)
 		if err != nil {
 			return renderedGuestPage{}, err
@@ -285,7 +288,7 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	}
 
 	cacheDesc := "miss"
-	if h.guestPages.stats().Hits > before.Hits {
+	if hit {
 		cacheDesc = "hit"
 	}
 	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))

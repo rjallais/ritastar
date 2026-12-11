@@ -84,12 +84,18 @@ func newFlightCacheWithCap[K comparable, V any](maxEntries int) *flightCache[K, 
 }
 
 func (c *flightCache[K, V]) get(ctx context.Context, key K, fn func(context.Context) (V, error)) (V, error) {
+	val, _, err := c.getWithHit(ctx, key, fn)
+	return val, err
+}
+
+func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(context.Context) (V, error)) (V, bool, error) {
 	var zero V
 	if err := ctx.Err(); err != nil {
-		return zero, err
+		return zero, false, err
 	}
 	if c == nil {
-		return fn(ctx)
+		val, err := fn(ctx)
+		return val, false, err
 	}
 
 	c.mu.Lock()
@@ -102,15 +108,15 @@ func (c *flightCache[K, V]) get(ctx context.Context, key K, fn func(context.Cont
 			select {
 			case <-e.ready:
 			case <-ctx.Done():
-				return zero, ctx.Err()
+				return zero, false, ctx.Err()
 			}
 		}
 		if e.err != nil {
 			c.misses.Add(1)
-			return zero, e.err
+			return zero, false, e.err
 		}
 		c.hits.Add(1)
-		return e.val, nil
+		return e.val, true, nil
 	}
 
 	if len(c.m) >= c.max {
@@ -153,10 +159,10 @@ func (c *flightCache[K, V]) get(ctx context.Context, key K, fn func(context.Cont
 			delete(c.m, key)
 		}
 		c.mu.Unlock()
-		return zero, e.err
+		return zero, false, e.err
 	}
 
-	return e.val, nil
+	return e.val, false, nil
 }
 
 func (c *flightCache[K, V]) stats() RenderCacheStats {
