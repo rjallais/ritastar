@@ -172,7 +172,8 @@ func (b *Broadcaster) Seed(seq uint64) {
 	if b.closed {
 		return
 	}
-	if seq > b.seq {
+	advanced := seq > b.seq
+	if advanced {
 		b.seq = seq
 	}
 	b.rev++
@@ -183,6 +184,10 @@ func (b *Broadcaster) Seed(seq uint64) {
 		if seq > def.pendingSeq {
 			def.pendingSeq = seq
 		}
+	}
+	if advanced {
+		close(b.projected)
+		b.projected = make(chan struct{})
 	}
 }
 

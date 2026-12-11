@@ -223,9 +223,14 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 	}
 	cancelFollower()
 
-	canceledOut := <-followerCanceledCh
-	if !errors.Is(canceledOut.err, context.Canceled) {
-		t.Fatalf("expected canceled follower to receive context.Canceled, got %+v", canceledOut)
+	select {
+	case canceledOut := <-followerCanceledCh:
+		if !errors.Is(canceledOut.err, context.Canceled) {
+			t.Fatalf("expected canceled follower to receive context.Canceled, got %+v", canceledOut)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseLeader)
+		t.Fatal("timed out waiting for canceled follower to exit")
 	}
 
 	close(releaseLeader)
