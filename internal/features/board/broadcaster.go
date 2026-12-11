@@ -75,6 +75,9 @@ func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (
 
 // Close releases this subscription reference. Safe to call multiple times.
 func (s *ScopeSubscription) Close() {
+	if s == nil || s.b == nil {
+		return
+	}
 	s.once.Do(func() {
 		s.b.releaseSubscription(s.scope)
 	})
