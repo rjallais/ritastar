@@ -49,6 +49,7 @@ type formSignals struct {
 	EditingID     string `json:"_editingId"`
 	RenameError   string `json:"_renameError"`
 	RenamePending bool   `json:"_renamePending"`
+	AccessMismatch bool  `json:"_accessMismatch"`
 	StreamState   string `json:"_streamState"`
 	ConfirmReplay bool   `json:"_confirmReplay"`
 }
@@ -63,7 +64,7 @@ func initialSignalsJSON(props IndexProps) string {
 		StreamState: "connecting",
 	})
 	if err != nil {
-		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_renamePending":false,"_streamState":"connecting","_confirmReplay":false}`
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_renamePending":false,"_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false}`
 	}
 	return string(raw)
 }
@@ -94,18 +95,33 @@ func formatEventMeta(ev *zz.EventLogModel) string {
 	return fmt.Sprintf("%s · actor=%s · corr=%s", ev.Entity, ev.Actor, shortCorr)
 }
 
-func streamURL(digest string) string {
-	if digest == "" {
-		return "/board/stream"
+// accessTier mirrors the server-side boardAccess tier for the rendered
+// page so the stream handler can detect when a reconnected stream's tier
+// no longer matches the page shell (create form, signed-in banner).
+func accessTier(props IndexProps) string {
+	switch {
+	case props.Board.CanReplay:
+		return "admin"
+	case props.CanMutate:
+		return "member"
+	default:
+		return "guest"
 	}
-	return "/board/stream?d=" + digest
+}
+
+func streamURL(digest, tier string) string {
+	url := "/board/stream?a=" + tier
+	if digest != "" {
+		url += "&d=" + digest
+	}
+	return url
 }
 
 templ Index(props IndexProps) {
 	@layouts.Base(props.Meta) {
 		<div
 			data-signals={ initialSignalsJSON(props) }
-			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id === 'items-list') { if (t === 'finished' || t === 'error' || t === 'retries-failed') $_renamePending = false; if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
+			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id === 'items-list') { if (t === 'error' || t === 'retries-failed') $_renamePending = false; if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
 		>
 			<p class="ui-sr-only" role="status" aria-live="polite" data-text="$_statusNotice"></p>
 			<section class="hero" aria-labelledby="page-heading">
@@ -245,7 +261,7 @@ templ Index(props IndexProps) {
 				</div>
 			</div>
 
-			<div id="board-stream-host" data-init={ fmt.Sprintf("@get('%s', {retry: 'always', retryInterval: 500, retryMaxCount: 999, retryScaler: 1.5, retryMaxWait: 5000, filterSignals: {include: /^$/}})", streamURL(props.BoardDigest)) }>
+			<div id="board-stream-host" data-init={ fmt.Sprintf("@get('%s', {retry: 'always', retryInterval: 500, retryMaxCount: 999, retryScaler: 1.5, retryMaxWait: 5000, filterSignals: {include: /^$/}})", streamURL(props.BoardDigest, accessTier(props))) }>
 				if props.BoardHTML != "" {
 					@templ.Raw(props.BoardHTML)
 				} else {

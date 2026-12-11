@@ -223,6 +223,10 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	b := board.NewBroadcaster(0)
 	sub := b.Subscribe(board.DefaultScope)
 	_, genBefore := sub.State()
+	alpha := b.Subscribe("item.alpha")
+	if got := b.Stats().ActiveScopes; got != 2 {
+		t.Fatalf("ActiveScopes before Close = %d, want 2 (default + alpha)", got)
+	}
 
 	b.Close()
 	if _, _, err := sub.WaitAfterGen(t.Context(), genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
@@ -231,6 +235,13 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 
 	b.Reopen()
 	defer b.Close()
+
+	// Non-default scopes owned by pre-close subscriptions are removed by
+	// the reopen instead of leaking in the map.
+	if got := b.Stats().ActiveScopes; got != 1 {
+		t.Fatalf("ActiveScopes after Reopen = %d, want 1 (default only)", got)
+	}
+	alpha.Close()
 
 	// The pre-close subscription stays closed in the new epoch.
 	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
@@ -257,7 +268,7 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	}
 }
 
-func TestBroadcasterReopenWakesBlockedSubscriptionWait(t *testing.T) {
+func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := board.NewBroadcaster(0)
 		defer b.Close()
@@ -266,53 +277,122 @@ func TestBroadcasterReopenWakesBlockedSubscriptionWait(t *testing.T) {
 		defer sub.Close()
 		_, genBefore := sub.State()
 
-		resCh := make(chan error, 1)
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		resCh := make(chan waitRes, 1)
 		go func() {
-			_, _, err := sub.WaitAfterGen(context.Background(), genBefore)
-			resCh <- err
+			seq, gen, err := sub.WaitAfterGen(context.Background(), genBefore)
+			resCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 
 		// Wait until the waiter is durably blocked, so the reopen below
-		// exercises the wakeup path rather than the entry epoch check. A
-		// reopen without a preceding Close must still wake the blocked
-		// wait so it can observe the epoch change.
+		// cannot be masked by the entry epoch check. A reopen while the
+		// broadcaster is already open keeps the epoch: the live wait
+		// survives the restart and wakes on the next publish.
 		synctest.Wait()
 		b.Reopen()
+		synctest.Wait()
+		select {
+		case res := <-resCh:
+			t.Fatalf("blocked subscription wait ended at open Reopen: %+v", res)
+		default:
+		}
 
-		if err := <-resCh; !errors.Is(err, board.ErrBroadcasterClosed) {
-			t.Fatalf("blocked subscription wait after Reopen = %v, want ErrBroadcasterClosed", err)
+		b.Publish(1)
+		res := <-resCh
+		if res.err != nil || res.seq != 1 || res.gen != genBefore+1 {
+			t.Fatalf("subscription wait after open Reopen + Publish = (%d, %d, %v), want (1, %d, nil)", res.seq, res.gen, res.err, genBefore+1)
 		}
 	})
 }
 
-func TestBroadcasterReopenTerminatesBlockedRawScopeWait(t *testing.T) {
+func TestBroadcasterReopenWithoutCloseKeepsRawScopeWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		resCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
+			resCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+
+		// Wait until the raw wait has registered its scope reference and
+		// blocked; a plain sleep could let scheduling reorder the steps.
+		synctest.Wait()
+
+		// An open reopen keeps the epoch and scope references, so even a
+		// fresh subscribe/release cycle cannot orphan the raw wait: the
+		// next publish to the scope still wakes it.
+		b.Reopen()
+		fresh := b.Subscribe("item.alpha")
+		fresh.Close()
+		b.PublishScopes(1, "item.alpha")
+
+		res := <-resCh
+		if res.err != nil || res.seq != 1 || res.gen != 1 {
+			t.Fatalf("raw scope wait after open Reopen = (%d, %d, %v), want (1, 1, nil)", res.seq, res.gen, res.err)
+		}
+	})
+}
+
+func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	sub := b.Subscribe(board.DefaultScope)
+	defer sub.Close()
+	seqBefore, genBefore := sub.State()
+	if seqBefore != 0 || genBefore != 0 {
+		t.Fatalf("initial State = (%d, %d), want (0, 0)", seqBefore, genBefore)
+	}
+
+	b.Seed(5)
+	if seq, gen := sub.State(); seq != 5 || gen != genBefore+1 {
+		t.Fatalf("State after Seed(5) = (%d, %d), want (5, %d)", seq, gen, genBefore+1)
+	}
+	// The seeded release satisfies a waiter on the previous generation.
+	if seq, gen, err := sub.WaitAfterGen(t.Context(), genBefore); err != nil || seq != 5 || gen != genBefore+1 {
+		t.Fatalf("WaitAfterGen after Seed = (%d, %d, %v), want (5, %d, nil)", seq, gen, err, genBefore+1)
+	}
+
+	// Seeding the same sequence again is not a new release.
+	b.Seed(5)
+	if _, gen := sub.State(); gen != genBefore+1 {
+		t.Fatalf("generation after repeated Seed(5) = %d, want unchanged %d", gen, genBefore+1)
+	}
+}
+
+func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := board.NewBroadcaster(0)
 		defer b.Close()
 
 		resCh := make(chan error, 1)
 		go func() {
-			_, _, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
-			resCh <- err
+			resCh <- b.WaitAtLeast(context.Background(), 5)
 		}()
-
-		// Wait until the raw wait has registered its scope reference and
-		// blocked; a plain sleep could let Reopen run first and bind the
-		// wait to the new epoch instead.
 		synctest.Wait()
 
-		// The reopen resets scope references (and now removes non-default
-		// scopes); a fresh subscribe/release cycle then recreates the
-		// scope the raw wait was watching. The wait must terminate with
-		// ErrBroadcasterClosed at the reopen, not hang on the removed
-		// scope pointer.
+		// Close and reopen before the waiter runs again, then let the new
+		// epoch reach the target. The wait is bound to its starting epoch,
+		// so it must still report ErrBroadcasterClosed rather than nil.
+		b.Close()
 		b.Reopen()
-		fresh := b.Subscribe("item.alpha")
-		fresh.Close()
-		b.PublishScopes(1, "item.alpha")
+		b.Publish(9)
 
 		if err := <-resCh; !errors.Is(err, board.ErrBroadcasterClosed) {
-			t.Fatalf("blocked raw scope wait after Reopen = %v, want ErrBroadcasterClosed", err)
+			t.Fatalf("WaitAtLeast across replacement epoch = %v, want ErrBroadcasterClosed", err)
 		}
 	})
 }

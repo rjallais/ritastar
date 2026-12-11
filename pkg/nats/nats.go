@@ -50,12 +50,19 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 	}
 
+	// SyncAlways makes every JetStream write fsync before it is visible as
+	// stored. That matches the SQLite store's synchronous=FULL projection
+	// commits: without it a power loss could keep the projected item and
+	// checkpoint while losing the underlying event record, and a later
+	// replay would silently drop the item. The cost is one fsync per
+	// published event, acceptable for this single-node embedded store.
 	opts := &server.Options{
 		ServerName: "ritastar",
 		Host:       host,
 		Port:       port,
 		JetStream:  true,
 		StoreDir:   cfg.StoreDir,
+		SyncAlways: true,
 		NoLog:      true,
 		NoSigs:     true,
 	}

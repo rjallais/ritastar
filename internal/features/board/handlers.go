@@ -163,6 +163,17 @@ func (h *Handlers) Telemetry() TelemetryStats {
 	}
 }
 
+func accessString(access boardAccess) string {
+	switch access {
+	case boardAccessAdmin:
+		return "admin"
+	case boardAccessMember:
+		return "member"
+	default:
+		return "guest"
+	}
+}
+
 func (h *Handlers) accessForContext(ctx context.Context) boardAccess {
 	if !h.authEnabled {
 		return boardAccessAdmin
@@ -384,7 +395,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor)
+				h.respondStaleItemError(w, r, actor, true)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -402,10 +413,11 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":   "",
-			"_renameError": "",
-			"_boardError":  "",
-			"actor":        actor,
+			"_editingId":     "",
+			"_renameError":   "",
+			"_renamePending": false,
+			"_boardError":    "",
+			"actor":          actor,
 		})
 		return
 	}
@@ -498,12 +510,29 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	primedPending := primedDigest != ""
 	var lastDigest string
 
-	if err := sse.MarshalAndPatchSignals(map[string]any{"_streamState": "live"}); err != nil {
+	// The stream URL carries the access tier the page was rendered with.
+	// If it no longer matches this connection's tier (e.g. the session was
+	// destroyed and this reconnect is a guest), the page shell outside the
+	// board region (create form, signed-in banner) is stale: signal the
+	// client to reload, then close this stream so its finish handler runs.
+	accessMismatch := false
+	switch ssrAccess := strings.TrimSpace(r.URL.Query().Get("a")); ssrAccess {
+	case "guest", "member", "admin":
+		accessMismatch = ssrAccess != accessString(access)
+	}
+
+	if err := sse.MarshalAndPatchSignals(map[string]any{
+		"_streamState":    "live",
+		"_accessMismatch": accessMismatch,
+	}); err != nil {
+		return
+	}
+	if accessMismatch {
 		return
 	}
 
 	for {
-		if sessionToken != "" && !h.sessionStillAuthenticated(reqCtx, sessionToken) {
+		if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 			return
 		}
@@ -525,6 +554,13 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if rendered.Digest != lastDigest {
+			// Revalidate after the render wait as well: a logout that
+			// completed while this render was waiting on a cache fill must
+			// not produce one last member/admin patch.
+			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				return
+			}
 			if err := sse.PatchElements(rendered.HTML); err != nil {
 				return
 			}
@@ -546,6 +582,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
 				return
 			}
+			// Idle boards must still notice a destroyed session instead of
+			// heartbeating a revoked connection indefinitely.
+			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				return
+			}
 			if err := sse.Keepalive(); err != nil {
 				return
 			}
@@ -563,15 +605,28 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // which cannot observe a later Destroy or RenewToken from another request.
 // Store errors are treated as "still authenticated" so a transient failure
 // does not kill live streams; the next patch revalidates again.
+//
+// The store lookup itself takes no context (the session store bounds its
+// own work internally), so it runs on a goroutine and the caller abandons
+// the wait when ctx ends (e.g. stream shutdown); the buffered result
+// channel lets that goroutine finish and exit instead of leaking.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
-	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	freshCtx, err := h.session.Load(loadCtx, token)
-	if err != nil {
-		h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+	resultCh := make(chan bool, 1)
+	go func() {
+		freshCtx, err := h.session.Load(context.Background(), token)
+		if err != nil {
+			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+			resultCh <- true
+			return
+		}
+		resultCh <- h.session.Exists(freshCtx, auth.SessionUserIDKey)
+	}()
+	select {
+	case valid := <-resultCh:
+		return valid
+	case <-ctx.Done():
 		return true
 	}
-	return h.session.Exists(freshCtx, auth.SessionUserIDKey)
 }
 
 func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {
@@ -617,7 +672,7 @@ func (h *Handlers) mutateItem(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor)
+				h.respondStaleItemError(w, r, actor, false)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -635,18 +690,24 @@ func (h *Handlers) mutateItem(
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string) {
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string, clearRenamePending bool) {
 	sse := h.newSSE(w, r)
 	if sse == nil {
 		return
 	}
 	defer h.closeSSE(r.Context(), sse)
-	_ = sse.MarshalAndPatchSignals(map[string]any{
+	patch := map[string]any{
 		"_editingId":   "",
 		"_renameError": "",
 		"_boardError":  "That item was already deleted or no longer exists.",
 		"actor":        actor,
-	})
+	}
+	if clearRenamePending {
+		// Only rename-originated stale responses settle the rename-pending
+		// actor lock; toggle/delete settles must not.
+		patch["_renamePending"] = false
+	}
+	_ = sse.MarshalAndPatchSignals(patch)
 }
 
 func (h *Handlers) respondValidationError(
@@ -696,9 +757,10 @@ func (h *Handlers) respondRenameValidationError(
 		}
 		defer h.closeSSE(r.Context(), sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":   itemID,
-			"_renameError": msg,
-			"actor":        actor,
+			"_editingId":     itemID,
+			"_renameError":   msg,
+			"_renamePending": false,
+			"actor":          actor,
 		})
 		return
 	}
@@ -792,12 +854,21 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 			return
 		}
 		if coding != "identity" {
-			if encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10); err == nil {
+			encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10)
+			if err == nil {
 				if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
 					h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
 				}
 				return
 			}
+			if ctx.Err() != nil {
+				// Cancelled mid-encode (e.g. waiting on the encoder pool):
+				// do not fall back to an identity body the client may not
+				// have accepted; the request is going away anyway.
+				h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
+				return
+			}
+			h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
 		}
 	}
 

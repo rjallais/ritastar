@@ -152,36 +152,36 @@ func (b *Broadcaster) Close() {
 	}
 }
 
-// Reopen re-enables publishing after Close (or a restart without one) and
-// starts a new subscription epoch: subscriptions created before the reopen
-// keep reporting ErrBroadcasterClosed and no longer hold scope references,
-// while new subscriptions work against the reopened broadcaster. The
-// revision always advances so renders cached under pre-restart keys are
-// never served again. Blocked waits are woken by closing the current
-// closedCh (unless Close already closed it) so they can observe the epoch
-// change instead of hanging until their context expires.
+// Reopen re-enables publishing after Close. Only a closed-to-open
+// transition starts a new subscription epoch: subscriptions created before
+// that Close keep reporting ErrBroadcasterClosed and no longer hold scope
+// references, while new subscriptions work against the reopened
+// broadcaster. When the broadcaster is already open (a restart or replay
+// without a preceding Close), existing subscriptions and waits stay bound
+// to the current epoch so live streams survive the restart and observe the
+// usual replay-completion release. In both cases the revision advances so
+// renders cached under pre-restart keys are never served again.
 func (b *Broadcaster) Reopen() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.epoch++
-	if !b.closed {
-		close(b.closedCh)
-	}
-	b.closed = false
-	b.closedCh = make(chan struct{})
-	b.suppressBroadcast = false
-	b.rev++
-	for scope, s := range b.scopes {
-		stopScopeTimerLocked(s)
-		s.dirty = false
-		s.refs = 0
-		if scope != DefaultScope {
-			// The owners are epoch-invalidated and their deferred Close is
-			// a no-op in the new epoch, so nothing else can ever remove
-			// these entries (scope names can be client-supplied).
-			delete(b.scopes, scope)
+	if b.closed {
+		b.epoch++
+		b.closed = false
+		b.closedCh = make(chan struct{})
+		for scope, s := range b.scopes {
+			stopScopeTimerLocked(s)
+			s.dirty = false
+			s.refs = 0
+			if scope != DefaultScope {
+				// The owners are epoch-invalidated and their deferred Close is
+				// a no-op in the new epoch, so nothing else can ever remove
+				// these entries (scope names can be client-supplied).
+				delete(b.scopes, scope)
+			}
 		}
 	}
+	b.suppressBroadcast = false
+	b.rev++
 	close(b.projected)
 	b.projected = make(chan struct{})
 }
@@ -226,7 +226,10 @@ func (b *Broadcaster) Subscribe(scope string) *ScopeSubscription {
 }
 
 // Seed initializes the broadcaster's sequence and revision from a startup checkpoint
-// without incrementing the projected-event counter used by Replayed().
+// without incrementing the projected-event counter used by Replayed(). When
+// the seed advances the default scope's released sequence it releases that
+// scope (new generation) so State() only ever reports released sequences
+// and waiters blocked on the previous generation wake up.
 func (b *Broadcaster) Seed(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -238,13 +241,8 @@ func (b *Broadcaster) Seed(seq uint64) {
 		b.seq = seq
 	}
 	b.rev++
-	if def, ok := b.scopes[DefaultScope]; ok {
-		if seq > def.seq {
-			def.seq = seq
-		}
-		if seq > def.pendingSeq {
-			def.pendingSeq = seq
-		}
+	if def, ok := b.scopes[DefaultScope]; ok && seq > def.seq {
+		b.releaseScopeLocked(def, seq, time.Now())
 	}
 	if advanced {
 		close(b.projected)
@@ -392,9 +390,11 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
 // The wait is bound to the broadcaster epoch current when it starts: a
-// Reopen (restart) terminates blocked waits with ErrBroadcasterClosed
-// instead of leaving them watching a scope whose references were reset,
-// so callers should retry against the reopened broadcaster.
+// replacement epoch (Close followed by Reopen) terminates blocked waits
+// with ErrBroadcasterClosed instead of leaving them watching a scope
+// whose references were reset, so callers should retry against the
+// reopened broadcaster. A Reopen while already open keeps the epoch and
+// lets waits continue across the restart.
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
 	return b.waitAfterScopeGen(ctx, scope, afterGen, 0, false)
 }
@@ -451,10 +451,10 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 }
 
 // WaitAtLeast blocks until the projected sequence reaches at least targetSeq or ctx ends.
-// The wait is bound to the epoch current when it starts: a Reopen (restart)
-// terminates an unsatisfied wait with ErrBroadcasterClosed instead of
-// silently resuming it against the new epoch. A wait already satisfied in
-// its starting epoch still succeeds, including after Close.
+// The wait is bound to the epoch current when it starts: a replacement
+// epoch terminates the wait with ErrBroadcasterClosed even if the new
+// epoch's counters have already reached the target. Within the starting
+// epoch a satisfied wait still succeeds, including after Close.
 func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 	b.mu.Lock()
 	epoch := b.epoch
@@ -468,10 +468,13 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 		curEpoch := b.epoch
 		b.mu.Unlock()
 
+		if curEpoch != epoch {
+			return ErrBroadcasterClosed
+		}
 		if cur >= targetSeq {
 			return nil
 		}
-		if curEpoch != epoch || closed {
+		if closed {
 			return ErrBroadcasterClosed
 		}
 
@@ -485,7 +488,8 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 }
 
 // WaitReplayed blocks until at least targetCount events have been projected since BeginReplay or ctx ends.
-// Like WaitAtLeast, it is bound to its starting epoch; a satisfied wait
+// Like WaitAtLeast, it is bound to its starting epoch (a replacement epoch
+// wins over counter success); within the starting epoch a satisfied wait
 // still succeeds, including after Close.
 func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) error {
 	b.mu.Lock()
@@ -500,10 +504,13 @@ func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) erro
 		curEpoch := b.epoch
 		b.mu.Unlock()
 
+		if curEpoch != epoch {
+			return ErrBroadcasterClosed
+		}
 		if cur >= targetCount {
 			return nil
 		}
-		if curEpoch != epoch || closed {
+		if closed {
 			return ErrBroadcasterClosed
 		}
 

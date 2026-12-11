@@ -231,25 +231,45 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 	}
 	preCloseSub.Close()
 
+	// CreateItem's own projection wait is bounded (2s) and can expire
+	// before a healthy reactor commits, so subscribe first and wait for
+	// the publication explicitly instead of asserting revision/snapshot
+	// state immediately after the create returns.
 	revBefore := svc.Broadcaster().Revision()
+	restartSub := svc.Broadcaster().Subscribe(DefaultScope)
+	_, restartGen := restartSub.State()
 	if _, err := svc.CreateItem(ctx, "After restart", "alice"); err != nil {
 		t.Fatalf("CreateItem after restart: %v", err)
 	}
+	waitCtx, cancelWait = context.WithTimeout(ctx, 5*time.Second)
+	_, _, waitErr = restartSub.WaitAfterGen(waitCtx, restartGen)
+	cancelWait()
+	if waitErr != nil {
+		t.Fatalf("post-restart subscription wait: %v", waitErr)
+	}
+	restartSub.Close()
 	if revAfter := svc.Broadcaster().Revision(); revAfter <= revBefore {
 		t.Fatalf("render revision after post-restart item = %d, want > %d", revAfter, revBefore)
 	}
-	snap, err := svc.Snapshot(ctx)
-	if err != nil {
-		t.Fatalf("Snapshot after restart: %v", err)
-	}
+
+	deadline := time.Now().Add(5 * time.Second)
 	found := false
-	for _, item := range snap.Items {
-		if item.Title == "After restart" {
-			found = true
+	for !found {
+		snap, err := svc.Snapshot(ctx)
+		if err != nil {
+			t.Fatalf("Snapshot after restart: %v", err)
 		}
-	}
-	if !found {
-		t.Fatalf("expected post-restart item in snapshot, got %d items", len(snap.Items))
+		for _, item := range snap.Items {
+			if item.Title == "After restart" {
+				found = true
+			}
+		}
+		if !found {
+			if time.Now().After(deadline) {
+				t.Fatalf("expected post-restart item in snapshot within 5s, got %d items", len(snap.Items))
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
 
 	if err := svc.Close(ctx); err != nil {

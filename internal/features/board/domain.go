@@ -104,7 +104,10 @@ func ParseEntityID(entity string) (string, bool) {
 
 // IsValidItemID reports whether id satisfies Rita's single-token entity ID constraint.
 func IsValidItemID(id string) bool {
-	return id != "" && !strings.ContainsAny(id, ".*> \t\r\n\f\v")
+	// Reject invalid UTF-8 (e.g. %FF-decoded URL bytes): downstream
+	// encoders (JetStream consumer filters) would silently replace such
+	// bytes with U+FFFD, looking up a different item than the caller asked for.
+	return id != "" && utf8.ValidString(id) && !strings.ContainsAny(id, ".*> \t\r\n\f\v")
 }
 
 // NormalizeTitle trims surrounding whitespace and validates title invariants.

@@ -124,7 +124,15 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 	}
 
 	if len(c.m) >= c.max {
+		// Evict only enough completed entries to admit this flight. Clearing
+		// every completed entry here would leave the cache empty if this
+		// render then fails; the completion path trims back to max after a
+		// successful render. If all entries are still in flight, admit
+		// above max and let completion trim.
 		for k, existing := range c.m {
+			if len(c.m) < c.max {
+				break
+			}
 			select {
 			case <-existing.ready:
 				delete(c.m, k)
@@ -155,23 +163,31 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 	}()
 	e.val, e.err = fn(readCtx)
 	done = true
+
+	// Remove failed and oversized entries from the map BEFORE publishing
+	// the result: a lookup that slips in between close(ready) and the
+	// deletion would otherwise take the existing-flight branch and receive
+	// the stored error (or oversized value) as a hit. Waiters already
+	// holding this flight pointer still receive the result normally.
+	oversized := false
+	if e.err == nil {
+		if sized, ok := any(e.val).(interface{ cachedBytes() int }); ok && sized.cachedBytes() > maxCachedPageBytes {
+			oversized = true
+		}
+	}
+	if e.err != nil || oversized {
+		c.mu.Lock()
+		if cur, ok := c.m[key]; ok && cur == e {
+			delete(c.m, key)
+		}
+		c.mu.Unlock()
+	}
 	close(e.ready)
 
 	if e.err != nil {
-		c.mu.Lock()
-		if cur, ok := c.m[key]; ok && cur == e {
-			delete(c.m, key)
-		}
-		c.mu.Unlock()
 		return zero, false, e.err
 	}
-	if sized, ok := any(e.val).(interface{ cachedBytes() int }); ok && sized.cachedBytes() > maxCachedPageBytes {
-		c.mu.Lock()
-		if cur, ok := c.m[key]; ok && cur == e {
-			delete(c.m, key)
-		}
-		c.mu.Unlock()
-	} else {
+	if !oversized {
 		c.mu.Lock()
 		for k, existing := range c.m {
 			if len(c.m) <= c.max {

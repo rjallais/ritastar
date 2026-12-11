@@ -76,7 +76,10 @@ type Service struct {
 	replayWaitTimeout time.Duration
 	beforeProject     atomic.Pointer[func(context.Context)]
 
-	mu      sync.Mutex
+	// mu is a one-token channel used as a context-aware lifecycle lock:
+	// Start/Replay/Close can abandon lock acquisition when their context
+	// ends instead of blocking past their caller's deadline.
+	mu      chan struct{}
 	reactor rita.Reactor
 }
 
@@ -96,13 +99,31 @@ func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...
 		log:               cmp.Or(log, slog.Default()),
 		hub:               NewBroadcaster(0, WithCoalesceWindow(cfg.coalesceWindow)),
 		replayWaitTimeout: defaultReplayWaitTimeout,
+		mu:                make(chan struct{}, 1),
+	}
+}
+
+// lockLifecycle acquires the lifecycle lock or returns ctx.Err() when the
+// caller's context ends first, so a request queued behind a long-running
+// Start/Replay returns at its own deadline instead of after the fact. The
+// returned release func must be called exactly once. Callers re-check
+// ctx.Err() after acquiring, as before.
+func (s *Service) lockLifecycle(ctx context.Context) (func(), error) {
+	select {
+	case s.mu <- struct{}{}:
+		return func() { <-s.mu }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
 // Start initializes the projection checkpoint and binds the durable Rita reactor into SQLite.
 func (s *Service) Start(ctx context.Context, forceReplay bool) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -163,8 +184,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 // Replay clears the SQLite read tables, re-projects every event from JetStream,
 // and publishes a single coalesced SSE update once caught up.
 func (s *Service) Replay(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -221,8 +245,11 @@ func (s *Service) Replay(ctx context.Context) error {
 
 // Close gracefully drains in-flight reactor deliveries and stops broadcaster timers.
 func (s *Service) Close(ctx context.Context) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
@@ -232,6 +259,11 @@ func (s *Service) Close(ctx context.Context) error {
 
 	if s.reactor != nil {
 		if err := s.reactor.Unbind(ctx); err != nil {
+			// Even when the drain times out, close the hub so SSE
+			// streams terminate instead of heartbeating against a
+			// service whose reactor may still finish draining. The
+			// reactor handle is retained so Close can be retried.
+			s.hub.Close()
 			return err
 		}
 		s.reactor = nil
