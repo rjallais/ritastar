@@ -482,6 +482,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	primedPending := primedDigest != ""
 	var lastDigest string
 
+	if err := sse.MarshalAndPatchSignals(map[string]any{"_streamState": "live"}); err != nil {
+		return
+	}
+
 	for {
 		_, scopeGenBefore := sub.State()
 		rev := h.service.Broadcaster().Revision()
