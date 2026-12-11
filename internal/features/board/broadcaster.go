@@ -51,9 +51,14 @@ type scopeState struct {
 
 // ScopeSubscription keeps a scoped invalidation channel registered while an SSE
 // stream or listener is active and releases non-default scope state on Close.
+// A subscription belongs to the broadcaster epoch in which it was created:
+// after the broadcaster is closed and reopened (see Reopen), subscriptions
+// from the earlier epoch stay closed and report ErrBroadcasterClosed instead
+// of silently resuming against the new epoch's scopes.
 type ScopeSubscription struct {
 	b     *Broadcaster
 	scope string
+	epoch uint64
 	once  sync.Once
 }
 
@@ -62,7 +67,15 @@ func (s *ScopeSubscription) State() (seq, gen uint64) {
 	if s == nil || s.b == nil {
 		return 0, 0
 	}
-	return s.b.ScopeState(s.scope)
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if s.epoch != s.b.epoch {
+		return 0, 0
+	}
+	if st, ok := s.b.scopes[s.scope]; ok {
+		return st.seq, st.gen
+	}
+	return 0, 0
 }
 
 // WaitAfterGen blocks until this scope's generation exceeds afterGen or ctx ends.
@@ -70,7 +83,7 @@ func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (
 	if s == nil || s.b == nil {
 		return 0, 0, ErrBroadcasterClosed
 	}
-	return s.b.WaitAfterScopeGen(ctx, s.scope, afterGen)
+	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, true, s.epoch)
 }
 
 // Close releases this subscription reference. Safe to call multiple times.
@@ -79,7 +92,7 @@ func (s *ScopeSubscription) Close() {
 		return
 	}
 	s.once.Do(func() {
-		s.b.releaseSubscription(s.scope)
+		s.b.releaseSubscription(s.scope, s.epoch)
 	})
 }
 
@@ -87,6 +100,7 @@ func (s *ScopeSubscription) Close() {
 // synchronous progressive-enhancement waiters, and scoped Datastar SSE streams.
 type Broadcaster struct {
 	mu                sync.Mutex
+	epoch             uint64
 	seq               uint64
 	rev               uint64
 	replayed          uint64
@@ -138,6 +152,43 @@ func (b *Broadcaster) Close() {
 	}
 }
 
+// Reopen re-enables publishing after Close (or a restart without one) and
+// starts a new subscription epoch: subscriptions created before the reopen
+// keep reporting ErrBroadcasterClosed and no longer hold scope references,
+// while new subscriptions work against the reopened broadcaster. The
+// revision always advances so renders cached under pre-restart keys are
+// never served again.
+func (b *Broadcaster) Reopen() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.epoch++
+	if b.closed {
+		b.closed = false
+		b.closedCh = make(chan struct{})
+	}
+	b.suppressBroadcast = false
+	b.rev++
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		s.dirty = false
+		s.refs = 0
+	}
+	close(b.projected)
+	b.projected = make(chan struct{})
+}
+
+// AdvanceRevision bumps the render revision without waking scopes or changing
+// any sequence/generation. It is used after the read-model tables are cleared
+// so renders cached under the pre-clear revision can no longer be served.
+func (b *Broadcaster) AdvanceRevision() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.rev++
+}
+
 // Stats returns a snapshot of active scope count and publish/coalesce counters.
 func (b *Broadcaster) Stats() BroadcasterStats {
 	b.mu.Lock()
@@ -160,8 +211,9 @@ func (b *Broadcaster) Subscribe(scope string) *ScopeSubscription {
 	}
 	s := b.ensureScopeLocked(scope)
 	s.refs++
+	epoch := b.epoch
 	b.mu.Unlock()
-	return &ScopeSubscription{b: b, scope: scope}
+	return &ScopeSubscription{b: b, scope: scope, epoch: epoch}
 }
 
 // Seed initializes the broadcaster's sequence and revision from a startup checkpoint
@@ -331,7 +383,16 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
+	return b.waitAfterScopeGen(ctx, scope, afterGen, false, 0)
+}
+
+func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, afterGen uint64, useEpoch bool, epoch uint64) (seq, gen uint64, err error) {
 	b.mu.Lock()
+	if useEpoch && epoch != b.epoch {
+		b.mu.Unlock()
+		return 0, 0, ErrBroadcasterClosed
+	}
+	entryEpoch := b.epoch
 	if b.closed {
 		defer b.mu.Unlock()
 		if existing, ok := b.scopes[scope]; ok && existing.gen > afterGen {
@@ -342,7 +403,7 @@ func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, after
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
-	defer b.releaseSubscription(scope)
+	defer b.releaseSubscription(scope, entryEpoch)
 
 	for {
 		b.mu.Lock()
@@ -350,8 +411,13 @@ func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, after
 		curGen := s.gen
 		ch := s.changed
 		closed := b.closed
+		closedCh := b.closedCh
+		curEpoch := b.epoch
 		b.mu.Unlock()
 
+		if useEpoch && curEpoch != epoch {
+			return curSeq, curGen, ErrBroadcasterClosed
+		}
 		if curGen > afterGen {
 			return curSeq, curGen, nil
 		}
@@ -362,7 +428,7 @@ func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, after
 		select {
 		case <-ctx.Done():
 			return curSeq, curGen, ctx.Err()
-		case <-b.closedCh:
+		case <-closedCh:
 		case <-ch:
 		}
 	}
@@ -375,6 +441,7 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 		cur := b.seq
 		ch := b.projected
 		closed := b.closed
+		closedCh := b.closedCh
 		b.mu.Unlock()
 
 		if cur >= targetSeq {
@@ -387,7 +454,7 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-b.closedCh:
+		case <-closedCh:
 		case <-ch:
 		}
 	}
@@ -400,6 +467,7 @@ func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) erro
 		cur := b.replayed
 		ch := b.projected
 		closed := b.closed
+		closedCh := b.closedCh
 		b.mu.Unlock()
 
 		if cur >= targetCount {
@@ -412,7 +480,7 @@ func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) erro
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-b.closedCh:
+		case <-closedCh:
 		case <-ch:
 		}
 	}
@@ -430,9 +498,15 @@ func (b *Broadcaster) ensureScopeLocked(scope string) *scopeState {
 	return s
 }
 
-func (b *Broadcaster) releaseSubscription(scope string) {
+func (b *Broadcaster) releaseSubscription(scope string, epoch uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if epoch != b.epoch {
+		// The subscription belonged to a pre-reopen epoch whose references
+		// were already reset by Reopen; releasing now would corrupt the new
+		// epoch's reference counts.
+		return
+	}
 	s, ok := b.scopes[scope]
 	if !ok {
 		return

@@ -23,6 +23,7 @@ const (
 	ReactorName              = "board-sqlite-projector"
 	MaxRecentEvents          = 25
 	maxDecideTries           = 3
+	maxProvisionAttempts     = 3
 	defaultCoalesceWindow    = 20 * time.Millisecond
 	defaultReplayWaitTimeout = 10 * time.Second
 )
@@ -121,6 +122,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		}
 		s.reactor = nil
 	}
+	// Reopen publishing: every Start bumps the broadcaster epoch and render
+	// revision, so projections committed after a previous Close notify SSE
+	// streams again and pre-restart renders are never served. Subscriptions
+	// from before the Close stay closed via their stale epoch.
+	s.hub.Reopen()
 	if forceReplay {
 		s.hub.BeginReplay()
 		defer s.hub.EndReplay()
@@ -179,6 +185,8 @@ func (s *Service) Replay(ctx context.Context) error {
 		s.reactor = nil
 	}
 
+	// Same reopen contract as Start: a Replay after Close must publish again.
+	s.hub.Reopen()
 	s.hub.BeginReplay()
 	defer s.hub.EndReplay()
 
@@ -318,40 +326,27 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 		return 0, err
 	}
 
+	// Provision (but do not bind) the reactor durable before any reset so a
+	// JetStream provisioning failure aborts the restart with the existing
+	// readable projection and checkpoint intact, instead of leaving the
+	// board empty. The handle is discarded here; createAndBindReactor below
+	// provisions the handle it actually binds.
+	if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+		return 0, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+	}
+
 	if forceReplay || checkpoint == 0 {
 		if err := s.resetReactorCursor(ctx); err != nil {
 			return 0, err
 		}
 		checkpoint = 0
-	}
-
-	if checkpoint > 0 {
+	} else {
 		s.hub.Seed(checkpoint)
 	}
 
-	reactor, err := s.es.CreateOrUpdateReactor(ctx, rita.ReactorConfig{
-		Name:          ReactorName,
-		Description:   "Projects item domain events into SQLite read tables",
-		Filters:       []string{"item"},
-		MaxAckPending: 1,
-		MaxDeliver:    5,
-		AckWait:       15 * time.Second,
-	})
+	reactor, pending, err := s.createAndBindReactor(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
-	}
-
-	info, err := reactor.Info(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
-	}
-	var pending uint64
-	if info != nil {
-		pending = info.NumPending
-	}
-
-	if err := reactor.Bind(ctx, s.projectEvent); err != nil {
-		return 0, fmt.Errorf("bind reactor %q: %w", ReactorName, err)
+		return 0, err
 	}
 
 	s.reactor = reactor
@@ -361,6 +356,57 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 		slog.Uint64("pending", pending),
 	)
 	return pending, nil
+}
+
+func reactorConfig() rita.ReactorConfig {
+	return rita.ReactorConfig{
+		Name:          ReactorName,
+		Description:   "Projects item domain events into SQLite read tables",
+		Filters:       []string{"item"},
+		MaxAckPending: 1,
+		MaxDeliver:    5,
+		AckWait:       15 * time.Second,
+	}
+}
+
+// createAndBindReactor provisions a fresh reactor handle, reads its pending
+// backlog, and binds the projection handler, retrying transient JetStream
+// failures with a short bounded backoff. Retrying here is the service-owned
+// recovery for a provisioning failure that happens after resetReactorCursor
+// has cleared the read model: a successful retry rebinds a fresh consumer
+// that replays every event, and a persistent failure leaves the checkpoint
+// at 0 so the next Start/Replay always rebuilds from scratch.
+func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, error) {
+	var lastErr error
+	for attempt := range maxProvisionAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			}
+		}
+		reactor, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+		if err != nil {
+			lastErr = fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+			continue
+		}
+		info, err := reactor.Info(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+			continue
+		}
+		var pending uint64
+		if info != nil {
+			pending = info.NumPending
+		}
+		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
+			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
+			continue
+		}
+		return reactor, pending, nil
+	}
+	return nil, 0, lastErr
 }
 
 func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) {
@@ -429,6 +475,11 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 	actor := NormalizeActor(e.Meta["actor"])
 	corrID := cmp.Or(e.Meta["correlation_id"], e.ID)
 
+	// Rita acks the JetStream message only after this handler returns nil,
+	// so returning success strictly after the projection+checkpoint commit
+	// keeps the consumer ack at or behind the durable checkpoint. The store
+	// runs synchronous=FULL (see internal/db) so that commit itself is
+	// durable before the ack can be sent.
 	var applied bool
 	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		checkpoint, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
@@ -574,7 +625,7 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
 
-	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := zz.OnceClearItems(tx); err != nil {
 			return err
 		}
@@ -582,5 +633,13 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 			return err
 		}
 		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
-	})
+	}); err != nil {
+		return err
+	}
+	// The clear has committed: advance the render revision so any render
+	// cached under the pre-clear revision (e.g. one taken between
+	// BeginReplay and this commit, or on the checkpoint==0 path where no
+	// replay bracket bumps the revision) can no longer be served.
+	s.hub.AdvanceRevision()
+	return nil
 }

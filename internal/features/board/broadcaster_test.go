@@ -189,6 +189,73 @@ func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
 	}
 }
 
+func TestBroadcasterAdvanceRevisionDoesNotChangeScopeState(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(5)
+	defer b.Close()
+
+	revBefore := b.Revision()
+	seqBefore, genBefore := b.State()
+
+	b.AdvanceRevision()
+
+	if revAfter := b.Revision(); revAfter != revBefore+1 {
+		t.Fatalf("Revision after AdvanceRevision = %d, want %d", revAfter, revBefore+1)
+	}
+	if seqAfter, genAfter := b.State(); seqAfter != seqBefore || genAfter != genBefore {
+		t.Fatalf("State after AdvanceRevision = (%d, %d), want unchanged (%d, %d)", seqAfter, genAfter, seqBefore, genBefore)
+	}
+
+	// A closed broadcaster ignores revision advances.
+	b.Close()
+	revClosed := b.Revision()
+	b.AdvanceRevision()
+	if got := b.Revision(); got != revClosed {
+		t.Fatalf("Revision after AdvanceRevision on closed broadcaster = %d, want unchanged %d", got, revClosed)
+	}
+}
+
+func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	sub := b.Subscribe(board.DefaultScope)
+	_, genBefore := sub.State()
+
+	b.Close()
+	if _, _, err := sub.WaitAfterGen(t.Context(), genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
+		t.Fatalf("WaitAfterGen after Close = %v, want ErrBroadcasterClosed", err)
+	}
+
+	b.Reopen()
+	defer b.Close()
+
+	// The pre-close subscription stays closed in the new epoch.
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	if _, _, err := sub.WaitAfterGen(waitCtx, genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
+		t.Fatalf("pre-close subscription WaitAfterGen after Reopen = %v, want ErrBroadcasterClosed", err)
+	}
+	if seq, gen := sub.State(); seq != 0 || gen != 0 {
+		t.Fatalf("pre-close subscription State after Reopen = (%d, %d), want (0, 0)", seq, gen)
+	}
+	sub.Close()
+
+	// New subscriptions publish and wake normally after the reopen.
+	fresh := b.Subscribe(board.DefaultScope)
+	defer fresh.Close()
+	_, freshGen := fresh.State()
+	b.Publish(7)
+	seq, gen, err := fresh.WaitAfterGen(waitCtx, freshGen)
+	if err != nil {
+		t.Fatalf("fresh subscription WaitAfterGen after Reopen: %v", err)
+	}
+	if seq != 7 || gen != freshGen+1 {
+		t.Fatalf("fresh subscription waiter = (seq=%d, gen=%d), want (7, %d)", seq, gen, freshGen+1)
+	}
+}
+
 func TestBroadcasterCloseStopsPendingTimers(t *testing.T) {
 	t.Parallel()
 

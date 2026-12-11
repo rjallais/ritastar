@@ -2,6 +2,7 @@ package board
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -179,6 +180,10 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 	if err := svc.Ready(ctx); err != nil {
 		t.Fatalf("svc.Ready after Start: %v", err)
 	}
+	// Captured before any Close: after a later restart this subscription
+	// must stay closed instead of resuming against the reopened hub.
+	preCloseSub := svc.Broadcaster().Subscribe(DefaultScope)
+	_, preCloseGen := preCloseSub.State()
 	if err := svc.Close(ctx); err != nil {
 		t.Fatalf("svc.Close: %v", err)
 	}
@@ -206,5 +211,51 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 		if err := svc.Ready(ctx); err == nil {
 			t.Fatalf("iter %d: Ready unexpectedly succeeded after Close when reactor is nil", i)
 		}
+	}
+
+	// A successful restart after Close reopens notification publishing and
+	// invalidates pre-restart render revisions, while subscriptions created
+	// before the Close stay closed.
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("restart Start after Close: %v", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("svc.Ready after restart: %v", err)
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(ctx, 2*time.Second)
+	_, _, waitErr := preCloseSub.WaitAfterGen(waitCtx, preCloseGen)
+	cancelWait()
+	if !errors.Is(waitErr, ErrBroadcasterClosed) {
+		t.Fatalf("pre-close subscription WaitAfterGen after restart = %v, want ErrBroadcasterClosed", waitErr)
+	}
+	preCloseSub.Close()
+
+	revBefore := svc.Broadcaster().Revision()
+	if _, err := svc.CreateItem(ctx, "After restart", "alice"); err != nil {
+		t.Fatalf("CreateItem after restart: %v", err)
+	}
+	if revAfter := svc.Broadcaster().Revision(); revAfter <= revBefore {
+		t.Fatalf("render revision after post-restart item = %d, want > %d", revAfter, revBefore)
+	}
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after restart: %v", err)
+	}
+	found := false
+	for _, item := range snap.Items {
+		if item.Title == "After restart" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected post-restart item in snapshot, got %d items", len(snap.Items))
+	}
+
+	if err := svc.Close(ctx); err != nil {
+		t.Fatalf("final svc.Close after restart: %v", err)
+	}
+	if err := svc.Ready(ctx); err == nil {
+		t.Fatal("expected svc.Ready to fail after final Close")
 	}
 }
