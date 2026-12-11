@@ -225,6 +225,9 @@ func (b *Broadcaster) ScopeState(scope string) (seq, gen uint64) {
 func (b *Broadcaster) BeginReplay() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	b.suppressBroadcast = true
 	b.seq = 0
 	b.rev++
@@ -242,6 +245,9 @@ func (b *Broadcaster) BeginReplay() {
 func (b *Broadcaster) EndReplay() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	b.suppressBroadcast = false
 	b.rev++
 	now := time.Now()
@@ -300,6 +306,9 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 func (b *Broadcaster) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
 	b.suppressBroadcast = false
 	b.seq = 0
 	b.rev++
@@ -324,7 +333,10 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
 	b.mu.Lock()
 	if b.closed {
-		b.mu.Unlock()
+		defer b.mu.Unlock()
+		if existing, ok := b.scopes[scope]; ok && existing.gen > afterGen {
+			return existing.seq, existing.gen, nil
+		}
 		return 0, 0, ErrBroadcasterClosed
 	}
 	s := b.ensureScopeLocked(scope)
@@ -351,7 +363,6 @@ func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, after
 		case <-ctx.Done():
 			return curSeq, curGen, ctx.Err()
 		case <-b.closedCh:
-			return curSeq, curGen, ErrBroadcasterClosed
 		case <-ch:
 		}
 	}
@@ -377,7 +388,6 @@ func (b *Broadcaster) WaitAtLeast(ctx context.Context, targetSeq uint64) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-b.closedCh:
-			return ErrBroadcasterClosed
 		case <-ch:
 		}
 	}
@@ -403,7 +413,6 @@ func (b *Broadcaster) WaitReplayed(ctx context.Context, targetCount uint64) erro
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-b.closedCh:
-			return ErrBroadcasterClosed
 		case <-ch:
 		}
 	}

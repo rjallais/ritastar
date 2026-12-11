@@ -171,6 +171,22 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 			delete(c.m, key)
 		}
 		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		for k, existing := range c.m {
+			if len(c.m) <= c.max {
+				break
+			}
+			if existing == e {
+				continue
+			}
+			select {
+			case <-existing.ready:
+				delete(c.m, k)
+			default:
+			}
+		}
+		c.mu.Unlock()
 	}
 
 	return e.val, false, nil
