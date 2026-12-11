@@ -88,6 +88,10 @@ type Handlers struct {
 	patchesSent        atomic.Uint64
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
+	// sessionLookupInFlight caps background session revalidation goroutines
+	// at one per Handlers; overlapping calls fail open (see
+	// sessionStillAuthenticated).
+	sessionLookupInFlight atomic.Bool
 }
 
 // NewHandlers constructs board Handlers.
@@ -607,13 +611,22 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // does not kill live streams; the next patch revalidates again.
 //
 // The lookup runs on a goroutine with a bounded, session-data-free context
-// that propagates ctx cancellation (the session store's FindCtx honors
-// it): the caller abandons the wait when ctx ends (e.g. stream shutdown)
-// while the goroutine finishes promptly on its deadline; the buffered
-// result channel ensures it can always send and exit instead of leaking.
+// that propagates ctx cancellation (the session store's FindCtx honors it
+// for pool checkout): the caller abandons the wait when ctx ends (e.g.
+// stream shutdown), so patches and heartbeats never block on the lookup.
+// An already-executing SQLite step cannot be interrupted by ctx (toolbelt
+// does not wire ctx into sqlite3_interrupt), but it is a point query
+// bounded by the store's busy_timeout, and at most one lookup goroutine
+// is ever in flight — concurrent revalidations fail open until it lands.
+// The buffered result channel ensures the goroutine can always send and
+// exit instead of leaking.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
+	if !h.sessionLookupInFlight.CompareAndSwap(false, true) {
+		return true
+	}
 	resultCh := make(chan bool, 1)
 	go func() {
+		defer h.sessionLookupInFlight.Store(false)
 		// Derive the lookup context from Background, NOT from ctx: the
 		// stream context carries connect-time session data, and scs Load
 		// returns that snapshot unchanged without querying the store when
