@@ -421,7 +421,12 @@ func (h *Handlers) DeleteItem(w http.ResponseWriter, r *http.Request) {
 // Replay wipes the SQLite projection and rebuilds it from the JetStream EventStore.
 func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	if err := h.service.Replay(ctx); err != nil {
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := h.service.Replay(replayCtx); err != nil {
 		h.log.ErrorContext(ctx, "replay read model failed", slog.Any("error", err))
 		http.Error(w, "failed to replay read model", http.StatusInternalServerError)
 		return
