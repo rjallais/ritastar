@@ -1,0 +1,532 @@
+package board_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"ritastar/internal/features/board"
+)
+
+func TestBroadcasterReplayCoalescing(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(3)
+	_, genBefore := b.State()
+
+	wokeEarly := make(chan struct{}, 1)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelWait()
+
+	finalCh := make(chan struct {
+		seq uint64
+		gen uint64
+		err error
+	}, 1)
+	go func() {
+		seq, gen, err := b.WaitAfterGen(waitCtx, genBefore)
+		finalCh <- struct {
+			seq uint64
+			gen uint64
+			err error
+		}{seq: seq, gen: gen, err: err}
+	}()
+
+	// Give WaitAfterGen a moment to enter select.
+	time.Sleep(15 * time.Millisecond)
+
+	b.BeginReplay()
+	b.Publish(1)
+	b.Publish(2)
+
+	// WaitReplayed must still wake on projected events while SSE broadcasts are muted.
+	replayedCtx, cancelReplayed := context.WithTimeout(t.Context(), time.Second)
+	defer cancelReplayed()
+	if err := b.WaitReplayed(replayedCtx, 2); err != nil {
+		t.Fatalf("WaitReplayed: %v", err)
+	}
+
+	select {
+	case res := <-finalCh:
+		wokeEarly <- struct{}{}
+		t.Fatalf("WaitAfterGen woke prematurely during replay: %+v", res)
+	case <-time.After(30 * time.Millisecond):
+	}
+	_ = wokeEarly
+
+	b.Publish(3)
+	b.EndReplay()
+
+	select {
+	case res := <-finalCh:
+		if res.err != nil {
+			t.Fatalf("WaitAfterGen error after EndReplay: %v", res.err)
+		}
+		if res.seq != 3 || res.gen != genBefore+1 {
+			t.Fatalf("WaitAfterGen = (seq=%d, gen=%d), want (3, %d)", res.seq, res.gen, genBefore+1)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for WaitAfterGen after EndReplay")
+	}
+}
+
+func TestBroadcasterScopedInvalidation(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	subAlpha := b.Subscribe("item.alpha")
+	defer subAlpha.Close()
+	subBeta := b.Subscribe("item.beta")
+	defer subBeta.Close()
+
+	if got := b.Stats().ActiveScopes; got != 3 {
+		t.Fatalf("ActiveScopes = %d, want 3 (default + alpha + beta)", got)
+	}
+
+	_, defGen := b.State()
+	_, alphaGen := subAlpha.State()
+	_, betaGen := subBeta.State()
+
+	type waitRes struct {
+		seq uint64
+		gen uint64
+		err error
+	}
+	alphaCh := make(chan waitRes, 1)
+	defCh := make(chan waitRes, 1)
+	betaCh := make(chan waitRes, 1)
+
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	go func() {
+		seq, gen, err := subAlpha.WaitAfterGen(waitCtx, alphaGen)
+		alphaCh <- waitRes{seq: seq, gen: gen, err: err}
+	}()
+	go func() {
+		seq, gen, err := b.WaitAfterGen(waitCtx, defGen)
+		defCh <- waitRes{seq: seq, gen: gen, err: err}
+	}()
+
+	betaCtx, cancelBeta := context.WithTimeout(t.Context(), 45*time.Millisecond)
+	defer cancelBeta()
+	go func() {
+		seq, gen, err := subBeta.WaitAfterGen(betaCtx, betaGen)
+		betaCh <- waitRes{seq: seq, gen: gen, err: err}
+	}()
+
+	time.Sleep(10 * time.Millisecond)
+	b.PublishScopes(1, board.DefaultScope, "item.alpha", "item.unwatched")
+
+	// Unwatched scopes must not allocate scope tracking state.
+	if got := b.Stats().ActiveScopes; got != 3 {
+		t.Fatalf("ActiveScopes after unwatched publish = %d, want 3", got)
+	}
+	if seq, gen := b.ScopeState("item.unwatched"); seq != 0 || gen != 0 {
+		t.Fatalf("unwatched scope state = (%d, %d), want (0, 0)", seq, gen)
+	}
+
+	if res := <-alphaCh; res.err != nil || res.seq != 1 || res.gen != alphaGen+1 {
+		t.Fatalf("alpha waiter = %+v, want seq=1 gen=%d err=nil", res, alphaGen+1)
+	}
+	if res := <-defCh; res.err != nil || res.seq != 1 || res.gen != defGen+1 {
+		t.Fatalf("default waiter = %+v, want seq=1 gen=%d err=nil", res, defGen+1)
+	}
+	if res := <-betaCh; !errors.Is(res.err, context.DeadlineExceeded) || res.gen != betaGen {
+		t.Fatalf("beta waiter = %+v, want DeadlineExceeded with unchanged gen %d", res, betaGen)
+	}
+
+	// Closing subscriptions removes dynamic scopes (idempotent Close).
+	subAlpha.Close()
+	subAlpha.Close()
+	subBeta.Close()
+	if got := b.Stats().ActiveScopes; got != 1 {
+		t.Fatalf("ActiveScopes after Close = %d, want 1 (default only)", got)
+	}
+}
+
+func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0, board.WithCoalesceWindow(60*time.Millisecond))
+	defer b.Close()
+
+	_, gen0 := b.State()
+
+	// First update after idle must release immediately.
+	b.Publish(1)
+	if seq, gen := b.State(); seq != 1 || gen != gen0+1 {
+		t.Fatalf("after first publish State() = (%d, %d), want (1, %d)", seq, gen, gen0+1)
+	}
+
+	// Burst updates inside the coalesce window must still unblock WaitAtLeast immediately
+	// while collapsing SSE WaitAfterGen wakeups into a single trailing-edge release.
+	b.Publish(2)
+	b.Publish(3)
+	b.Publish(4)
+
+	syncCtx, cancelSync := context.WithTimeout(t.Context(), 10*time.Millisecond)
+	defer cancelSync()
+	if err := b.WaitAtLeast(syncCtx, 4); err != nil {
+		t.Fatalf("WaitAtLeast should not be delayed by coalesce window: %v", err)
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	seq, gen, err := b.WaitAfterGen(waitCtx, gen0+1)
+	if err != nil {
+		t.Fatalf("WaitAfterGen trailing edge failed: %v", err)
+	}
+	if seq != 4 || gen != gen0+2 {
+		t.Fatalf("trailing WaitAfterGen = (seq=%d, gen=%d), want (4, %d)", seq, gen, gen0+2)
+	}
+
+	stats := b.Stats()
+	if stats.Publishes != 4 || stats.Releases != 2 || stats.Coalesced != 2 {
+		t.Fatalf("Stats() = %+v, want Publishes=4 Releases=2 Coalesced=2", stats)
+	}
+}
+
+func TestBroadcasterAdvanceRevisionDoesNotChangeScopeState(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(5)
+	defer b.Close()
+
+	revBefore := b.Revision()
+	seqBefore, genBefore := b.State()
+
+	b.AdvanceRevision()
+
+	if revAfter := b.Revision(); revAfter != revBefore+1 {
+		t.Fatalf("Revision after AdvanceRevision = %d, want %d", revAfter, revBefore+1)
+	}
+	if seqAfter, genAfter := b.State(); seqAfter != seqBefore || genAfter != genBefore {
+		t.Fatalf("State after AdvanceRevision = (%d, %d), want unchanged (%d, %d)", seqAfter, genAfter, seqBefore, genBefore)
+	}
+
+	// A closed broadcaster ignores revision advances.
+	b.Close()
+	revClosed := b.Revision()
+	b.AdvanceRevision()
+	if got := b.Revision(); got != revClosed {
+		t.Fatalf("Revision after AdvanceRevision on closed broadcaster = %d, want unchanged %d", got, revClosed)
+	}
+}
+
+func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	sub := b.Subscribe(board.DefaultScope)
+	_, genBefore := sub.State()
+	alpha := b.Subscribe("item.alpha")
+	if got := b.Stats().ActiveScopes; got != 2 {
+		t.Fatalf("ActiveScopes before Close = %d, want 2 (default + alpha)", got)
+	}
+
+	b.Close()
+	if _, _, err := sub.WaitAfterGen(t.Context(), genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
+		t.Fatalf("WaitAfterGen after Close = %v, want ErrBroadcasterClosed", err)
+	}
+
+	b.Reopen()
+	defer b.Close()
+
+	// Non-default scopes owned by pre-close subscriptions are removed by
+	// the reopen instead of leaking in the map.
+	if got := b.Stats().ActiveScopes; got != 1 {
+		t.Fatalf("ActiveScopes after Reopen = %d, want 1 (default only)", got)
+	}
+	alpha.Close()
+
+	// The pre-close subscription stays closed in the new epoch.
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelWait()
+	if _, _, err := sub.WaitAfterGen(waitCtx, genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
+		t.Fatalf("pre-close subscription WaitAfterGen after Reopen = %v, want ErrBroadcasterClosed", err)
+	}
+	if seq, gen := sub.State(); seq != 0 || gen != 0 {
+		t.Fatalf("pre-close subscription State after Reopen = (%d, %d), want (0, 0)", seq, gen)
+	}
+	sub.Close()
+
+	// New subscriptions publish and wake normally after the reopen.
+	fresh := b.Subscribe(board.DefaultScope)
+	defer fresh.Close()
+	_, freshGen := fresh.State()
+	b.Publish(7)
+	seq, gen, err := fresh.WaitAfterGen(waitCtx, freshGen)
+	if err != nil {
+		t.Fatalf("fresh subscription WaitAfterGen after Reopen: %v", err)
+	}
+	if seq != 7 || gen != freshGen+1 {
+		t.Fatalf("fresh subscription waiter = (seq=%d, gen=%d), want (7, %d)", seq, gen, freshGen+1)
+	}
+}
+
+func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		sub := b.Subscribe(board.DefaultScope)
+		defer sub.Close()
+		_, genBefore := sub.State()
+
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		resCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := sub.WaitAfterGen(context.Background(), genBefore)
+			resCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+
+		// Wait until the waiter is durably blocked, so the reopen below
+		// cannot be masked by the entry epoch check. A reopen while the
+		// broadcaster is already open keeps the epoch: the live wait
+		// survives the restart and wakes on the next publish.
+		synctest.Wait()
+		b.Reopen()
+		synctest.Wait()
+		select {
+		case res := <-resCh:
+			t.Fatalf("blocked subscription wait ended at open Reopen: %+v", res)
+		default:
+		}
+
+		b.Publish(1)
+		res := <-resCh
+		if res.err != nil || res.seq != 1 || res.gen != genBefore+1 {
+			t.Fatalf("subscription wait after open Reopen + Publish = (%d, %d, %v), want (1, %d, nil)", res.seq, res.gen, res.err, genBefore+1)
+		}
+	})
+}
+
+func TestBroadcasterReopenWithoutCloseKeepsRawScopeWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		resCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
+			resCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+
+		// Wait until the raw wait has registered its scope reference and
+		// blocked; a plain sleep could let scheduling reorder the steps.
+		synctest.Wait()
+
+		// An open reopen keeps the epoch and scope references, so even a
+		// fresh subscribe/release cycle cannot orphan the raw wait: the
+		// next publish to the scope still wakes it.
+		b.Reopen()
+		fresh := b.Subscribe("item.alpha")
+		fresh.Close()
+		b.PublishScopes(1, "item.alpha")
+
+		res := <-resCh
+		if res.err != nil || res.seq != 1 || res.gen != 1 {
+			t.Fatalf("raw scope wait after open Reopen = (%d, %d, %v), want (1, 1, nil)", res.seq, res.gen, res.err)
+		}
+	})
+}
+
+func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	sub := b.Subscribe(board.DefaultScope)
+	defer sub.Close()
+	seqBefore, genBefore := sub.State()
+	if seqBefore != 0 || genBefore != 0 {
+		t.Fatalf("initial State = (%d, %d), want (0, 0)", seqBefore, genBefore)
+	}
+
+	b.Seed(5)
+	if seq, gen := sub.State(); seq != 5 || gen != genBefore+1 {
+		t.Fatalf("State after Seed(5) = (%d, %d), want (5, %d)", seq, gen, genBefore+1)
+	}
+	// The seeded release satisfies a waiter on the previous generation.
+	if seq, gen, err := sub.WaitAfterGen(t.Context(), genBefore); err != nil || seq != 5 || gen != genBefore+1 {
+		t.Fatalf("WaitAfterGen after Seed = (%d, %d, %v), want (5, %d, nil)", seq, gen, err, genBefore+1)
+	}
+
+	// Seeding the same sequence again is not a new release.
+	b.Seed(5)
+	if _, gen := sub.State(); gen != genBefore+1 {
+		t.Fatalf("generation after repeated Seed(5) = %d, want unchanged %d", gen, genBefore+1)
+	}
+}
+
+// Regression: Seed must stop a pending coalesce timer before releasing.
+// Otherwise the timer later fires, sees dirty=false, and returns without
+// clearing s.timer; the next publish then mistakes the expired timer for a
+// scheduled trailing release and the final update never wakes waiters.
+func TestBroadcasterSeedStopsPendingCoalesceTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(200*time.Millisecond))
+		defer b.Close()
+
+		sub := b.Subscribe(board.DefaultScope)
+		defer sub.Close()
+
+		b.Publish(1) // immediate release (idle gap), gen 1
+		_, genAfterFirst := sub.State()
+		b.Publish(2) // coalesced: dirty, timer armed for +200ms
+
+		// Advance bubble time to +100ms (timer still outstanding), then
+		// seed-release seq 2 before it fires. The fix stops the timer here.
+		time.Sleep(100 * time.Millisecond)
+		b.Seed(2)
+		_, genSeeded := sub.State()
+		if genSeeded != genAfterFirst+1 {
+			t.Fatalf("generation after Seed(2) = %d, want %d", genSeeded, genAfterFirst+1)
+		}
+
+		// Advance past the original timer deadline (+250ms): it must not
+		// strand a stale handle. Publish(3) is still inside the 200ms
+		// window since the seed release (+100ms), so it must schedule a
+		// fresh trailing timer instead of mistaking the expired one for
+		// an armed release.
+		time.Sleep(150 * time.Millisecond)
+		b.Publish(3)
+
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		resCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := sub.WaitAfterGen(context.Background(), genSeeded)
+			resCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+		// Advancing to the trailing edge releases the waiter.
+		synctest.Wait()
+
+		res := <-resCh
+		if res.err != nil {
+			t.Fatalf("wait after Seed+Publish(3): %v", res.err)
+		}
+		if res.seq != 3 || res.gen != genSeeded+1 {
+			t.Fatalf("trailing release = (seq=%d, gen=%d), want (3, %d)", res.seq, res.gen, genSeeded+1)
+		}
+	})
+}
+
+func TestBroadcasterSeedPreservesNewerPendingSequence(t *testing.T) {
+	// Bubble time keeps all three publications and the seed at the same
+	// simulated instant, so the 200ms coalesce timer cannot fire between
+	// Publish(2) and Publish(3) and change what Seed(2) observes.
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(200*time.Millisecond))
+		defer b.Close()
+
+		sub := b.Subscribe(board.DefaultScope)
+		defer sub.Close()
+
+		b.Publish(1) // immediate release, gen 1, seq 1
+		b.Publish(2) // coalesced pending
+		b.Publish(3) // coalesced pending=3
+
+		// Seeding an older checkpoint (2) must release the newer pending
+		// sequence (3), not regress pendingSeq to the seed value.
+		b.Seed(2)
+		seq, gen := sub.State()
+		if seq != 3 || gen != 2 {
+			t.Fatalf("State after Seed(2) with pending 3 = (%d, %d), want (3, 2)", seq, gen)
+		}
+	})
+}
+
+func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		resCh := make(chan error, 1)
+		go func() {
+			resCh <- b.WaitAtLeast(context.Background(), 5)
+		}()
+		synctest.Wait()
+
+		// Close and reopen before the waiter runs again, then let the new
+		// epoch reach the target. The wait is bound to its starting epoch,
+		// so it must still report ErrBroadcasterClosed rather than nil.
+		b.Close()
+		b.Reopen()
+		b.Publish(9)
+
+		if err := <-resCh; !errors.Is(err, board.ErrBroadcasterClosed) {
+			t.Fatalf("WaitAtLeast across replacement epoch = %v, want ErrBroadcasterClosed", err)
+		}
+	})
+}
+
+func TestBroadcasterCloseStopsPendingTimers(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0, board.WithCoalesceWindow(30*time.Millisecond))
+	b.Publish(1)
+	_, genAfterFirst := b.State()
+
+	b.Publish(2) // schedules trailing-edge timer
+	b.Close()
+
+	time.Sleep(60 * time.Millisecond)
+
+	if _, gen := b.State(); gen != genAfterFirst {
+		t.Fatalf("generation advanced after Close: got %d, want %d", gen, genAfterFirst)
+	}
+}
+
+func TestBroadcasterRevisionAdvancesDuringCoalescing(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0, board.WithCoalesceWindow(150*time.Millisecond))
+	defer b.Close()
+
+	rev0 := b.Revision()
+	b.Publish(1)
+	_, genAfterFirst := b.State()
+	rev1 := b.Revision()
+	if rev1 <= rev0 {
+		t.Fatalf("Revision after first publish = %d, want > %d", rev1, rev0)
+	}
+
+	// Subsequent burst publishes keep DefaultScope.gen unchanged while advancing Revision immediately.
+	b.Publish(2)
+	b.Publish(3)
+	if _, genDuringBurst := b.State(); genDuringBurst != genAfterFirst {
+		t.Fatalf("DefaultScope gen changed inside coalesce window: got %d, want %d", genDuringBurst, genAfterFirst)
+	}
+	revBurst := b.Revision()
+	if revBurst != rev1+2 {
+		t.Fatalf("Revision during burst = %d, want %d", revBurst, rev1+2)
+	}
+
+	b.BeginReplay()
+	revReplayStart := b.Revision()
+	b.EndReplay()
+	revReplayEnd := b.Revision()
+	b.Reset()
+	revReset := b.Revision()
+	if !(revBurst < revReplayStart && revReplayStart < revReplayEnd && revReplayEnd < revReset) {
+		t.Fatalf("expected strictly monotonic revisions across replay/reset: %d < %d < %d < %d", revBurst, revReplayStart, revReplayEnd, revReset)
+	}
+}

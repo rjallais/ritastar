@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -45,17 +46,58 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 	}
 	if cfg.StoreDir != "" {
-		if err := os.MkdirAll(cfg.StoreDir, 0o755); err != nil {
+		storeDir := filepath.Clean(cfg.StoreDir)
+		// Collect the components MkdirAll is about to create (deepest
+		// first) so each one's parent can be synced afterwards.
+		var missing []string
+		for d := storeDir; ; d = filepath.Dir(d) {
+			if _, err := os.Stat(d); err == nil {
+				break
+			}
+			missing = append(missing, d)
+			if parent := filepath.Dir(d); parent == d {
+				break
+			}
+		}
+		if err := os.MkdirAll(storeDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
+		}
+		// Sync every newly created component's parent, shallowest first,
+		// so each directory entry is durable before the server accepts
+		// writes: NATS syncs parents only for directories it creates
+		// itself, and the MkdirAll above pre-creates them here. Without
+		// it a power loss could lose part or all of the store directory
+		// (acknowledged events included) while the SQLite projection
+		// survives.
+		for i := len(missing) - 1; i >= 0; i-- {
+			parentDir := filepath.Dir(missing[i])
+			parent, err := os.Open(parentDir)
+			if err != nil {
+				return nil, fmt.Errorf("open NATS store dir parent %q: %w", parentDir, err)
+			}
+			if err := parent.Sync(); err != nil {
+				_ = parent.Close()
+				return nil, fmt.Errorf("sync NATS store dir parent %q: %w", parentDir, err)
+			}
+			if err := parent.Close(); err != nil {
+				return nil, fmt.Errorf("close NATS store dir parent %q: %w", parentDir, err)
+			}
 		}
 	}
 
+	// SyncAlways makes every JetStream write fsync before it is visible as
+	// stored. That matches the SQLite store's synchronous=FULL projection
+	// commits: without it a power loss could keep the projected item and
+	// checkpoint while losing the underlying event record, and a later
+	// replay would silently drop the item. The cost is one fsync per
+	// published event, acceptable for this single-node embedded store.
 	opts := &server.Options{
 		ServerName: "ritastar",
 		Host:       host,
 		Port:       port,
 		JetStream:  true,
 		StoreDir:   cfg.StoreDir,
+		SyncAlways: true,
 		NoLog:      true,
 		NoSigs:     true,
 	}

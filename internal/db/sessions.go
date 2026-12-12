@@ -17,6 +17,7 @@ const sessionOpTimeout = 5 * time.Second
 
 var (
 	_ scs.Store         = (*SessionStore)(nil)
+	_ scs.CtxStore      = (*SessionStore)(nil)
 	_ scs.IterableStore = (*SessionStore)(nil)
 )
 
@@ -57,11 +58,26 @@ func (s *SessionStore) Close() {
 
 // Find returns the encoded session payload for token when present and unexpired.
 func (s *SessionStore) Find(token string) ([]byte, bool, error) {
+	return s.FindCtx(context.Background(), token)
+}
+
+// FindCtx is Find with a caller-supplied context: the lookup honors ctx
+// cancellation/deadline (capped at sessionOpTimeout) instead of always
+// running against a fresh background timeout. scs.SessionManager prefers
+// this method over Find when the store provides it (see doStoreFind), so
+// LoadAndSave and explicit Load calls become cancellable end to end.
+// Cancellation bounds connection-pool checkout immediately; a query step
+// already executing on a checked-out connection is bounded by SQLite's
+// busy_timeout (see db.Open) rather than interrupted mid-step.
+func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool, error) {
 	if token == "" {
 		return nil, false, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
 
 	var rows [][]byte
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
@@ -73,6 +89,13 @@ func (s *SessionStore) Find(token string) ([]byte, bool, error) {
 		return err
 	})
 	if err != nil {
+		// Normalize cancellation: a step interrupted by ctx expiry surfaces
+		// as a wrapped SQLite interrupt error; callers checking
+		// errors.Is(err, context.Canceled/DeadlineExceeded) should see the
+		// context error itself when the context is done.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
 		return nil, false, err
 	}
 	if len(rows) == 0 {
@@ -83,29 +106,59 @@ func (s *SessionStore) Find(token string) ([]byte, bool, error) {
 
 // Commit stores or updates a session token payload and its expiration timestamp.
 func (s *SessionStore) Commit(token string, b []byte, expiry time.Time) error {
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
-	defer cancel()
+	return s.CommitCtx(context.Background(), token, b, expiry)
+}
 
-	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
+// CommitCtx is Commit with a caller-supplied context (capped at
+// sessionOpTimeout), preferred by scs when the store provides it.
+func (s *SessionStore) CommitCtx(ctx context.Context, token string, b []byte, expiry time.Time) error {
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceCommitSession(tx, zz.CommitSessionParams{
 			Token:          token,
 			Data:           b,
 			ExpiryUnixNano: expiry.UnixNano(),
 		})
 	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
 }
 
 // Delete removes token from the session table.
 func (s *SessionStore) Delete(token string) error {
+	return s.DeleteCtx(context.Background(), token)
+}
+
+// DeleteCtx is Delete with a caller-supplied context (capped at
+// sessionOpTimeout), preferred by scs when the store provides it.
+func (s *SessionStore) DeleteCtx(ctx context.Context, token string) error {
 	if token == "" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), sessionOpTimeout)
+	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
-	return s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
+	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
 		return zz.OnceDeleteSessionByToken(tx, token)
 	})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+	}
+	return err
 }
 
 // All returns all active, unexpired sessions keyed by token.

@@ -2,6 +2,8 @@ package db
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -195,5 +197,53 @@ func TestSessionStoreConcurrentWriteBatchTX(t *testing.T) {
 	}
 	if firstErr != nil {
 		t.Fatalf("concurrent session write: %v", firstErr)
+	}
+}
+
+func TestSessionStoreFindCtxHonorsCancellation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "sessions-findctx.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	ss := NewSessionStore(ctx, store, 0, nil)
+	defer ss.Close()
+
+	if err := ss.Commit("tok-ctx", []byte("payload"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	// A live context finds the session.
+	if _, found, err := ss.FindCtx(ctx, "tok-ctx"); err != nil || !found {
+		t.Fatalf("FindCtx(live) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+
+	// A cancelled context fails promptly instead of querying the store:
+	// stream session revalidation relies on this to stay bounded.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, _, err := ss.FindCtx(cancelledCtx, "tok-ctx"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FindCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := ss.CommitCtx(cancelledCtx, "tok-ctx-2", []byte("x"), time.Now().Add(time.Hour)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("CommitCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+	if err := ss.DeleteCtx(cancelledCtx, "tok-ctx"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("DeleteCtx(cancelled) err = %v, want context.Canceled", err)
+	}
+
+	// Live-context commit/delete round-trip through the ctx variants.
+	if err := ss.CommitCtx(ctx, "tok-ctx-2", []byte("y"), time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("CommitCtx(live): %v", err)
+	}
+	if err := ss.DeleteCtx(ctx, "tok-ctx-2"); err != nil {
+		t.Fatalf("DeleteCtx(live): %v", err)
+	}
+	if _, found, err := ss.FindCtx(ctx, "tok-ctx-2"); err != nil || found {
+		t.Fatalf("FindCtx after DeleteCtx = (found=%v, err=%v), want (false, nil)", found, err)
 	}
 }

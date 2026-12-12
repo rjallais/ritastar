@@ -30,13 +30,19 @@ func Open(ctx context.Context, path string, shouldClear bool) (*Store, error) {
 		return nil, fmt.Errorf("read embedded migrations: %w", err)
 	}
 
+	// synchronous=FULL (not NORMAL): the board projector's checkpoint commit
+	// must be durable before Rita acks the corresponding JetStream message
+	// (it acks only after the projection handler returns). With NORMAL a
+	// power loss could roll back the last WAL commits and leave the durable
+	// consumer acked ahead of the checkpoint, losing events that will never
+	// be redelivered. FULL trades a per-commit fsync for that guarantee.
 	database, err := toolbeltdb.NewDatabase(ctx,
 		toolbeltdb.DatabaseWithFilename(path),
 		toolbeltdb.DatabaseWithMigrations(migrations),
 		toolbeltdb.DatabaseWithShouldClear(shouldClear),
 		toolbeltdb.DatabaseWithPragmas(
 			"journal_mode = WAL",
-			"synchronous = NORMAL",
+			"synchronous = FULL",
 			"busy_timeout = 5000",
 			"foreign_keys = ON",
 		),

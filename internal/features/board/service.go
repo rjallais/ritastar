@@ -1,0 +1,752 @@
+package board
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"time"
+	"uuid"
+
+	"ritastar/internal/db"
+	"ritastar/internal/db/zz"
+	"ritastar/pkg/logger"
+
+	"github.com/synadia-labs/rita"
+	"zombiezen.com/go/sqlite"
+)
+
+const (
+	ReactorName              = "board-sqlite-projector"
+	MaxRecentEvents          = 25
+	maxDecideTries           = 3
+	maxProvisionAttempts     = 3
+	defaultCoalesceWindow    = 20 * time.Millisecond
+	defaultReplayWaitTimeout = 10 * time.Second
+)
+
+// ServiceOption configures optional board Service settings.
+type ServiceOption func(*serviceOptions)
+
+type serviceOptions struct {
+	coalesceWindow time.Duration
+}
+
+// WithServiceCoalesceWindow sets the broadcaster's trailing-edge coalescing window
+// for SSE wakeups (0 disables coalescing).
+func WithServiceCoalesceWindow(d time.Duration) ServiceOption {
+	return func(o *serviceOptions) {
+		if d >= 0 {
+			o.coalesceWindow = d
+		}
+	}
+}
+
+// Snapshot captures a consistent point-in-time read-model view from SQLite.
+type Snapshot struct {
+	Items         []*zz.ItemModel
+	Events        []*zz.EventLogModel
+	CheckpointSeq uint64
+}
+
+// ActiveCount returns the number of incomplete items in the snapshot.
+func (s Snapshot) ActiveCount() int {
+	n := 0
+	for _, item := range s.Items {
+		if item.Completed == 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// Service coordinates write-side Rita commands and the read-side SQLite reactor projection.
+type Service struct {
+	es                *rita.EventStore
+	db                *db.Store
+	log               *slog.Logger
+	hub               *Broadcaster
+	readyMu           sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
+	ready             atomic.Bool
+	bound             atomic.Bool
+	replayTarget      atomic.Uint64
+	replayWaitTimeout time.Duration
+	beforeProject     atomic.Pointer[func(context.Context)]
+
+	// mu is a one-token channel used as a context-aware lifecycle lock:
+	// Start/Replay/Close can abandon lock acquisition when their context
+	// ends instead of blocking past their caller's deadline.
+	mu      chan struct{}
+	reactor rita.Reactor
+}
+
+// NewService constructs a board CQRS Service backed by Rita EventStore es and SQLite store.
+func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...ServiceOption) *Service {
+	cfg := serviceOptions{
+		coalesceWindow: defaultCoalesceWindow,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &Service{
+		es:                es,
+		db:                store,
+		log:               cmp.Or(log, slog.Default()),
+		hub:               NewBroadcaster(0, WithCoalesceWindow(cfg.coalesceWindow)),
+		replayWaitTimeout: defaultReplayWaitTimeout,
+		mu:                make(chan struct{}, 1),
+	}
+}
+
+// lockLifecycle acquires the lifecycle lock or returns ctx.Err() when the
+// caller's context ends first, so a request queued behind a long-running
+// Start/Replay returns at its own deadline instead of after the fact. The
+// returned release func must be called exactly once. Callers re-check
+// ctx.Err() after acquiring, as before.
+func (s *Service) lockLifecycle(ctx context.Context) (func(), error) {
+	select {
+	case s.mu <- struct{}{}:
+		return func() { <-s.mu }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Start initializes the projection checkpoint and binds the durable Rita reactor into SQLite.
+func (s *Service) Start(ctx context.Context, forceReplay bool) error {
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Preserve an outstanding replay target from a timed-out Replay: a
+	// normal restart must resume that rebuild (waited on below) rather
+	// than forgetting it and reporting ready mid-rebuild.
+	outstanding := s.replayTarget.Load()
+	s.readyMu.Lock()
+	s.ready.Store(false)
+	s.bound.Store(false)
+	if outstanding == 0 || forceReplay {
+		// A forced start re-derives the whole backlog (and BeginReplay
+		// rebaselines the counter to 0): any preserved absolute target
+		// from the old baseline would be unreachable, so drop it here
+		// rather than letting a failed forced start strand it.
+		s.replayTarget.Store(0)
+	}
+	s.readyMu.Unlock()
+
+	if s.reactor != nil {
+		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.reactor.Unbind(unbindCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("unbind existing reactor before start: %w", err)
+		}
+		s.reactor = nil
+	}
+	// Reopen publishing: every Start advances the render revision so
+	// pre-restart renders are never served, and a Start after Close also
+	// bumps the broadcaster epoch so projections committed afterwards
+	// notify SSE streams again. Subscriptions from before a Close stay
+	// closed via their stale epoch; subscriptions across a plain restart
+	// (no Close) survive it.
+	s.hub.Reopen()
+	if forceReplay {
+		s.hub.BeginReplay()
+		defer s.hub.EndReplay()
+	}
+	// waitTarget is an absolute replayed-counter value (sampled pre-bind
+	// inside startLocked plus the consumer backlog), so a normal restart
+	// waits for its backlog to be applied before reporting ready. The
+	// preserved outstanding target stays reachable across that restart:
+	// the replayed counter is monotonic here (only BeginReplay and Reset
+	// zero it, and both pair with a fresh consumer pending count), and
+	// publishes only increment it for applied events, so skipped
+	// re-deliveries of already-checkpointed events do not count. A forced
+	// start re-derives the whole backlog from a fresh consumer, so the
+	// stale preserved target (which retention may have made unreachable)
+	// does not apply there.
+	pending, err := s.startLocked(ctx, forceReplay)
+	if err != nil {
+		return err
+	}
+	waitTarget := pending
+	if !forceReplay && outstanding > waitTarget {
+		waitTarget = outstanding
+	}
+	if waitTarget > 0 {
+		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		err := s.hub.WaitReplayed(waitCtx, waitTarget)
+		cancel()
+		if err != nil {
+			s.readyMu.Lock()
+			s.bound.Store(true)
+			s.replayTarget.Store(waitTarget)
+			if s.hub.Replayed() >= waitTarget {
+				s.replayTarget.Store(0)
+				s.ready.Store(true)
+			}
+			s.readyMu.Unlock()
+			s.markReplayIncomplete(ctx)
+			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
+		}
+	}
+	s.readyMu.Lock()
+	s.replayTarget.Store(0)
+	s.bound.Store(true)
+	s.ready.Store(true)
+	s.readyMu.Unlock()
+	return nil
+}
+
+// Replay clears the SQLite read tables, re-projects every event from JetStream,
+// and publishes a single coalesced SSE update once caught up.
+func (s *Service) Replay(ctx context.Context) error {
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	s.readyMu.Lock()
+	s.ready.Store(false)
+	s.bound.Store(false)
+	s.replayTarget.Store(0)
+	s.readyMu.Unlock()
+
+	if s.reactor != nil {
+		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.reactor.Unbind(unbindCtx)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("unbind reactor for replay: %w", err)
+		}
+		s.reactor = nil
+	}
+
+	// Same reopen contract as Start: a Replay after Close must publish again.
+	s.hub.Reopen()
+	s.hub.BeginReplay()
+	defer s.hub.EndReplay()
+
+	pending, err := s.startLocked(ctx, true)
+	if err != nil {
+		return err
+	}
+	if pending > 0 {
+		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		err := s.hub.WaitReplayed(waitCtx, pending)
+		cancel()
+		if err != nil {
+			s.readyMu.Lock()
+			s.bound.Store(true)
+			s.replayTarget.Store(pending)
+			if s.hub.Replayed() >= pending {
+				s.replayTarget.Store(0)
+				s.ready.Store(true)
+			}
+			s.readyMu.Unlock()
+			s.markReplayIncomplete(ctx)
+			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
+		}
+	}
+	s.readyMu.Lock()
+	s.replayTarget.Store(0)
+	s.bound.Store(true)
+	s.ready.Store(true)
+	s.readyMu.Unlock()
+	return nil
+}
+
+// Close gracefully drains in-flight reactor deliveries and stops broadcaster timers.
+func (s *Service) Close(ctx context.Context) error {
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Preserve any outstanding replay target across shutdown: clearing
+	// it here would let the next Start(false) report ready before the
+	// restarted projector applies the remaining backlog. The next Start
+	// resumes (or re-derives) the wait from the preserved value.
+	s.readyMu.Lock()
+	s.ready.Store(false)
+	s.bound.Store(false)
+	s.readyMu.Unlock()
+
+	if s.reactor != nil {
+		if err := s.reactor.Unbind(ctx); err != nil {
+			// Even when the drain times out, close the hub so SSE
+			// streams terminate instead of heartbeating against a
+			// service whose reactor may still finish draining. The
+			// reactor handle is retained so Close can be retried.
+			s.hub.Close()
+			return err
+		}
+		s.reactor = nil
+	}
+	s.hub.Close()
+	return nil
+}
+
+// Ready reports whether the board projector reactor is bound and its backing SQLite store responds.
+func (s *Service) Ready(ctx context.Context) error {
+	if s == nil {
+		return errors.New("board service is not initialized")
+	}
+	if !s.ready.Load() {
+		return errors.New("board projector reactor is not ready")
+	}
+	if s.db == nil {
+		return errors.New("board read store is not initialized")
+	}
+	if err := s.db.Ping(ctx); err != nil {
+		return fmt.Errorf("board read store ping: %w", err)
+	}
+	return nil
+}
+
+// Broadcaster returns the read-model change broadcaster used by SSE streams.
+func (s *Service) Broadcaster() *Broadcaster {
+	return s.hub
+}
+
+// Snapshot reads the current projected board items, recent event log, and checkpoint sequence.
+func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
+	var snap Snapshot
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		items, err := zz.OnceListItems(tx)
+		if err != nil {
+			return fmt.Errorf("list items: %w", err)
+		}
+		events, err := zz.OnceListRecentEvents(tx, MaxRecentEvents)
+		if err != nil {
+			return fmt.Errorf("list recent events: %w", err)
+		}
+		seq, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+		if err != nil {
+			return fmt.Errorf("read projection checkpoint: %w", err)
+		}
+
+		snap = Snapshot{
+			Items:         items,
+			Events:        events,
+			CheckpointSeq: uint64(max(0, seq)),
+		}
+		return nil
+	})
+	return snap, err
+}
+
+// CreateItem validates and records a new item through Rita, returning its generated ID.
+func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, error) {
+	id := uuid.New().String()
+	_, err := s.decide(ctx, id, &CmdCreateItem{
+		Title: title,
+		Actor: actor,
+	})
+	if err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// ToggleItem sets completion on an existing item through Rita. A nil
+// completed flips the current state (legacy clients); a non-nil value sets
+// the absolute desired state, so a stale control acting on an outdated
+// view is an idempotent no-op instead of flipping the wrong way.
+func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) error {
+	_, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
+	return err
+}
+
+// RenameItem renames an existing item through Rita.
+func (s *Service) RenameItem(ctx context.Context, id, title, actor string) error {
+	_, err := s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
+	return err
+}
+
+// DeleteItem removes an existing item through Rita.
+func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
+	_, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+	return err
+}
+
+// startLocked provisions and binds the reactor and returns the absolute
+// replayed-counter value callers should wait for: the counter sampled
+// before binding plus the consumer backlog measured at bind time. With
+// no backlog it returns the current counter (already satisfied).
+func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, error) {
+	checkpoint, err := s.readCheckpoint(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	// Provision (but do not bind) the reactor durable before any reset so a
+	// JetStream provisioning failure aborts the restart with the existing
+	// readable projection and checkpoint intact, instead of leaving the
+	// board empty. The handle is discarded here; createAndBindReactor below
+	// provisions the handle it actually binds.
+	if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+		return 0, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+	}
+
+	if forceReplay || checkpoint == 0 {
+		if err := s.resetReactorCursor(ctx); err != nil {
+			return 0, err
+		}
+		checkpoint = 0
+	} else {
+		s.hub.Seed(checkpoint)
+	}
+
+	// Sampled before binding: no deliveries can increment the counter
+	// until createAndBindReactor binds, so this plus the measured backlog
+	// is the exact counter value at which the backlog is applied.
+	replayedBeforeBind := s.hub.Replayed()
+	reactor, pending, err := s.createAndBindReactor(ctx)
+	if err != nil {
+		return 0, err
+	}
+
+	s.reactor = reactor
+	s.log.Info("board CQRS projector started",
+		slog.String("reactor", ReactorName),
+		slog.Uint64("checkpoint_seq", checkpoint),
+		slog.Uint64("pending", pending),
+	)
+	return replayedBeforeBind + pending, nil
+}
+
+func reactorConfig() rita.ReactorConfig {
+	return rita.ReactorConfig{
+		Name:          ReactorName,
+		Description:   "Projects item domain events into SQLite read tables",
+		Filters:       []string{"item"},
+		MaxAckPending: 1,
+		MaxDeliver:    5,
+		AckWait:       15 * time.Second,
+	}
+}
+
+// createAndBindReactor provisions a fresh reactor handle, reads its pending
+// backlog, and binds the projection handler, retrying transient JetStream
+// failures with a short bounded backoff. Discarding a failed attempt's
+// handle is safe: Rita's Bind cleans up fully on failure (bound stays
+// false, handler context cancelled), so no failed attempt leaves a live
+// consumer behind; only the returned handle ever needs Unbind. Retrying
+// here is the service-owned
+// recovery for a provisioning failure that happens after resetReactorCursor
+// has cleared the read model: a successful retry rebinds a fresh consumer
+// that replays every event, and a persistent failure leaves the checkpoint
+// at 0 so the next Start/Replay always rebuilds from scratch.
+func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, error) {
+	var lastErr error
+	for attempt := range maxProvisionAttempts {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, 0, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
+			}
+		}
+		reactor, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+		if err != nil {
+			lastErr = fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+			continue
+		}
+		info, err := reactor.Info(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+			continue
+		}
+		var pending uint64
+		if info != nil {
+			// NumPending excludes delivered-but-unacknowledged messages,
+			// which still need projection when redelivered after a
+			// restart; include them so readiness waits for them too.
+			pending = info.NumPending + uint64(max(0, info.NumAckPending))
+		}
+		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
+			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
+			continue
+		}
+		return reactor, pending, nil
+	}
+	return nil, 0, lastErr
+}
+
+func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) {
+	if targetSeq == 0 {
+		return
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	_ = s.hub.WaitAtLeast(waitCtx, targetSeq)
+}
+
+func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, error) {
+	if !IsValidItemID(itemID) {
+		return 0, ErrInvalidItemID
+	}
+
+	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
+	cmd := &rita.Command{
+		ID:   uuid.New().String(),
+		Data: payload,
+		Meta: map[string]string{"correlation_id": corrID},
+	}
+
+	var lastErr error
+	for range maxDecideTries {
+		model := rita.NewModel(&ItemAggregate{ID: itemID})
+		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
+		if err != nil {
+			return 0, fmt.Errorf("load aggregate %s: %w", itemID, err)
+		}
+
+		emitted, seq, err := s.es.Decide(ctx, model, cmd)
+		if err == nil {
+			if len(emitted) > 0 && seq > 0 {
+				s.waitSynced(ctx, seq)
+			}
+			return seq, nil
+		}
+		if errors.Is(err, rita.ErrNoEvents) {
+			// No-op command (e.g. rename to the same title): nothing was
+			// appended, but still wait until the projection has caught
+			// up to the loaded sequence before reporting success.
+			s.waitSynced(ctx, evolveSeq)
+			return evolveSeq, nil
+		}
+		if !errors.Is(err, rita.ErrSequenceConflict) {
+			return 0, err
+		}
+		lastErr = err
+	}
+
+	return 0, fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
+}
+
+func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
+	if fn := s.beforeProject.Load(); fn != nil && *fn != nil {
+		(*fn)(ctx)
+	}
+
+	seq := e.Sequence()
+	if seq == 0 {
+		return fmt.Errorf("%w: missing stream sequence on %s", rita.ErrUnprocessable, e.Type)
+	}
+
+	itemID, ok := ParseEntityID(e.Entity)
+	if !ok {
+		return fmt.Errorf("%w: invalid entity %q", rita.ErrUnprocessable, e.Entity)
+	}
+
+	occurredAt := e.Time.UTC().Format(time.RFC3339Nano)
+	actor := NormalizeActor(e.Meta["actor"])
+	corrID := cmp.Or(e.Meta["correlation_id"], e.ID)
+
+	// Rita acks the JetStream message only after this handler returns nil,
+	// so returning success strictly after the projection+checkpoint commit
+	// keeps the consumer ack at or behind the durable checkpoint. The store
+	// runs synchronous=FULL (see internal/db) so that commit itself is
+	// durable before the ack can be sent.
+	var applied bool
+	err := s.db.WriteBatchTX(ctx, func(tx *sqlite.Conn) error {
+		checkpoint, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+		if err != nil {
+			return err
+		}
+		if int64(seq) <= checkpoint {
+			return nil
+		}
+
+		summary, err := applyEventProjection(tx, itemID, int64(seq), actor, occurredAt, e)
+		if err != nil {
+			return err
+		}
+
+		if err := zz.OnceAppendEventLog(tx, zz.AppendEventLogParams{
+			Seq:           int64(seq),
+			Entity:        e.Entity,
+			EventType:     cmp.Or(e.Type, "unknown"),
+			Actor:         actor,
+			Summary:       summary,
+			CorrelationId: corrID,
+			OccurredAt:    occurredAt,
+		}); err != nil {
+			return err
+		}
+
+		if err := zz.OnceTrimEventLog(tx, MaxRecentEvents); err != nil {
+			return err
+		}
+
+		if err := zz.OnceSaveProjectionCheckpoint(tx, zz.SaveProjectionCheckpointParams{
+			ReactorName: ReactorName,
+			LastSeq:     int64(seq),
+			UpdatedAt:   occurredAt,
+		}); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !applied {
+		return nil
+	}
+
+	s.hub.PublishScopes(seq, DefaultScope, EntityID(itemID))
+	if target := s.replayTarget.Load(); target > 0 && s.hub.Replayed() >= target {
+		s.finishLateReplayCatchup(target)
+	}
+	return nil
+}
+
+func (s *Service) finishLateReplayCatchup(target uint64) {
+	s.readyMu.Lock()
+	defer s.readyMu.Unlock()
+	if !s.bound.Load() {
+		return
+	}
+	if cur := s.replayTarget.Load(); cur == 0 || cur != target {
+		return
+	}
+	if s.hub.Replayed() >= target {
+		s.replayTarget.Store(0)
+		s.ready.Store(true)
+	}
+}
+
+func applyEventProjection(
+	tx *sqlite.Conn,
+	itemID string,
+	seq int64,
+	actor string,
+	occurredAt string,
+	e *rita.Event,
+) (string, error) {
+	switch ev := e.Data.(type) {
+	case *ItemCreated:
+		err := zz.OnceApplyItemCreated(tx, zz.ApplyItemCreatedParams{
+			Id:         itemID,
+			Title:      ev.Title,
+			Actor:      cmp.Or(ev.CreatedBy, actor),
+			Seq:        seq,
+			OccurredAt: occurredAt,
+		})
+		return fmt.Sprintf("Created %q", ev.Title), err
+
+	case *ItemToggled:
+		var completed int64
+		stateWord := "reopened"
+		if ev.Completed {
+			completed = 1
+			stateWord = "completed"
+		}
+		err := zz.OnceApplyItemToggled(tx, zz.ApplyItemToggledParams{
+			Completed:  completed,
+			Actor:      cmp.Or(ev.ToggledBy, actor),
+			Seq:        seq,
+			OccurredAt: occurredAt,
+			Id:         itemID,
+		})
+		return fmt.Sprintf("Marked item %s", stateWord), err
+
+	case *ItemRenamed:
+		err := zz.OnceApplyItemRenamed(tx, zz.ApplyItemRenamedParams{
+			Title:      ev.Title,
+			Actor:      cmp.Or(ev.RenamedBy, actor),
+			Seq:        seq,
+			OccurredAt: occurredAt,
+			Id:         itemID,
+		})
+		return fmt.Sprintf("Renamed to %q", ev.Title), err
+
+	case *ItemDeleted:
+		err := zz.OnceApplyItemDeleted(tx, zz.ApplyItemDeletedParams{
+			Id:  itemID,
+			Seq: seq,
+		})
+		return "Deleted item", err
+
+	default:
+		return fmt.Sprintf("Observed %s", e.Type), nil
+	}
+}
+
+func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
+	var seq int64
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		var err error
+		seq, err = zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+		return err
+	})
+	if err != nil {
+		return 0, fmt.Errorf("read board checkpoint: %w", err)
+	}
+	return uint64(max(0, seq)), nil
+}
+
+// markReplayIncomplete durably records that the projection may not
+// reflect the whole stream: it deletes the checkpoint row, which the next
+// start reads as checkpoint 0 and therefore rebuilds the projection from
+// scratch instead of trusting a positive checkpoint. Within this process
+// the in-memory replay target still drives late catch-up readiness; the
+// next applied event re-creates the checkpoint row. This covers service
+// instance replacement (new process), where the in-memory target is lost
+// and consumer backlog alone cannot prove a prior replay completed (for
+// example after retention discarded unacknowledged events).
+func (s *Service) markReplayIncomplete(ctx context.Context) {
+	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
+	}); err != nil {
+		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
+	}
+}
+
+func (s *Service) resetReactorCursor(ctx context.Context) error {
+	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
+		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
+	}
+
+	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := zz.OnceClearItems(tx); err != nil {
+			return err
+		}
+		if err := zz.OnceClearEventLog(tx); err != nil {
+			return err
+		}
+		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
+	}); err != nil {
+		return err
+	}
+	// The clear has committed: advance the render revision so any render
+	// cached under the pre-clear revision (e.g. one taken between
+	// BeginReplay and this commit, or on the checkpoint==0 path where no
+	// replay bracket bumps the revision) can no longer be served.
+	s.hub.AdvanceRevision()
+	return nil
+}

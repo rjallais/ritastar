@@ -3,6 +3,7 @@ package httpencode
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -334,15 +335,19 @@ func (e *Encoders) Close() error {
 
 // Encode compresses raw using coding ("br", "zstd", "gzip", or "identity").
 func (e *Encoders) Encode(coding string, raw []byte) ([]byte, error) {
+	return e.encode(context.Background(), coding, raw)
+}
+
+func (e *Encoders) encode(ctx context.Context, coding string, raw []byte) ([]byte, error) {
 	switch coding {
 	case "identity", "":
 		return raw, nil
 	case "zstd":
 		return e.zstd.EncodeAll(raw, nil), nil
 	case "br":
-		return e.encodeBrotli(raw, 0)
+		return e.encodeBrotli(ctx, raw, 0)
 	case "gzip":
-		return e.encodeGzip(raw)
+		return e.encodeGzip(ctx, raw)
 	default:
 		return nil, errors.New("unsupported encoding: " + coding)
 	}
@@ -350,13 +355,20 @@ func (e *Encoders) Encode(coding string, raw []byte) ([]byte, error) {
 
 // EncodeHTML compresses HTML with an early decodable frame so the browser can parse and paint
 // above-the-fold content (inline CSS + main heading) before the full document finishes arriving.
-func (e *Encoders) EncodeHTML(coding string, raw, flushMarker []byte, firstFrame int) ([]byte, error) {
+// Writer-pool acquisition observes ctx: if ctx expires while every pooled
+// Brotli/gzip writer is in use, EncodeHTML returns ctx.Err() instead of
+// waiting past the caller's deadline (the zstd path allocates per call and
+// never waits on the pool).
+func (e *Encoders) EncodeHTML(ctx context.Context, coding string, raw, flushMarker []byte, firstFrame int) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if coding == "identity" || coding == "" {
 		return raw, nil
 	}
 	if coding == "br" && len(flushMarker) > 0 {
 		if before, _, found := bytes.Cut(raw, flushMarker); found {
-			return e.encodeBrotli(raw, len(before)+len(flushMarker))
+			return e.encodeBrotli(ctx, raw, len(before)+len(flushMarker))
 		}
 	}
 	if coding == "zstd" {
@@ -377,12 +389,17 @@ func (e *Encoders) EncodeHTML(coding string, raw, flushMarker []byte, firstFrame
 			return e.zstd.EncodeAll(raw[splitAt:], first), nil
 		}
 	}
-	return e.Encode(coding, raw)
+	return e.encode(ctx, coding, raw)
 }
 
-func (e *Encoders) encodeBrotli(raw []byte, flushAt int) ([]byte, error) {
+func (e *Encoders) encodeBrotli(ctx context.Context, raw []byte, flushAt int) ([]byte, error) {
 	var buf bytes.Buffer
-	writer := <-e.br
+	var writer *brotli.Writer
+	select {
+	case writer = <-e.br:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	defer func() {
 		writer.Reset(io.Discard)
 		e.br <- writer
@@ -411,9 +428,14 @@ func (e *Encoders) encodeBrotli(raw []byte, flushAt int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func (e *Encoders) encodeGzip(raw []byte) ([]byte, error) {
+func (e *Encoders) encodeGzip(ctx context.Context, raw []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	writer := <-e.gzip
+	var writer *gzip.Writer
+	select {
+	case writer = <-e.gzip:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 	defer func() {
 		writer.Reset(io.Discard)
 		e.gzip <- writer

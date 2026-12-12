@@ -1,0 +1,1174 @@
+package board
+
+import (
+	"bytes"
+	"cmp"
+	"compress/gzip"
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"log/slog"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+	"uuid"
+
+	"ritastar/internal/datastarstream"
+	"ritastar/internal/features/auth"
+	"ritastar/internal/features/board/pages"
+	"ritastar/internal/features/common"
+	"ritastar/internal/httpencode"
+	"ritastar/internal/static"
+
+	"github.com/alexedwards/scs/v2"
+	"github.com/go-chi/chi/v5"
+	"github.com/klauspost/compress/zstd"
+	"github.com/starfederation/datastar-go/datastar"
+)
+
+const (
+	sessionActorKey           = "actor"
+	defaultSSEKeepalive       = 20 * time.Second
+	defaultShutdownWriteGrace = 500 * time.Millisecond
+	// sessionLookupWaitTimeout bounds how long a stream waits for its
+	// session revalidation result before failing closed (closing the
+	// stream, which reconnects and revalidates). The lookup goroutine
+	// itself keeps its semaphore slot until the store read actually
+	// returns, even after callers stop waiting.
+	sessionLookupWaitTimeout = 2 * time.Second
+	// maxConcurrentSessionLookups bounds parallel per-token session
+	// revalidation lookups; distinct tokens never serialize behind one
+	// another beyond this small concurrency budget.
+	maxConcurrentSessionLookups = 4
+)
+
+// errUnsupportedCommandBody rejects command bodies that are neither
+// Datastar JSON signals nor supported form encodings, instead of silently
+// treating them as empty forms (which would turn an absolute toggle into
+// a legacy flip, create with an empty title, and similar surprises).
+var errUnsupportedCommandBody = errors.New("unsupported command body")
+
+type commandSignals struct {
+	Title     string `json:"title"`
+	Actor     string `json:"actor"`
+	Completed string `json:"completed"`
+}
+
+// TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
+type TelemetryStats struct {
+	RenderCache    RenderCacheStats `json:"render_cache"`
+	GuestPageCache RenderCacheStats `json:"guest_page_cache"`
+	NotModified304 uint64           `json:"not_modified_304"`
+	Broadcaster    BroadcasterStats `json:"broadcaster"`
+	PatchesSent    uint64           `json:"patches_sent"`
+	DigestSkips    uint64           `json:"digest_skips"`
+}
+
+type boardAccess uint8
+
+const (
+	boardAccessGuest boardAccess = iota
+	boardAccessMember
+	boardAccessAdmin
+)
+
+type renderCacheKey struct {
+	rev    uint64
+	access boardAccess
+}
+
+type guestPageCacheKey struct {
+	rev        uint64
+	theme      string
+	encoding   string
+	cssVersion string
+}
+
+// Handlers exposes HTTP and Datastar SSE endpoints for the board feature.
+type Handlers struct {
+	service            *Service
+	session            *scs.SessionManager
+	log                *slog.Logger
+	isDev              bool
+	bootID             string
+	authEnabled        bool
+	keepalive          time.Duration
+	shutdownCtx        context.Context
+	shutdownWriteGrace time.Duration
+	renders            *flightCache[renderCacheKey, renderedBoard]
+	guestPages         *flightCache[guestPageCacheKey, renderedGuestPage]
+	cachedEncoders     *httpencode.Encoders
+	liveEncoders       *httpencode.Encoders
+	patchesSent        atomic.Uint64
+	digestSkips        atomic.Uint64
+	notModified304     atomic.Uint64
+	// sessionLookups tracks in-flight background session revalidations
+	// keyed by token (see sessionStillAuthenticated): streams sharing a
+	// token share one lookup, streams with different tokens run their own
+	// up to maxConcurrentSessionLookups in parallel.
+	sessionLookupMu sync.Mutex
+	sessionLookups  map[string]*sessionLookup
+	lookupSem       chan struct{}
+}
+
+// sessionLookup is one in-flight session revalidation: done is closed
+// after valid is set, so waiters may read valid after <-done.
+type sessionLookup struct {
+	token string
+	done  chan struct{}
+	valid bool
+}
+
+// NewHandlers constructs board Handlers.
+func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger, isDev bool, bootID string) *Handlers {
+	lg := cmp.Or(log, slog.Default())
+	cachedEnc, cachedErr := httpencode.NewEncoders(httpencode.EncoderOptions{
+		BrotliQuality: 5,
+		BrotliWindow:  17,
+		ZstdLevel:     zstd.SpeedDefault,
+		ZstdWindow:    17,
+		GzipLevel:     gzip.DefaultCompression,
+	})
+	if cachedErr != nil {
+		lg.Error("init cached encoders failed; falling back to identity encoding", slog.Any("error", cachedErr))
+	}
+	liveEnc, liveErr := httpencode.NewEncoders(httpencode.EncoderOptions{
+		BrotliQuality: 3,
+		BrotliWindow:  17,
+		ZstdLevel:     zstd.SpeedFastest,
+		ZstdWindow:    17,
+		GzipLevel:     gzip.DefaultCompression,
+	})
+	if liveErr != nil {
+		lg.Error("init live encoders failed; falling back to identity encoding", slog.Any("error", liveErr))
+	}
+	return &Handlers{
+		service:            service,
+		session:            session,
+		log:                lg,
+		sessionLookups:     make(map[string]*sessionLookup),
+		lookupSem:          make(chan struct{}, maxConcurrentSessionLookups),
+		isDev:              isDev,
+		bootID:             bootID,
+		keepalive:          defaultSSEKeepalive,
+		shutdownWriteGrace: defaultShutdownWriteGrace,
+		renders:            newFlightCache[renderCacheKey, renderedBoard](),
+		guestPages:         newFlightCacheWithCap[guestPageCacheKey, renderedGuestPage](maxCachedGuestPages),
+		cachedEncoders:     cachedEnc,
+		liveEncoders:       liveEnc,
+	}
+}
+
+// SetAuthEnabled toggles authenticated UI controls and role-scoped board rendering.
+func (h *Handlers) SetAuthEnabled(enabled bool) {
+	h.authEnabled = enabled
+}
+
+// SetKeepaliveInterval overrides the SSE comment heartbeat interval (primarily for tests).
+func (h *Handlers) SetKeepaliveInterval(d time.Duration) {
+	h.keepalive = d
+}
+
+// SetShutdownContext attaches a server shutdown context that terminates open SSE streams
+// promptly without canceling in-flight non-streaming HTTP requests.
+func (h *Handlers) SetShutdownContext(ctx context.Context) {
+	h.shutdownCtx = ctx
+}
+
+// SetShutdownWriteGrace overrides the grace window before stalled SSE writes are aborted on shutdown.
+func (h *Handlers) SetShutdownWriteGrace(d time.Duration) {
+	h.shutdownWriteGrace = d
+}
+
+// RenderCacheStats returns single-flight board render cache counters.
+func (h *Handlers) RenderCacheStats() RenderCacheStats {
+	return h.renders.stats()
+}
+
+// Telemetry returns a snapshot of board render-cache, broadcaster, and SSE frame counters.
+func (h *Handlers) Telemetry() TelemetryStats {
+	var broadcaster BroadcasterStats
+	if h.service != nil && h.service.Broadcaster() != nil {
+		broadcaster = h.service.Broadcaster().Stats()
+	}
+	return TelemetryStats{
+		RenderCache:    h.renders.stats(),
+		GuestPageCache: h.guestPages.stats(),
+		NotModified304: h.notModified304.Load(),
+		Broadcaster:    broadcaster,
+		PatchesSent:    h.patchesSent.Load(),
+		DigestSkips:    h.digestSkips.Load(),
+	}
+}
+
+func accessString(access boardAccess) string {
+	switch access {
+	case boardAccessAdmin:
+		return "admin"
+	case boardAccessMember:
+		return "member"
+	default:
+		return "guest"
+	}
+}
+
+func (h *Handlers) accessForContext(ctx context.Context) boardAccess {
+	if !h.authEnabled {
+		return boardAccessAdmin
+	}
+	u := auth.UserFromContext(ctx)
+	switch {
+	case CanReplay(u):
+		return boardAccessAdmin
+	case CanMutate(u):
+		return boardAccessMember
+	default:
+		return boardAccessGuest
+	}
+}
+
+func (h *Handlers) renderBoardForRevision(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, error) {
+	rendered, _, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
+	return rendered, err
+}
+
+func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, bool, error) {
+	return h.renders.getWithHit(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
+		snap, err := h.service.Snapshot(readCtx)
+		if err != nil {
+			return renderedBoard{}, err
+		}
+		return renderBoardRegion(readCtx, toBoardView(snap, access))
+	})
+}
+
+// Index renders the initial SSR board page from the SQLite read model.
+func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rev := h.service.Broadcaster().Revision()
+	access := h.accessForContext(ctx)
+
+	if h.authEnabled && access == boardAccessGuest {
+		h.serveGuestIndex(w, r, rev)
+		return
+	}
+
+	started := time.Now()
+	rendered, hit, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
+	dur := time.Since(started)
+	if err != nil {
+		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
+		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		return
+	}
+
+	cacheDesc := "miss"
+	if hit {
+		cacheDesc = "hit"
+	}
+	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
+
+	actor := h.actorForDisplay(ctx)
+	h.renderIndex(w, r, indexRenderOpts{
+		rendered: &rendered,
+		actor:    actor,
+		status:   http.StatusOK,
+	})
+}
+
+func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64) {
+	ctx := r.Context()
+	httpencode.Vary(w.Header(), "Cookie")
+	httpencode.VaryAcceptEncoding(w.Header())
+
+	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.StaticOrder)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if h.cachedEncoders == nil {
+		// No encoders: serve (and cache under) identity only, so cached
+		// bytes are never labelled with a negotiated content encoding
+		// they were not actually encoded with.
+		coding = "identity"
+	}
+
+	key := guestPageCacheKey{
+		rev:        rev,
+		theme:      common.ThemeFromSession(ctx, h.session),
+		encoding:   coding,
+		cssVersion: static.AssetVersion("css/app.css"),
+	}
+
+	started := time.Now()
+	page, hit, err := h.guestPages.getWithHit(ctx, key, func(readCtx context.Context) (renderedGuestPage, error) {
+		rendered, err := h.renderBoardForRevision(readCtx, rev, boardAccessGuest)
+		if err != nil {
+			return renderedGuestPage{}, err
+		}
+		props := h.buildIndexProps(readCtx, indexRenderOpts{
+			rendered: &rendered,
+			actor:    "anonymous",
+			status:   http.StatusOK,
+		})
+		props.Meta.Theme = key.theme
+
+		buf := httpencode.AcquireBuffer()
+		defer httpencode.ReleaseBuffer(buf)
+		if err := pages.Index(props).Render(readCtx, buf); err != nil {
+			return renderedGuestPage{}, err
+		}
+
+		body := bytes.Clone(buf.Bytes())
+		if coding != "identity" {
+			encoded, err := h.cachedEncoders.EncodeHTML(readCtx, coding, body, []byte("</h1>"), 32<<10)
+			if err != nil {
+				return renderedGuestPage{}, err
+			}
+			body = encoded
+		}
+		return renderedGuestPage{
+			body: body,
+			etag: httpencode.WeakETag(body),
+		}, nil
+	})
+	dur := time.Since(started)
+	if err != nil {
+		h.log.ErrorContext(ctx, "render guest board page", slog.Any("error", err))
+		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		return
+	}
+
+	cacheDesc := "miss"
+	if hit {
+		cacheDesc = "hit"
+	}
+	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
+	w.Header().Set("Cache-Control", "private, no-cache")
+	w.Header().Set("ETag", page.etag)
+
+	if httpencode.MatchesETag(r.Header.Values("If-None-Match"), page.etag) {
+		h.notModified304.Add(1)
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := httpencode.WriteEncoded(w, r, http.StatusOK, coding, page.body); err != nil {
+		h.log.DebugContext(ctx, "write guest index response", slog.Any("error", err))
+	}
+}
+
+// CreateItem validates and executes CmdCreateItem through Rita.
+func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+
+	sigs, err := h.readCommandInput(w, r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+	if _, err := h.service.CreateItem(ctx, sigs.Title, actor); err != nil {
+		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
+			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
+			return
+		}
+		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
+		http.Error(w, "failed to create item", http.StatusInternalServerError)
+		return
+	}
+
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(ctx, sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"title":       "",
+			"_error":      "",
+			"_boardError": "",
+			"actor":       actor,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// ToggleItem sets completion for an item through Rita. The desired state
+// arrives as the form's hidden "completed" field (absolute, so a control
+// rendered from a stale view cannot flip the item the wrong way); absent
+// or empty values fall back to the legacy flip behaviour.
+func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(w, r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+
+	var desired *bool
+	if sigs.Completed != "" {
+		v, parseErr := strconv.ParseBool(sigs.Completed)
+		if parseErr != nil {
+			http.Error(w, "invalid completed value", http.StatusBadRequest)
+			return
+		}
+		desired = &v
+	}
+
+	if err := h.service.ToggleItem(ctx, id, desired, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, "")
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "toggle item command failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "command failed", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// RenameItem renames an existing item through Rita, treating identical titles as an idempotent no-op.
+func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(w, r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+	if err := h.service.RenameItem(ctx, id, sigs.Title, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, err.Error())
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, id)
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "rename item command failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "failed to rename item", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(ctx, sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			// Editor/error clearing is conditional client-side (only when
+			// this item is still the active editor); the settled ID is
+			// the signal it keys on.
+			"_renameSettledId": id,
+			"_boardError":      "",
+			"actor":            actor,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// DeleteItem deletes an item through Rita.
+func (h *Handlers) DeleteItem(w http.ResponseWriter, r *http.Request) {
+	h.mutateItem(w, r, h.service.DeleteItem)
+}
+
+// Replay wipes the SQLite projection and rebuilds it from the JetStream EventStore.
+func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	if err := ctx.Err(); err != nil {
+		return
+	}
+	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := h.service.Replay(replayCtx); err != nil {
+		h.log.ErrorContext(ctx, "replay read model failed", slog.Any("error", err))
+		http.Error(w, "failed to replay read model", http.StatusInternalServerError)
+		return
+	}
+
+	if isDatastarRequest(r) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// Stream pushes live SQLite read-model updates over Datastar SSE whenever the Rita reactor commits.
+func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
+	reqCtx := r.Context()
+	if h.shutdownCtx != nil && h.shutdownCtx.Err() != nil {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if scope != "" {
+		if _, ok := ParseEntityID(scope); !ok {
+			http.Error(w, ErrInvalidItemID.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	streamCtx, cancelStream := mergeShutdownContext(w, reqCtx, h.shutdownCtx, h.shutdownWriteGrace)
+	defer cancelStream()
+
+	sse := h.newSSE(w, r)
+	if sse == nil {
+		return
+	}
+
+	var connPatches, connSkips uint64
+	defer func() {
+		h.closeSSE(reqCtx, sse)
+		st := sse.Stats()
+		h.log.DebugContext(reqCtx, "board sse telemetry",
+			slog.String("scope", scope),
+			slog.String("encoding", st.Encoding),
+			slog.Uint64("raw_bytes", st.RawBytes),
+			slog.Uint64("wire_bytes", st.WireBytes),
+			slog.Float64("savings_ratio", compressionSavingsRatio(st.RawBytes, st.WireBytes)),
+			slog.Uint64("patches", connPatches),
+			slog.Uint64("digest_skips", connSkips),
+			slog.Uint64("keepalives", st.Keepalives),
+		)
+	}()
+
+	sub := h.service.Broadcaster().Subscribe(scope)
+	defer sub.Close()
+
+	access := h.accessForContext(reqCtx)
+	// An authenticated stream must not keep rendering member/admin controls
+	// after its session is destroyed elsewhere (e.g. logout in another
+	// tab). Remember the session token and revalidate it against the store
+	// before each patch; guests and auth-disabled deployments skip this.
+	sessionToken := ""
+	if h.authEnabled && access != boardAccessGuest && h.session != nil {
+		if cookie, err := r.Cookie(h.session.Cookie.Name); err == nil {
+			sessionToken = cookie.Value
+		}
+	}
+	keepalive := h.keepalive
+	if keepalive <= 0 {
+		keepalive = defaultSSEKeepalive
+	}
+	primedDigest := strings.TrimSpace(r.URL.Query().Get("d"))
+	primedPending := primedDigest != ""
+	var lastDigest string
+
+	// The stream URL carries the access tier the page was rendered with.
+	// If it no longer matches this connection's tier (e.g. the session was
+	// destroyed and this reconnect is a guest), the page shell outside the
+	// board region (create form, signed-in banner) is stale: signal the
+	// client to reload, then close this stream so its finish handler runs.
+	accessMismatch := false
+	switch ssrAccess := strings.TrimSpace(r.URL.Query().Get("a")); ssrAccess {
+	case "guest", "member", "admin":
+		accessMismatch = ssrAccess != accessString(access)
+	}
+
+	if err := sse.MarshalAndPatchSignals(map[string]any{
+		"_streamState":    "live",
+		"_accessMismatch": accessMismatch,
+	}); err != nil {
+		return
+	}
+	if accessMismatch {
+		return
+	}
+
+	for {
+		if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+			return
+		}
+		_, scopeGenBefore := sub.State()
+		rev := h.service.Broadcaster().Revision()
+		rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
+		if err != nil {
+			if streamCtx.Err() == nil {
+				h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
+			}
+			return
+		}
+
+		if primedPending {
+			primedPending = false
+			if subtle.ConstantTimeCompare([]byte(primedDigest), []byte(rendered.Digest)) == 1 {
+				lastDigest = rendered.Digest
+			}
+		}
+
+		if rendered.Digest != lastDigest {
+			// Revalidate after the render wait as well: a logout that
+			// completed while this render was waiting on a cache fill must
+			// not produce one last member/admin patch.
+			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				return
+			}
+			if err := sse.PatchElements(rendered.HTML); err != nil {
+				return
+			}
+			lastDigest = rendered.Digest
+			connPatches++
+			h.patchesSent.Add(1)
+		} else {
+			connSkips++
+			h.digestSkips.Add(1)
+		}
+
+		for {
+			waitCtx, cancel := context.WithTimeout(streamCtx, keepalive)
+			_, _, waitErr := sub.WaitAfterGen(waitCtx, scopeGenBefore)
+			cancel()
+			if waitErr == nil {
+				break
+			}
+			if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
+				return
+			}
+			// Idle boards must still notice a destroyed session instead of
+			// heartbeating a revoked connection indefinitely.
+			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				return
+			}
+			if err := sse.Keepalive(); err != nil {
+				return
+			}
+		}
+
+		if sse.IsClosed() {
+			return
+		}
+	}
+}
+
+// sessionStillAuthenticated reports whether token still resolves to a stored
+// session carrying an authenticated user. It loads a fresh copy from the
+// store because the stream's request context holds the connect-time snapshot,
+// which cannot observe a later Destroy or RenewToken from another request.
+// Store errors are treated as "still authenticated" so a transient failure
+// does not kill live streams; the next patch revalidates again.
+//
+// Lookups are coalesced per token: concurrent streams sharing a token
+// share one result, while streams with different tokens run their own
+// lookups in parallel up to a small concurrency bound — another token's
+// result is never accepted as proof for this token. If ctx ends while
+// waiting (stream shutdown or disconnect), the caller abandons the wait
+// and reports false so no further frame is sent on a stream that is
+// going away.
+func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	h.sessionLookupMu.Lock()
+	if h.sessionLookups == nil {
+		h.sessionLookups = make(map[string]*sessionLookup)
+	}
+	if h.lookupSem == nil {
+		h.lookupSem = make(chan struct{}, maxConcurrentSessionLookups)
+	}
+	lk := h.sessionLookups[token]
+	if lk == nil {
+		lk = &sessionLookup{token: token, done: make(chan struct{})}
+		h.sessionLookups[token] = lk
+		h.sessionLookupMu.Unlock()
+		go h.runSessionLookup(ctx, lk)
+	} else {
+		h.sessionLookupMu.Unlock()
+	}
+	waitTimer := time.NewTimer(sessionLookupWaitTimeout)
+	defer waitTimer.Stop()
+	select {
+	case <-lk.done:
+		// Both cases may have become ready together; never authorize a
+		// new frame on a cancelled stream.
+		if ctx.Err() != nil {
+			return false
+		}
+		return lk.valid
+	case <-ctx.Done():
+		return false
+	case <-waitTimer.C:
+		return false
+	}
+}
+
+// runSessionLookup executes one session revalidation for lk and publishes
+// the result by closing lk.done. The lookup context is bounded and derived
+// from Background, NOT from the caller's ctx: the stream context carries
+// connect-time session data, and scs Load returns that snapshot unchanged
+// without querying the store when the context already has session data —
+// revocation in another request would never be observed. The lookup is
+// deliberately NOT cancelled when the launching stream goes away: other
+// streams sharing this token are waiting on the result, and the lookup's
+// own one-second bound finishes it promptly regardless. (The launching
+// stream still stops waiting immediately via its own ctx.Done case.) An
+// already-executing SQLite step cannot be interrupted by ctx (toolbelt
+// does not wire ctx into sqlite3_interrupt), but it is a point query
+// bounded by the store's busy_timeout.
+func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
+	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	// Bound parallel lookups across distinct tokens. Admission timeout is
+	// local capacity exhaustion, NOT a store error: fail closed so a
+	// revoked session cannot pass revalidation unchecked — the stream
+	// closes, reconnects, and revalidates then.
+	valid := true
+	select {
+	case h.lookupSem <- struct{}{}:
+		defer func() { <-h.lookupSem }()
+		freshCtx, err := h.session.Load(loadCtx, lk.token)
+		if err != nil {
+			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				// A lookup that ran past its deadline after admission
+				// proves nothing about this token: fail closed like the
+				// admission-timeout branch instead of passing unchecked.
+				valid = false
+			}
+		} else if loadCtx.Err() != nil {
+			// Load succeeded but only after the deadline expired (the
+			// step completed late): the result may predate a revocation
+			// that happened while it was blocked, so do not accept it.
+			valid = false
+		} else {
+			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
+		}
+	case <-loadCtx.Done():
+		valid = false
+	}
+
+	lk.valid = valid
+	h.sessionLookupMu.Lock()
+	if h.sessionLookups[lk.token] == lk {
+		delete(h.sessionLookups, lk.token)
+	}
+	h.sessionLookupMu.Unlock()
+	close(lk.done)
+}
+
+func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {
+	if shutdownCtx == nil {
+		return reqCtx, func() {}
+	}
+	ctx, cancel := context.WithCancel(reqCtx)
+	done := make(chan struct{})
+	stop := context.AfterFunc(shutdownCtx, func() {
+		defer close(done)
+		cancel()
+		if w != nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
+		}
+	})
+	return ctx, func() {
+		if !stop() {
+			<-done
+		}
+		cancel()
+	}
+}
+
+func (h *Handlers) mutateItem(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(ctx context.Context, id, actor string) error,
+) {
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(w, r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+
+	if err := fn(ctx, id, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, "")
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "item mutation failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "command failed", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
+	sse := h.newSSE(w, r)
+	if sse == nil {
+		return
+	}
+	defer h.closeSSE(r.Context(), sse)
+	// Stale patches carry only the board error (plus the settled rename
+	// ID for rename-originated ones): clearing editor/rename-error state
+	// or patching actor here would clobber newer client state belonging
+	// to a different row or later edits. The client clears its editor
+	// conditionally when the settled ID matches the active editor.
+	patch := map[string]any{
+		"_boardError": "That item was already deleted or no longer exists.",
+	}
+	if settledRenameID != "" {
+		patch["_renameSettledId"] = settledRenameID
+	}
+	_ = sse.MarshalAndPatchSignals(patch)
+}
+
+func (h *Handlers) respondValidationError(
+	w http.ResponseWriter,
+	r *http.Request,
+	isDatastar bool,
+	actor, title, msg string,
+) {
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(r.Context(), sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_error": msg,
+			"actor":  actor,
+		})
+		return
+	}
+
+	rev := h.service.Broadcaster().Revision()
+	rendered, err := h.renderBoardForRevision(r.Context(), rev, h.accessForContext(r.Context()))
+	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	h.renderIndex(w, r, indexRenderOpts{
+		rendered:   &rendered,
+		actor:      actor,
+		formTitle:  title,
+		titleError: msg,
+		status:     http.StatusUnprocessableEntity,
+	})
+}
+
+func (h *Handlers) respondRenameValidationError(
+	w http.ResponseWriter,
+	r *http.Request,
+	isDatastar bool,
+	itemID, actor, title, msg string,
+) {
+	if isDatastar {
+		sse := h.newSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(r.Context(), sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_editingId":       itemID,
+			"_renameError":     msg,
+			"_renameSettledId": itemID,
+			"actor":            actor,
+		})
+		return
+	}
+
+	snap, err := h.service.Snapshot(r.Context())
+	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	h.renderIndex(w, r, indexRenderOpts{
+		snap:         snap,
+		actor:        actor,
+		renameItemID: itemID,
+		renameTitle:  title,
+		renameError:  msg,
+		status:       http.StatusUnprocessableEntity,
+	})
+}
+
+type indexRenderOpts struct {
+	snap         Snapshot
+	rendered     *renderedBoard
+	actor        string
+	formTitle    string
+	titleError   string
+	renameItemID string
+	renameTitle  string
+	renameError  string
+	status       int
+}
+
+func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pages.IndexProps {
+	access := h.accessForContext(ctx)
+	view := toBoardView(opts.snap, access)
+	view.RenameItemID = opts.renameItemID
+	view.RenameTitle = opts.renameTitle
+	view.RenameError = opts.renameError
+
+	var boardHTML, boardDigest string
+	switch {
+	case opts.renameItemID != "":
+		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
+	case opts.rendered != nil:
+		boardHTML = opts.rendered.HTML
+		boardDigest = opts.rendered.Digest
+	default:
+		if rendered, err := renderBoardRegion(ctx, view); err == nil {
+			boardHTML = rendered.HTML
+			boardDigest = rendered.Digest
+		}
+	}
+
+	return pages.IndexProps{
+		Meta: common.PageMeta{
+			Title:       "Board",
+			Theme:       common.ThemeFromSession(ctx, h.session),
+			BootID:      h.bootID,
+			IsDev:       h.isDev,
+			AuthEnabled: h.authEnabled,
+			User:        navUserFromContext(ctx),
+		},
+		Board:       view,
+		BoardHTML:   boardHTML,
+		BoardDigest: boardDigest,
+		AuthEnabled: h.authEnabled,
+		CanMutate:   access >= boardAccessMember,
+		Actor:       opts.actor,
+		FormTitle:   opts.formTitle,
+		TitleError:  opts.titleError,
+	}
+}
+
+func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts indexRenderOpts) {
+	ctx := r.Context()
+	props := h.buildIndexProps(ctx, opts)
+
+	buf := httpencode.AcquireBuffer()
+	defer httpencode.ReleaseBuffer(buf)
+	if err := pages.Index(props).Render(ctx, buf); err != nil {
+		h.log.ErrorContext(ctx, "render index page", slog.Any("error", err))
+		http.Error(w, "failed to render board", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Negotiate only among encodings this handler can actually serve:
+	// without live encoders that is identity alone (406 unless the client
+	// accepts it), never a silent identity body under a negotiated label.
+	order := httpencode.LiveOrder
+	if h.liveEncoders == nil {
+		order = []string{"identity"}
+	}
+	httpencode.VaryAcceptEncoding(w.Header())
+	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), order)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if coding != "identity" {
+		encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10)
+		if err == nil {
+			if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
+				h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
+			}
+			return
+		}
+		if ctx.Err() != nil {
+			// Cancelled mid-encode (e.g. waiting on the encoder pool):
+			// do not fall back to an identity body the client may not
+			// have accepted; the request is going away anyway.
+			h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
+			return
+		}
+		h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
+	}
+
+	if err := httpencode.WriteEncoded(w, r, opts.status, "identity", buf.Bytes()); err != nil {
+		h.log.DebugContext(ctx, "write index page", slog.Any("error", err))
+	}
+}
+
+func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDatastar bool) (commandSignals, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var sigs commandSignals
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if isDatastar && strings.EqualFold(mediaType, "application/json") {
+		if err := datastar.ReadSignals(r, &sigs); err != nil {
+			return sigs, err
+		}
+		return sigs, nil
+	}
+	if mediaType != "" && mediaType != "application/x-www-form-urlencoded" && mediaType != "multipart/form-data" {
+		return sigs, errUnsupportedCommandBody
+	}
+	if err := r.ParseForm(); err != nil {
+		return sigs, err
+	}
+	sigs.Title = r.PostFormValue("title")
+	sigs.Actor = r.PostFormValue("actor")
+	sigs.Completed = r.PostFormValue("completed")
+	return sigs, nil
+}
+
+func (h *Handlers) actorForDisplay(ctx context.Context) string {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return NormalizeActor(user.DisplayName)
+	}
+	if h.authEnabled {
+		return "anonymous"
+	}
+	if h.session != nil {
+		if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
+			return existing
+		}
+	}
+	return "anonymous"
+}
+
+func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return NormalizeActor(user.DisplayName)
+	}
+	if h.authEnabled {
+		return "anonymous"
+	}
+
+	trimmed := strings.TrimSpace(requested)
+	if h.session == nil {
+		return NormalizeActor(trimmed)
+	}
+
+	if trimmed != "" {
+		actor := NormalizeActor(trimmed)
+		h.session.Put(ctx, sessionActorKey, actor)
+		return actor
+	}
+
+	if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
+		return existing
+	}
+
+	generated := "dev-" + uuid.New().String()[:6]
+	h.session.Put(ctx, sessionActorKey, generated)
+	return generated
+}
+
+func isDatastarRequest(r *http.Request) bool {
+	return r.Header.Get("Datastar-Request") == "true"
+}
+
+func (h *Handlers) newSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {
+	sse, err := datastarstream.NewSSE(w, r)
+	if err != nil {
+		h.log.DebugContext(r.Context(), "initialize Datastar SSE", slog.Any("error", err))
+		return nil
+	}
+	return sse
+}
+
+func (h *Handlers) closeSSE(ctx context.Context, sse *datastarstream.Stream) {
+	if err := sse.Close(); err != nil {
+		h.log.DebugContext(ctx, "close Datastar SSE", slog.Any("error", err))
+	}
+}
+
+func navUserFromContext(ctx context.Context) *common.NavUser {
+	if user := auth.UserFromContext(ctx); user != nil {
+		return user.NavUser()
+	}
+	return nil
+}
+
+func toBoardView(snap Snapshot, access boardAccess) pages.BoardView {
+	return pages.BoardView{
+		Items:         snap.Items,
+		Events:        snap.Events,
+		CheckpointSeq: snap.CheckpointSeq,
+		ActiveCount:   snap.ActiveCount(),
+		CanMutate:     access >= boardAccessMember,
+		CanReplay:     access >= boardAccessAdmin,
+	}
+}
+
+func respondPayloadReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errUnsupportedCommandBody) {
+		http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
+		return
+	}
+	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+		return
+	}
+	http.Error(w, "invalid request payload", http.StatusBadRequest)
+}
+
+func compressionSavingsRatio(raw, wire uint64) float64 {
+	if raw == 0 || wire > raw {
+		return 0
+	}
+	return float64(raw-wire) / float64(raw)
+}
