@@ -508,9 +508,9 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			// Editor/error clearing is conditional client-side (only when
 			// this item is still the active editor); the settled ID is
 			// the signal it keys on.
-			"_renameSettledId": id,
-			"_boardError":      "",
-			"actor":            actor,
+			"_renameAcked": map[string]bool{id: true},
+			"_boardError":  "",
+			"actor":        actor,
 		}
 		if !synced {
 			patch["_boardError"] = "Rename saved, but the board is still catching up."
@@ -619,6 +619,20 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	switch ssrAccess := strings.TrimSpace(r.URL.Query().Get("a")); ssrAccess {
 	case "guest", "member", "admin":
 		accessMismatch = ssrAccess != accessString(access)
+	}
+	// Account identity matters too: a same-tier account switch (logout +
+	// login as a different user in another tab) leaves the shell showing
+	// the previous account even though the tier matches. The URL carries
+	// the non-token account ID the page was rendered for; session tokens
+	// never go in URLs.
+	if values, ok := r.URL.Query()["u"]; ok && len(values) > 0 {
+		currentAccount := ""
+		if u := auth.UserFromContext(reqCtx); u != nil {
+			currentAccount = u.ID
+		}
+		if strings.TrimSpace(values[0]) != currentAccount {
+			accessMismatch = true
+		}
 	}
 
 	if err := sse.MarshalAndPatchSignals(map[string]any{
@@ -738,9 +752,14 @@ func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) 
 	select {
 	case <-lk.done:
 		// Both cases may have become ready together; never authorize a
-		// new frame on a cancelled stream.
+		// new frame on a cancelled stream or after the wait budget expired.
 		if ctx.Err() != nil {
 			return false
+		}
+		select {
+		case <-waitTimer.C:
+			return false
+		default:
 		}
 		return lk.valid
 	case <-ctx.Done():
@@ -880,7 +899,7 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 		"_boardError": "That item was already deleted or no longer exists.",
 	}
 	if settledRenameID != "" {
-		patch["_renameSettledId"] = settledRenameID
+		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
 	}
 	_ = sse.MarshalAndPatchSignals(patch)
 }
@@ -932,10 +951,11 @@ func (h *Handlers) respondRenameValidationError(
 		}
 		defer h.closeSSE(r.Context(), sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":       itemID,
-			"_renameError":     msg,
-			"_renameSettledId": itemID,
-			"actor":            actor,
+			// Errors are keyed by item: this patch neither switches the
+			// active editor nor disturbs another item's stored error.
+			"_renameErrors": map[string]string{itemID: msg},
+			"_renameAcked":  map[string]bool{itemID: true},
+			"actor":         actor,
 		})
 		return
 	}
@@ -1062,6 +1082,17 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	var sigs commandSignals
 	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if isDatastar && strings.EqualFold(mediaType, "application/json") {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			return sigs, err
+		}
+		if strings.TrimSpace(string(raw)) == "null" {
+			// A JSON null is not a signals object: reject it instead of
+			// dispatching with zero values (e.g. a legacy toggle flip).
+			// An empty object remains valid for the legacy flip.
+			return sigs, errUnsupportedCommandBody
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if err := datastar.ReadSignals(r, &sigs); err != nil {
 			return sigs, err
 		}

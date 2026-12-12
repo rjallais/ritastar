@@ -30,9 +30,10 @@ func syncDir(path string) error {
 type Config struct {
 	Host string
 	Port int // Use -1 for an ephemeral free port.
-	// StoreDir is the JetStream file-store directory. First startup
-	// requires read permission on its parent chain (directory entries
-	// are synced for durability before writes are accepted).
+	// StoreDir is the JetStream file-store directory. Every startup
+	// requires read permission on its parent chain, including when the
+	// store already exists, because startup opens the ancestors to sync
+	// their directory entries for durability before accepting writes.
 	StoreDir     string
 	ClearData    bool
 	ReadyTimeout time.Duration
@@ -61,8 +62,16 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			return nil, fmt.Errorf("clear NATS store dir %q: %w", cfg.StoreDir, err)
 		}
 	}
+	storeDir := ""
 	if cfg.StoreDir != "" {
-		storeDir := filepath.Clean(cfg.StoreDir)
+		// Resolve to an absolute path first: the ancestor walk below and
+		// the server must agree on the directory even if the process
+		// later changes working directory.
+		absStoreDir, err := filepath.Abs(filepath.Clean(cfg.StoreDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve NATS store dir %q: %w", cfg.StoreDir, err)
+		}
+		storeDir = absStoreDir
 		if err := os.MkdirAll(storeDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
 		}
@@ -97,7 +106,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		Host:       host,
 		Port:       port,
 		JetStream:  true,
-		StoreDir:   cfg.StoreDir,
+		StoreDir:   storeDir,
 		SyncAlways: true,
 		NoLog:      true,
 		NoSigs:     true,

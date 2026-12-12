@@ -47,9 +47,9 @@ type formSignals struct {
 	BoardError    string `json:"_boardError"`
 	StatusNotice  string `json:"_statusNotice"`
 	EditingID     string `json:"_editingId"`
-	RenameError   string `json:"_renameError"`
-	PendingRenameIDs []string `json:"_pendingRenameIds"`
-	RenameSettledID  string   `json:"_renameSettledId"`
+	RenameErrors     map[string]string `json:"_renameErrors"`
+	PendingRenameIDs []string          `json:"_pendingRenameIds"`
+	RenameAcked      map[string]bool   `json:"_renameAcked"`
 	LastRenameID     string   `json:"_lastRenameId"`
 	PendingItemID    string   `json:"_pendingItemId"`
 	PendingDeleteID  string   `json:"_pendingDeleteId"`
@@ -59,17 +59,22 @@ type formSignals struct {
 }
 
 func initialSignalsJSON(props IndexProps) string {
+	renameErrors := map[string]string{}
+	if props.Board.RenameItemID != "" && props.Board.RenameError != "" {
+		renameErrors[props.Board.RenameItemID] = props.Board.RenameError
+	}
 	raw, err := json.Marshal(formSignals{
 		Title:            props.FormTitle,
 		Actor:            props.Actor,
 		Error:            props.TitleError,
 		EditingID:        props.Board.RenameItemID,
-		RenameError:      props.Board.RenameError,
+		RenameErrors:     renameErrors,
 		PendingRenameIDs: []string{},
+		RenameAcked:      map[string]bool{},
 		StreamState:      "connecting",
 	})
 	if err != nil {
-		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameError":"","_pendingRenameIds":[],"_renameSettledId":"","_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false}`
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false}`
 	}
 	return string(raw)
 }
@@ -114,12 +119,21 @@ func accessTier(props IndexProps) string {
 	}
 }
 
-func streamURL(digest, tier string) string {
-	url := "/board/stream?a=" + tier
+func streamURL(digest, tier, account string) string {
+	url := "/board/stream?a=" + tier + "&u=" + account
 	if digest != "" {
 		url += "&d=" + digest
 	}
 	return url
+}
+
+// accountID is the non-token account identifier the shell was rendered
+// for (empty for guests), used to detect same-tier account switches.
+func accountID(props IndexProps) string {
+	if props.Meta.User != nil {
+		return props.Meta.User.ID
+	}
+	return ""
 }
 
 templ Index(props IndexProps) {
@@ -127,7 +141,7 @@ templ Index(props IndexProps) {
 		<div
 			data-signals={ initialSignalsJSON(props) }
 			data-effect="if ($_accessMismatch) window.location.reload()"
-			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); if (t === 'finished' && $_renameSettledId !== renameId) $_boardError = 'Could not confirm the rename. Check the board or try again.'; if (t === 'finished' || t === 'error' || t === 'retries-failed') { if ($_renameSettledId === renameId && $_editingId === renameId && $_renameError === '') $_editingId = ''; $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if ($_renameSettledId === renameId) $_renameSettledId = ''; } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; return; } if (id === 'items-list') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { $_pendingDeleteId = ''; $_pendingItemId = ''; } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
+			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); if (t === 'finished' && !$_renameAcked?.[renameId]) $_boardError = 'Could not confirm the rename. Check the board or try again.'; if (t === 'finished' || t === 'error' || t === 'retries-failed') { if ($_renameAcked?.[renameId] && $_editingId === renameId && !$_renameErrors?.[renameId]) $_editingId = ''; $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if ($_renameAcked?.[renameId]) { const acks = { ...$_renameAcked }; delete acks[renameId]; $_renameAcked = acks; } } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; return; } if (id === 'items-list') { if ((t === 'finished' || t === 'error' || t === 'retries-failed') && document.contains(d.el)) { $_pendingDeleteId = ''; $_pendingItemId = ''; } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
 		>
 			<p class="ui-sr-only" role="status" aria-live="polite" data-text="$_statusNotice"></p>
 			<section class="hero" aria-labelledby="page-heading">
@@ -265,7 +279,7 @@ templ Index(props IndexProps) {
 				</div>
 			</div>
 
-			<div id="board-stream-host" data-init={ fmt.Sprintf("@get('%s', {retry: 'always', retryInterval: 500, retryMaxCount: 999, retryScaler: 1.5, retryMaxWait: 5000, filterSignals: {include: /^$/}})", streamURL(props.BoardDigest, accessTier(props))) }>
+			<div id="board-stream-host" data-init={ fmt.Sprintf("@get('%s', {retry: 'always', retryInterval: 500, retryMaxCount: 999, retryScaler: 1.5, retryMaxWait: 5000, filterSignals: {include: /^$/}})", streamURL(props.BoardDigest, accessTier(props), accountID(props))) }>
 				if props.BoardHTML != "" {
 					@templ.Raw(props.BoardHTML)
 				} else {
@@ -310,8 +324,8 @@ templ BoardRegion(board BoardView) {
 							id="items-list"
 							class="ui-list ui-transparent ui-bordered item-list"
 							data-indicator:_items-pending
-							data-on:click="const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row && !($_pendingDeleteId === id && $_itemsPending)) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }"
-							data-on:keydown="if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete') && !($_pendingDeleteId === id && $_itemsPending)) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }"
+							data-on:click="const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row && !($_pendingDeleteId === id && $_itemsPending)) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameErrors = Object.fromEntries(Object.entries($_renameErrors || {}).filter(([k]) => k !== id)); const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameErrors = Object.fromEntries(Object.entries($_renameErrors || {}).filter(([k]) => k !== id)); if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }"
+							data-on:keydown="if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameErrors = Object.fromEntries(Object.entries($_renameErrors || {}).filter(([k]) => k !== id)); const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete') && !($_pendingDeleteId === id && $_itemsPending)) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }"
 							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || $_itemsPending || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } $_boardError = ''; if (act === 'rename') return; $_pendingItemId = id; if (act === 'delete') { $_pendingDeleteId = id; @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); } else { const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', selector: '#toggle-form-' + id, retry: 'never'}); }"
 						>
 							for _, item := range board.Items {
@@ -356,7 +370,7 @@ templ BoardRegion(board BoardView) {
 													data-item-id={ item.Id }
 													data-item-action="rename"
 													data-ignore-morph
-													data-on:submit__prevent="const id = el.dataset.itemId; const row = document.getElementById('item-' + id); if (!row || $_pendingRenameIds.includes(id)) return; $_boardError = ''; $_renameError = ''; $_lastRenameId = id; $_pendingRenameIds = [...new Set([...($_pendingRenameIds || []), id])]; const actorInp = el.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(el.action, {contentType: 'form', retry: 'never'});"
+													data-on:submit__prevent="const id = el.dataset.itemId; const row = document.getElementById('item-' + id); if (!row || $_pendingRenameIds.includes(id)) return; $_boardError = ''; $_renameErrors = Object.fromEntries(Object.entries($_renameErrors || {}).filter(([k]) => k !== id)); $_lastRenameId = id; $_pendingRenameIds = [...new Set([...($_pendingRenameIds || []), id])]; const actorInp = el.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(el.action, {contentType: 'form', retry: 'never'});"
 													novalidate
 												>
 													<input type="hidden" name="actor" value=""/>
@@ -392,8 +406,8 @@ templ BoardRegion(board BoardView) {
 														id={ "rename-error-" + item.Id }
 														class="ui-end-text field-error"
 														role="alert"
-														data-show={ fmt.Sprintf("$_editingId === '%s' && $_renameError !== ''", item.Id) }
-														data-text="$_renameError"
+														data-show={ fmt.Sprintf("$_editingId === '%s' && !!$_renameErrors?.['%s']", item.Id, item.Id) }
+														data-text={ fmt.Sprintf("$_renameErrors?.['%s'] || ''", item.Id) }
 														if board.RenameItemID != item.Id || board.RenameError == "" {
 															style="display: none"
 														}
@@ -424,7 +438,7 @@ templ BoardRegion(board BoardView) {
 														aria-label={ fmt.Sprintf("Reopen %s", item.Title) }
 														aria-busy="false"
 														data-attr:aria-busy={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-														data-attr:aria-disabled={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
+														data-attr:aria-disabled="$_itemsPending ? 'true' : 'false'"
 													>
 														@components.IconUndo()
 														<span>Reopen</span>
@@ -436,7 +450,7 @@ templ BoardRegion(board BoardView) {
 														aria-label={ fmt.Sprintf("Complete %s", item.Title) }
 														aria-busy="false"
 														data-attr:aria-busy={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-														data-attr:aria-disabled={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
+														data-attr:aria-disabled="$_itemsPending ? 'true' : 'false'"
 													>
 														@components.IconCheck()
 														<span>Done</span>
@@ -456,7 +470,7 @@ templ BoardRegion(board BoardView) {
 													aria-label={ fmt.Sprintf("Delete %s", item.Title) }
 													aria-busy="false"
 													data-attr:aria-busy={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-													data-attr:aria-disabled={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
+													data-attr:aria-disabled="$_itemsPending ? 'true' : 'false'"
 												>
 													@components.IconTrash()
 												</button>
@@ -467,7 +481,7 @@ templ BoardRegion(board BoardView) {
 													aria-label={ fmt.Sprintf("Confirm delete %s", item.Title) }
 													aria-busy="false"
 													data-attr:aria-busy={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-													data-attr:aria-disabled={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
+													data-attr:aria-disabled="$_itemsPending ? 'true' : 'false'"
 												>Confirm</button>
 												<button
 													type="button"

@@ -747,6 +747,22 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		s.launchReplayRetry(target, gen)
 		return
 	}
+	// Verify the conditional delete actually removed our marker: a row
+	// still carrying gen means the delete was a no-op (retry it); a row
+	// carrying a newer generation belongs to a newer lifecycle that owns
+	// completion (do not publish readiness underneath it).
+	remaining, exists, err := s.replayMarkerGen(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "verify replay incomplete marker; scheduling retry", slog.Any("error", err))
+		s.launchReplayRetry(target, gen)
+		return
+	}
+	if exists {
+		if remaining == gen {
+			s.launchReplayRetry(target, gen)
+		}
+		return
+	}
 	s.publishReplayComplete(target, gen)
 }
 
@@ -984,6 +1000,28 @@ func (s *Service) clearReplayIncomplete(ctx context.Context) error {
 		_, err := stmt.Step()
 		return err
 	})
+}
+
+// replayMarkerGen reads the durable marker's generation and presence.
+func (s *Service) replayMarkerGen(ctx context.Context) (gen uint64, exists bool, err error) {
+	err = s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		hasRow, err := stmt.Step()
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			gen = uint64(max(0, stmt.ColumnInt64(0)))
+			exists = true
+		}
+		return nil
+	})
+	return gen, exists, err
 }
 
 func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
