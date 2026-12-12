@@ -135,7 +135,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.readyMu.Lock()
 	s.ready.Store(false)
 	s.bound.Store(false)
-	if outstanding == 0 {
+	if outstanding == 0 || forceReplay {
+		// A forced start re-derives the whole backlog (and BeginReplay
+		// rebaselines the counter to 0): any preserved absolute target
+		// from the old baseline would be unreachable, so drop it here
+		// rather than letting a failed forced start strand it.
 		s.replayTarget.Store(0)
 	}
 	s.readyMu.Unlock()
@@ -474,7 +478,10 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 		}
 		var pending uint64
 		if info != nil {
-			pending = info.NumPending
+			// NumPending excludes delivered-but-unacknowledged messages,
+			// which still need projection when redelivered after a
+			// restart; include them so readiness waits for them too.
+			pending = info.NumPending + uint64(max(0, info.NumAckPending))
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)

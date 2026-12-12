@@ -46,26 +46,42 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 	}
 	if cfg.StoreDir != "" {
-		if err := os.MkdirAll(cfg.StoreDir, 0o755); err != nil {
+		storeDir := filepath.Clean(cfg.StoreDir)
+		// Collect the components MkdirAll is about to create (deepest
+		// first) so each one's parent can be synced afterwards.
+		var missing []string
+		for d := storeDir; ; d = filepath.Dir(d) {
+			if _, err := os.Stat(d); err == nil {
+				break
+			}
+			missing = append(missing, d)
+			if parent := filepath.Dir(d); parent == d {
+				break
+			}
+		}
+		if err := os.MkdirAll(storeDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
 		}
-		// Sync the parent so the new directory's entry is durable before
-		// the server accepts writes: NATS syncs parents only for
-		// directories it creates itself, and the MkdirAll above pre-creates
-		// this one. Without it a power loss could lose the whole store
-		// directory (acknowledged events included) while the SQLite
-		// projection survives.
-		parentDir := filepath.Dir(cfg.StoreDir)
-		parent, err := os.Open(parentDir)
-		if err != nil {
-			return nil, fmt.Errorf("open NATS store dir parent %q: %w", parentDir, err)
-		}
-		if err := parent.Sync(); err != nil {
-			_ = parent.Close()
-			return nil, fmt.Errorf("sync NATS store dir parent %q: %w", parentDir, err)
-		}
-		if err := parent.Close(); err != nil {
-			return nil, fmt.Errorf("close NATS store dir parent %q: %w", parentDir, err)
+		// Sync every newly created component's parent, shallowest first,
+		// so each directory entry is durable before the server accepts
+		// writes: NATS syncs parents only for directories it creates
+		// itself, and the MkdirAll above pre-creates them here. Without
+		// it a power loss could lose part or all of the store directory
+		// (acknowledged events included) while the SQLite projection
+		// survives.
+		for i := len(missing) - 1; i >= 0; i-- {
+			parentDir := filepath.Dir(missing[i])
+			parent, err := os.Open(parentDir)
+			if err != nil {
+				return nil, fmt.Errorf("open NATS store dir parent %q: %w", parentDir, err)
+			}
+			if err := parent.Sync(); err != nil {
+				_ = parent.Close()
+				return nil, fmt.Errorf("sync NATS store dir parent %q: %w", parentDir, err)
+			}
+			if err := parent.Close(); err != nil {
+				return nil, fmt.Errorf("close NATS store dir parent %q: %w", parentDir, err)
+			}
 		}
 	}
 
