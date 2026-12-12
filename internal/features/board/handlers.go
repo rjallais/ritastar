@@ -694,8 +694,10 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
-	// Bound parallel lookups across distinct tokens. Waiting for a slot
-	// beyond the lookup deadline fails open, like other store errors.
+	// Bound parallel lookups across distinct tokens. Admission timeout is
+	// local capacity exhaustion, NOT a store error: fail closed so a
+	// revoked session cannot pass revalidation unchecked — the stream
+	// closes, reconnects, and revalidates then.
 	valid := true
 	select {
 	case h.lookupSem <- struct{}{}:
@@ -707,6 +709,7 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
 		}
 	case <-loadCtx.Done():
+		valid = false
 	}
 
 	lk.valid = valid
