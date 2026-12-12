@@ -128,10 +128,16 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		return err
 	}
 
+	// Preserve an outstanding replay target from a timed-out Replay: a
+	// normal restart must resume that rebuild (waited on below) rather
+	// than forgetting it and reporting ready mid-rebuild.
+	outstanding := s.replayTarget.Load()
 	s.readyMu.Lock()
 	s.ready.Store(false)
 	s.bound.Store(false)
-	s.replayTarget.Store(0)
+	if outstanding == 0 {
+		s.replayTarget.Store(0)
+	}
 	s.readyMu.Unlock()
 
 	if s.reactor != nil {
@@ -158,21 +164,25 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if err != nil {
 		return err
 	}
-	if forceReplay && pending > 0 {
+	waitTarget := pending
+	if outstanding > waitTarget {
+		waitTarget = outstanding
+	}
+	if waitTarget > 0 && (forceReplay || outstanding > 0) {
 		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
-		err := s.hub.WaitReplayed(waitCtx, pending)
+		err := s.hub.WaitReplayed(waitCtx, waitTarget)
 		cancel()
 		if err != nil {
 			s.readyMu.Lock()
 			s.bound.Store(true)
-			s.replayTarget.Store(pending)
-			if s.hub.Replayed() >= pending {
+			s.replayTarget.Store(waitTarget)
+			if s.hub.Replayed() >= waitTarget {
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
-			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", pending, err)
+			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
 	}
 	s.readyMu.Lock()
@@ -252,6 +262,9 @@ func (s *Service) Close(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
@@ -474,7 +487,8 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 	var lastErr error
 	for range maxDecideTries {
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
-		if _, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID))); err != nil {
+		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
+		if err != nil {
 			return 0, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
@@ -486,7 +500,11 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			return seq, nil
 		}
 		if errors.Is(err, rita.ErrNoEvents) {
-			return 0, nil
+			// No-op command (e.g. rename to the same title): nothing was
+			// appended, but still wait until the projection has caught
+			// up to the loaded sequence before reporting success.
+			s.waitSynced(ctx, evolveSeq)
+			return evolveSeq, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
 			return 0, err

@@ -13,13 +13,12 @@ require (
 	github.com/go-chi/chi/v5 v5.5.1-0.20261018133412-04f7f55a7b5d
 	github.com/klauspost/compress v1.20.4
 	github.com/lmittmann/tint v1.2.1
-	github.com/nats-io/nats-server/v2 v2.15.3
+	github.com/nats-io/nats-server/v2 v2.15.4-RC.2
 	github.com/nats-io/nats.go v1.55.0
 	github.com/peterbourgon/ff/v4 v4.0.0-beta.1
 	github.com/starfederation/datastar-go v1.2.2
 	github.com/synadia-labs/rita v0.0.0-20260824174240-05ffa420324f
 	golang.org/x/crypto v0.59.0
-	golang.org/x/sync v0.25.0
 	zombiezen.com/go/sqlite v1.4.2
 )
 
@@ -68,6 +67,7 @@ require (
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb // indirect
 	golang.org/x/text v0.44.0 // indirect

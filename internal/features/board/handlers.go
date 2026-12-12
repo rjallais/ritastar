@@ -35,6 +35,12 @@ const (
 	sessionActorKey           = "actor"
 	defaultSSEKeepalive       = 20 * time.Second
 	defaultShutdownWriteGrace = 500 * time.Millisecond
+	// sessionLookupWaitTimeout bounds how long a stream waits for its
+	// session revalidation result before failing closed (closing the
+	// stream, which reconnects and revalidates). The lookup goroutine
+	// itself keeps its semaphore slot until the store read actually
+	// returns, even after callers stop waiting.
+	sessionLookupWaitTimeout = 2 * time.Second
 	// maxConcurrentSessionLookups bounds parallel per-token session
 	// revalidation lookups; distinct tokens never serialize behind one
 	// another beyond this small concurrency budget.
@@ -584,7 +590,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			sessionToken = cookie.Value
 		}
 	}
-	keepalive := cmp.Or(h.keepalive, defaultSSEKeepalive)
+	keepalive := h.keepalive
+	if keepalive <= 0 {
+		keepalive = defaultSSEKeepalive
+	}
 	primedDigest := strings.TrimSpace(r.URL.Query().Get("d"))
 	primedPending := primedDigest != ""
 	var lastDigest string
@@ -712,6 +721,8 @@ func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) 
 	} else {
 		h.sessionLookupMu.Unlock()
 	}
+	waitTimer := time.NewTimer(sessionLookupWaitTimeout)
+	defer waitTimer.Stop()
 	select {
 	case <-lk.done:
 		// Both cases may have become ready together; never authorize a
@@ -721,6 +732,8 @@ func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) 
 		}
 		return lk.valid
 	case <-ctx.Done():
+		return false
+	case <-waitTimer.C:
 		return false
 	}
 }
@@ -759,6 +772,11 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 				// admission-timeout branch instead of passing unchecked.
 				valid = false
 			}
+		} else if loadCtx.Err() != nil {
+			// Load succeeded but only after the deadline expired (the
+			// step completed late): the result may predate a revocation
+			// that happened while it was blocked, so do not accept it.
+			valid = false
 		} else {
 			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
 		}
@@ -992,30 +1010,35 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if h.liveEncoders != nil {
-		httpencode.VaryAcceptEncoding(w.Header())
-		coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.LiveOrder)
-		if !ok {
-			http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+	// Negotiate only among encodings this handler can actually serve:
+	// without live encoders that is identity alone (406 unless the client
+	// accepts it), never a silent identity body under a negotiated label.
+	order := httpencode.LiveOrder
+	if h.liveEncoders == nil {
+		order = []string{"identity"}
+	}
+	httpencode.VaryAcceptEncoding(w.Header())
+	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), order)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if coding != "identity" {
+		encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10)
+		if err == nil {
+			if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
+				h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
+			}
 			return
 		}
-		if coding != "identity" {
-			encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10)
-			if err == nil {
-				if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
-					h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
-				}
-				return
-			}
-			if ctx.Err() != nil {
-				// Cancelled mid-encode (e.g. waiting on the encoder pool):
-				// do not fall back to an identity body the client may not
-				// have accepted; the request is going away anyway.
-				h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
-				return
-			}
-			h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
+		if ctx.Err() != nil {
+			// Cancelled mid-encode (e.g. waiting on the encoder pool):
+			// do not fall back to an identity body the client may not
+			// have accepted; the request is going away anyway.
+			h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
+			return
 		}
+		h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
 	}
 
 	if err := httpencode.WriteEncoded(w, r, opts.status, "identity", buf.Bytes()); err != nil {

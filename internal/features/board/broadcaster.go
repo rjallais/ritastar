@@ -246,9 +246,15 @@ func (b *Broadcaster) Seed(seq uint64) {
 		// armed would let it fire later, see dirty=false, and return
 		// without clearing s.timer — the next publish would then mistake
 		// the expired timer for a scheduled trailing release and never
-		// wake waiters for the final update.
+		// wake waiters for the final update. Release the greater of the
+		// seed and any newer coalesced pending sequence so seeding never
+		// regresses a pending publication.
 		stopScopeTimerLocked(def)
-		b.releaseScopeLocked(def, seq, time.Now())
+		releaseSeq := seq
+		if def.pendingSeq > releaseSeq {
+			releaseSeq = def.pendingSeq
+		}
+		b.releaseScopeLocked(def, releaseSeq, time.Now())
 	}
 	if advanced {
 		close(b.projected)
