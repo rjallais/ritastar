@@ -192,12 +192,21 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
-			if s.hub.Replayed() >= waitTarget {
+			completed := s.hub.Replayed() >= waitTarget
+			if completed {
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
-			s.markReplayIncomplete(ctx)
+			switch {
+			case completed:
+				s.clearReplayIncomplete(ctx)
+			case forceReplay:
+				// Only forced rebuilds persist the incomplete marker:
+				// an ordinary startup backlog timeout must not condemn
+				// the next start to a destructive full rebuild.
+				s.markReplayIncomplete(ctx)
+			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
 	}
@@ -206,6 +215,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.bound.Store(true)
 	s.ready.Store(true)
 	s.readyMu.Unlock()
+	s.clearReplayIncomplete(ctx)
 	return nil
 }
 
@@ -255,12 +265,17 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
-			if s.hub.Replayed() >= pending {
+			completed := s.hub.Replayed() >= pending
+			if completed {
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
-			s.markReplayIncomplete(ctx)
+			if completed {
+				s.clearReplayIncomplete(ctx)
+			} else {
+				s.markReplayIncomplete(ctx)
+			}
 			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
 		}
 	}
@@ -269,6 +284,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.bound.Store(true)
 	s.ready.Store(true)
 	s.readyMu.Unlock()
+	s.clearReplayIncomplete(ctx)
 	return nil
 }
 
@@ -398,6 +414,15 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
 		return 0, err
+	}
+
+	// A durable incomplete marker from a previous forced rebuild means
+	// the positive checkpoint cannot prove completeness (retention may
+	// have discarded the missing events): restart the rebuild.
+	if incomplete, err := s.replayIncomplete(ctx); err != nil {
+		return 0, fmt.Errorf("read replay incomplete marker: %w", err)
+	} else if incomplete {
+		checkpoint = 0
 	}
 
 	// Provision (but do not bind) the reactor durable before any reset so a
@@ -620,23 +645,29 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 
 	s.hub.PublishScopes(seq, DefaultScope, EntityID(itemID))
 	if target := s.replayTarget.Load(); target > 0 && s.hub.Replayed() >= target {
-		s.finishLateReplayCatchup(target)
+		s.finishLateReplayCatchup(ctx, target)
 	}
 	return nil
 }
 
-func (s *Service) finishLateReplayCatchup(target uint64) {
+func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 	s.readyMu.Lock()
-	defer s.readyMu.Unlock()
 	if !s.bound.Load() {
+		s.readyMu.Unlock()
 		return
 	}
 	if cur := s.replayTarget.Load(); cur == 0 || cur != target {
+		s.readyMu.Unlock()
 		return
 	}
-	if s.hub.Replayed() >= target {
+	completed := s.hub.Replayed() >= target
+	if completed {
 		s.replayTarget.Store(0)
 		s.ready.Store(true)
+	}
+	s.readyMu.Unlock()
+	if completed {
+		s.clearReplayIncomplete(ctx)
 	}
 }
 
@@ -710,21 +741,76 @@ func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
 	return uint64(max(0, seq)), nil
 }
 
-// markReplayIncomplete durably records that the projection may not
-// reflect the whole stream: it deletes the checkpoint row, which the next
-// start reads as checkpoint 0 and therefore rebuilds the projection from
-// scratch instead of trusting a positive checkpoint. Within this process
-// the in-memory replay target still drives late catch-up readiness; the
-// next applied event re-creates the checkpoint row. This covers service
-// instance replacement (new process), where the in-memory target is lost
-// and consumer backlog alone cannot prove a prior replay completed (for
-// example after retention discarded unacknowledged events).
+const rebuildStateTableDDL = `CREATE TABLE IF NOT EXISTS projection_rebuild_state (reactor_name TEXT PRIMARY KEY, incomplete INTEGER NOT NULL)`
+
+func execRebuildStateDDL(tx *sqlite.Conn) error {
+	stmt := tx.Prep(rebuildStateTableDDL)
+	defer stmt.Reset()
+	_, err := stmt.Step()
+	return err
+}
+
+// markReplayIncomplete durably records (in a dedicated table, leaving the
+// checkpoint row untouched) that a forced rebuild timed out incomplete.
+// The next start reads the marker and restarts the rebuild from scratch
+// instead of trusting a positive checkpoint. Within this process the
+// in-memory replay target still drives late catch-up readiness. The
+// marker survives both applied events and process replacement, which
+// covers the case where consumer backlog alone cannot prove a prior
+// replay completed (for example after retention discarded unacknowledged
+// events). It is only set on forced-rebuild timeouts (Replay / forced
+// Start); ordinary startup catch-up timeouts keep the checkpoint and
+// rely on the preserved in-memory target plus consumer backlog.
 func (s *Service) markReplayIncomplete(ctx context.Context) {
 	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
-		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete) VALUES (?, 1)
+			ON CONFLICT(reactor_name) DO UPDATE SET incomplete = 1`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		_, err := stmt.Step()
+		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
 	}
+}
+
+func (s *Service) clearReplayIncomplete(ctx context.Context) {
+	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ?`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		_, err := stmt.Step()
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "clear replay incomplete marker", slog.Any("error", err))
+	}
+}
+
+func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
+	var incomplete bool
+	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		hasRow, err := stmt.Step()
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			incomplete = stmt.ColumnInt64(0) != 0
+		}
+		return nil
+	})
+	return incomplete, err
 }
 
 func (s *Service) resetReactorCursor(ctx context.Context) error {
