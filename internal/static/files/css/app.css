@@ -519,6 +519,26 @@
     opacity: 0.55;
   }
 
+  /* Delete confirmation starts unarmed: only the trigger shows until the
+     row is armed, then Confirm/Cancel replace it. */
+  .item-row {
+    .delete-confirm-btn,
+    .delete-cancel-btn {
+      display: none;
+    }
+
+    &[data-confirm-delete] {
+      .delete-confirm-btn,
+      .delete-cancel-btn {
+        display: inline-flex;
+      }
+
+      .delete-trigger-btn {
+        display: none;
+      }
+    }
+  }
+
   .item-meta {
     color: var(--text-muted);
     display: block flex;
