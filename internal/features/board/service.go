@@ -230,6 +230,12 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			gen := s.replayGen.Add(1)
 			if forceReplay {
 				s.markReplayIncompleteGen(ctx, gen)
+			} else {
+				// Keep an existing marker aligned with the new target
+				// generation so late catch-up's generation-scoped delete
+				// can clear it; no marker is created for ordinary
+				// backlog timeouts that had none.
+				s.advanceReplayMarkerGen(ctx, gen)
 			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
@@ -915,11 +921,38 @@ func markReplayIncompleteTx(tx *sqlite.Conn, gen int64) error {
 }
 
 func (s *Service) markReplayIncompleteGen(ctx context.Context, gen uint64) {
-	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+	// The write deliberately does not use the caller's context: timeout
+	// branches reach here after WaitReplayed failed, often because the
+	// caller context expired — the marker must still persist. Bounded by
+	// a fresh background timeout instead.
+	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.db.WriteTX(opCtx, func(tx *sqlite.Conn) error {
 		return markReplayIncompleteTx(tx, int64(gen))
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
+	}
+}
+
+// advanceReplayMarkerGen rewrites an existing marker to gen (no-op when
+// no marker row exists, preserving marker-free ordinary startups).
+func (s *Service) advanceReplayMarkerGen(ctx context.Context, gen uint64) {
+	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.db.WriteTX(opCtx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`UPDATE projection_rebuild_state SET incomplete = ? WHERE reactor_name = ?`)
+		defer stmt.Reset()
+		stmt.BindInt64(1, int64(gen))
+		stmt.BindText(2, ReactorName)
+		_, err := stmt.Step()
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "advance replay incomplete marker", slog.Any("error", err))
 	}
 }
 
