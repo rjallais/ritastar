@@ -444,8 +444,9 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
-			"_editingId":       "",
-			"_renameError":     "",
+			// Editor/error clearing is conditional client-side (only when
+			// this item is still the active editor); the settled ID is
+			// the signal it keys on.
 			"_renameSettledId": id,
 			"_boardError":      "",
 			"actor":            actor,
@@ -705,6 +706,12 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 		freshCtx, err := h.session.Load(loadCtx, lk.token)
 		if err != nil {
 			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+			if errors.Is(err, context.DeadlineExceeded) {
+				// A lookup that ran past its deadline after admission
+				// proves nothing about this token: fail closed like the
+				// admission-timeout branch instead of passing unchecked.
+				valid = false
+			}
 		} else {
 			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
 		}
@@ -788,15 +795,15 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	defer h.closeSSE(r.Context(), sse)
+	// Stale patches carry only the board error (plus the settled rename
+	// ID for rename-originated ones): clearing editor/rename-error state
+	// or patching actor here would clobber newer client state belonging
+	// to a different row or later edits. The client clears its editor
+	// conditionally when the settled ID matches the active editor.
 	patch := map[string]any{
-		"_editingId":   "",
-		"_renameError": "",
-		"_boardError":  "That item was already deleted or no longer exists.",
-		"actor":        actor,
+		"_boardError": "That item was already deleted or no longer exists.",
 	}
 	if settledRenameID != "" {
-		// Only rename-originated stale responses settle that item's
-		// rename-pending actor lock; toggle/delete settles must not.
 		patch["_renameSettledId"] = settledRenameID
 	}
 	_ = sse.MarshalAndPatchSignals(patch)

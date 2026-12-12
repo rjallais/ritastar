@@ -21,6 +21,9 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 		// Handlers would otherwise panic on the first request.
 		panic("board: RegisterRoutes requires non-nil Handlers")
 	}
+	if len(opts) > 1 {
+		panic("board: RegisterRoutes accepts at most one RouteOptions")
+	}
 	var opt RouteOptions
 	if len(opts) > 0 {
 		opt = opts[0]
