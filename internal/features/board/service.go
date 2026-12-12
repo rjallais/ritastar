@@ -175,12 +175,12 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, err := s.startLocked(ctx, forceReplay)
+	pending, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
 		return err
 	}
 	waitTarget := pending
-	if !forceReplay && outstanding > waitTarget {
+	if !forceReplay && !rebuilt && outstanding > waitTarget {
 		waitTarget = outstanding
 	}
 	if waitTarget > 0 {
@@ -256,7 +256,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.hub.BeginReplay()
 	defer s.hub.EndReplay()
 
-	pending, err := s.startLocked(ctx, true)
+	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -415,18 +415,21 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
 // startLocked provisions and binds the reactor and returns the absolute
 // replayed-counter value callers should wait for: the counter sampled
 // before binding plus the consumer backlog measured at bind time. With
-// no backlog it returns the current counter (already satisfied).
-func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, error) {
+// no backlog it returns the current counter (already satisfied). The
+// second result reports whether the projection was destructively rebuilt
+// (cursor reset), in which case callers must not apply a preserved
+// absolute replay target from the pre-rebuild counter baseline.
+func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	// A durable incomplete marker from a previous forced rebuild means
 	// the positive checkpoint cannot prove completeness (retention may
 	// have discarded the missing events): restart the rebuild.
 	if incomplete, err := s.replayIncomplete(ctx); err != nil {
-		return 0, fmt.Errorf("read replay incomplete marker: %w", err)
+		return 0, false, fmt.Errorf("read replay incomplete marker: %w", err)
 	} else if incomplete {
 		checkpoint = 0
 	}
@@ -437,14 +440,16 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 	// board empty. The handle is discarded here; createAndBindReactor below
 	// provisions the handle it actually binds.
 	if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
-		return 0, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+		return 0, false, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
 	}
 
+	rebuilt := false
 	if forceReplay || checkpoint == 0 {
 		if err := s.resetReactorCursor(ctx); err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		checkpoint = 0
+		rebuilt = true
 	} else {
 		s.hub.Seed(checkpoint)
 	}
@@ -455,7 +460,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 	replayedBeforeBind := s.hub.Replayed()
 	reactor, pending, err := s.createAndBindReactor(ctx)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	s.reactor = reactor
@@ -464,7 +469,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 		slog.Uint64("checkpoint_seq", checkpoint),
 		slog.Uint64("pending", pending),
 	)
-	return replayedBeforeBind + pending, nil
+	return replayedBeforeBind + pending, rebuilt, nil
 }
 
 func reactorConfig() rita.ReactorConfig {
@@ -646,6 +651,7 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 		return err
 	}
 	if !applied {
+		s.hub.RecordDelivery()
 		return nil
 	}
 
@@ -767,18 +773,20 @@ func execRebuildStateDDL(tx *sqlite.Conn) error {
 // events). It is only set on forced-rebuild timeouts (Replay / forced
 // Start); ordinary startup catch-up timeouts keep the checkpoint and
 // rely on the preserved in-memory target plus consumer backlog.
-func (s *Service) markReplayIncomplete(ctx context.Context) {
-	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
-		if err := execRebuildStateDDL(tx); err != nil {
-			return err
-		}
-		stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete) VALUES (?, 1)
-			ON CONFLICT(reactor_name) DO UPDATE SET incomplete = 1`)
-		defer stmt.Reset()
-		stmt.BindText(1, ReactorName)
-		_, err := stmt.Step()
+func markReplayIncompleteTx(tx *sqlite.Conn) error {
+	if err := execRebuildStateDDL(tx); err != nil {
 		return err
-	}); err != nil {
+	}
+	stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete) VALUES (?, 1)
+		ON CONFLICT(reactor_name) DO UPDATE SET incomplete = 1`)
+	defer stmt.Reset()
+	stmt.BindText(1, ReactorName)
+	_, err := stmt.Step()
+	return err
+}
+
+func (s *Service) markReplayIncomplete(ctx context.Context) {
+	if err := s.db.WriteTX(ctx, markReplayIncompleteTx); err != nil {
 		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
 	}
 }
@@ -831,14 +839,28 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		if err := zz.OnceClearEventLog(tx); err != nil {
 			return err
 		}
-		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
+		if err := zz.OnceResetProjectionCheckpoint(tx, ReactorName); err != nil {
+			return err
+		}
+		// Persist the incomplete marker in the same transaction as the
+		// projection clear, so a crash right after the clear cannot leave
+		// a positive checkpoint (written by the next applied event)
+		// without the marker that forces a rebuild on the next start.
+		return markReplayIncompleteTx(tx)
 	}); err != nil {
 		return err
 	}
 	// The clear has committed: advance the render revision so any render
 	// cached under the pre-clear revision (e.g. one taken between
 	// BeginReplay and this commit, or on the checkpoint==0 path where no
-	// replay bracket bumps the revision) can no longer be served.
+	// replay bracket bumps the revision) can no longer be served. Outside
+	// a replay bracket no EndReplay release will follow, so also reset
+	// the broadcaster: live streams wake and re-render the cleared board
+	// instead of heartbeating a stale generation, and the projection
+	// sequence/counter return to the same baseline as SQLite.
 	s.hub.AdvanceRevision()
+	if !s.hub.suppressingBroadcast() {
+		s.hub.Reset()
+	}
 	return nil
 }

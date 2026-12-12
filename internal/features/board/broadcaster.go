@@ -186,6 +186,30 @@ func (b *Broadcaster) Reopen() {
 	b.projected = make(chan struct{})
 }
 
+// suppressingBroadcast reports whether replay suppression is active
+// (between BeginReplay and EndReplay).
+func (b *Broadcaster) suppressingBroadcast() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.suppressBroadcast
+}
+
+// RecordDelivery counts a redelivered, already-checkpointed event toward
+// replay progress: it was applied in an earlier epoch so it must not
+// publish (no revision or scope change), but startup catch-up targets
+// count unacknowledged deliveries that still need processing, and a
+// duplicate acknowledgement is processed work.
+func (b *Broadcaster) RecordDelivery() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	b.replayed++
+	close(b.projected)
+	b.projected = make(chan struct{})
+}
+
 // AdvanceRevision bumps the render revision without waking scopes or changing
 // any sequence/generation. It is used after the read-model tables are cleared
 // so renders cached under the pre-clear revision can no longer be served.
@@ -248,13 +272,20 @@ func (b *Broadcaster) Seed(seq uint64) {
 		// the expired timer for a scheduled trailing release and never
 		// wake waiters for the final update. Release the greater of the
 		// seed and any newer coalesced pending sequence so seeding never
-		// regresses a pending publication.
+		// regresses a pending publication. During a replay bracket the
+		// sequence state advances silently (projection waiters still wake
+		// via the rotation below); EndReplay owns the scope release.
 		stopScopeTimerLocked(def)
 		releaseSeq := seq
 		if def.pendingSeq > releaseSeq {
 			releaseSeq = def.pendingSeq
 		}
-		b.releaseScopeLocked(def, releaseSeq, time.Now())
+		if b.suppressBroadcast {
+			def.seq = releaseSeq
+			def.pendingSeq = releaseSeq
+		} else {
+			b.releaseScopeLocked(def, releaseSeq, time.Now())
+		}
 	}
 	if advanced {
 		close(b.projected)

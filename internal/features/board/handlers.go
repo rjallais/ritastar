@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"mime"
 	"net/http"
@@ -1062,9 +1063,21 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 		}
 		return sigs, nil
 	}
-	if mediaType != "" && mediaType != "application/x-www-form-urlencoded" && mediaType != "multipart/form-data" {
+	// Buffer the (already length-capped) body so nonempty bodies without
+	// a media type can be rejected instead of falling through to ParseForm
+	// as an empty form. Multipart is rejected outright: ParseForm does not
+	// decode it, and no board form sends multipart.
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		return sigs, err
+	}
+	if len(raw) > 0 && mediaType == "" {
 		return sigs, errUnsupportedCommandBody
 	}
+	if mediaType != "" && mediaType != "application/x-www-form-urlencoded" {
+		return sigs, errUnsupportedCommandBody
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
 	}
