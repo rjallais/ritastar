@@ -189,6 +189,16 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		err := s.hub.WaitReplayed(waitCtx, waitTarget)
 		cancel()
 		if err != nil {
+			// Persist the incomplete marker BEFORE publishing the target:
+			// a late catch-up completing in between must not clear a
+			// marker that is only written afterwards (it would then stick
+			// forever with no target left to complete against). Only
+			// forced rebuilds persist the marker: an ordinary startup
+			// backlog timeout must not condemn the next start to a
+			// destructive full rebuild.
+			if forceReplay {
+				s.markReplayIncomplete(ctx)
+			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
@@ -198,14 +208,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
-			switch {
-			case completed:
+			if completed {
 				s.clearReplayIncomplete(ctx)
-			case forceReplay:
-				// Only forced rebuilds persist the incomplete marker:
-				// an ordinary startup backlog timeout must not condemn
-				// the next start to a destructive full rebuild.
-				s.markReplayIncomplete(ctx)
 			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
@@ -262,6 +266,10 @@ func (s *Service) Replay(ctx context.Context) error {
 		err := s.hub.WaitReplayed(waitCtx, pending)
 		cancel()
 		if err != nil {
+			// Persist the incomplete marker before publishing the
+			// target (same ordering as Start): a late catch-up that
+			// completes in between must not leave a stuck marker.
+			s.markReplayIncomplete(ctx)
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
@@ -273,8 +281,6 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.readyMu.Unlock()
 			if completed {
 				s.clearReplayIncomplete(ctx)
-			} else {
-				s.markReplayIncomplete(ctx)
 			}
 			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
 		}
