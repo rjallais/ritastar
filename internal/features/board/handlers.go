@@ -426,7 +426,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor, id)
+				h.respondStaleItemError(w, r, id)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -771,7 +771,7 @@ func (h *Handlers) mutateItem(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, actor, "")
+				h.respondStaleItemError(w, r, "")
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -789,7 +789,7 @@ func (h *Handlers) mutateItem(
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, actor string, settledRenameID string) {
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
 	sse := h.newSSE(w, r)
 	if sse == nil {
 		return
