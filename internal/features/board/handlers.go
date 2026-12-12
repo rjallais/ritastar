@@ -478,7 +478,8 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
-	if err := h.service.RenameItem(ctx, id, sigs.Title, actor); err != nil {
+	synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
 			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, err.Error())
@@ -503,14 +504,18 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.closeSSE(ctx, sse)
-		_ = sse.MarshalAndPatchSignals(map[string]any{
+		patch := map[string]any{
 			// Editor/error clearing is conditional client-side (only when
 			// this item is still the active editor); the settled ID is
 			// the signal it keys on.
 			"_renameSettledId": id,
 			"_boardError":      "",
 			"actor":            actor,
-		})
+		}
+		if !synced {
+			patch["_boardError"] = "Rename saved, but the board is still catching up."
+		}
+		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
 
@@ -698,8 +703,8 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // session carrying an authenticated user. It loads a fresh copy from the
 // store because the stream's request context holds the connect-time snapshot,
 // which cannot observe a later Destroy or RenewToken from another request.
-// Store errors are treated as "still authenticated" so a transient failure
-// does not kill live streams; the next patch revalidates again.
+// Load failures fail closed: no frame is authorized without a successful
+// lookup. The stream closes and the client reconnects, revalidating then.
 //
 // Lookups are coalesced per token: concurrent streams sharing a token
 // share one result, while streams with different tokens run their own
@@ -773,12 +778,11 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 		freshCtx, err := h.session.Load(loadCtx, lk.token)
 		if err != nil {
 			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
-			if errors.Is(err, context.DeadlineExceeded) {
-				// A lookup that ran past its deadline after admission
-				// proves nothing about this token: fail closed like the
-				// admission-timeout branch instead of passing unchecked.
-				valid = false
-			}
+			// Fail closed on any load failure (deadline or store error):
+			// a frame is only authorized by a successful lookup with the
+			// authenticated user key. The stream closes and reconnects,
+			// revalidating then.
+			valid = false
 		} else if loadCtx.Err() != nil {
 			// Load succeeded but only after the deadline expired (the
 			// step completed late): the result may predate a revocation

@@ -338,6 +338,7 @@ func (b *Broadcaster) BeginReplay() {
 		stopScopeTimerLocked(s)
 		s.dirty = false
 		s.seq = 0
+		s.pendingSeq = 0
 	}
 	close(b.projected)
 	b.projected = make(chan struct{})
@@ -355,6 +356,9 @@ func (b *Broadcaster) EndReplay() {
 	now := time.Now()
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
+		// Release the exact rebuilt sequence: a scope's pre-replay
+		// released/pending sequence must not leak into the new baseline.
+		s.seq = b.seq
 		b.releaseScopeLocked(s, b.seq, now)
 	}
 	close(b.projected)

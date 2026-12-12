@@ -13,10 +13,26 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+// syncDir fsyncs one directory so its entries are durable.
+func syncDir(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open dir %q for sync (parent must be readable for directory-entry sync): %w", path, err)
+	}
+	defer dir.Close()
+	if err := dir.Sync(); err != nil {
+		return fmt.Errorf("sync dir %q: %w", path, err)
+	}
+	return nil
+}
+
 // Config controls the embedded NATS JetStream server.
 type Config struct {
-	Host         string
-	Port         int // Use -1 for an ephemeral free port.
+	Host string
+	Port int // Use -1 for an ephemeral free port.
+	// StoreDir is the JetStream file-store directory. First startup
+	// requires read permission on its parent chain (directory entries
+	// are synced for durability before writes are accepted).
 	StoreDir     string
 	ClearData    bool
 	ReadyTimeout time.Duration
@@ -47,40 +63,25 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	}
 	if cfg.StoreDir != "" {
 		storeDir := filepath.Clean(cfg.StoreDir)
-		// Collect the components MkdirAll is about to create (deepest
-		// first) so each one's parent can be synced afterwards.
-		var missing []string
-		for d := storeDir; ; d = filepath.Dir(d) {
-			if _, err := os.Stat(d); err == nil {
-				break
-			}
-			missing = append(missing, d)
-			if parent := filepath.Dir(d); parent == d {
-				break
-			}
-		}
 		if err := os.MkdirAll(storeDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
 		}
-		// Sync every newly created component's parent, shallowest first,
-		// so each directory entry is durable before the server accepts
-		// writes: NATS syncs parents only for directories it creates
-		// itself, and the MkdirAll above pre-creates them here. Without
-		// it a power loss could lose part or all of the store directory
+		// Sync storeDir and every ancestor on each startup (not only
+		// newly created components, so a failed first attempt that left
+		// the directory in place is retried here instead of silently
+		// accepting unsynced writes next time): each directory entry in
+		// the chain is then durable before the server accepts writes.
+		// NATS syncs parents only for directories it creates itself, and
+		// the MkdirAll above pre-creates this chain. Without the syncs a
+		// power loss could lose part or all of the store directory
 		// (acknowledged events included) while the SQLite projection
 		// survives.
-		for i := len(missing) - 1; i >= 0; i-- {
-			parentDir := filepath.Dir(missing[i])
-			parent, err := os.Open(parentDir)
-			if err != nil {
-				return nil, fmt.Errorf("open NATS store dir parent %q: %w", parentDir, err)
+		for d := storeDir; ; d = filepath.Dir(d) {
+			if err := syncDir(d); err != nil {
+				return nil, err
 			}
-			if err := parent.Sync(); err != nil {
-				_ = parent.Close()
-				return nil, fmt.Errorf("sync NATS store dir parent %q: %w", parentDir, err)
-			}
-			if err := parent.Close(); err != nil {
-				return nil, fmt.Errorf("close NATS store dir parent %q: %w", parentDir, err)
+			if parent := filepath.Dir(d); parent == d {
+				break
 			}
 		}
 	}

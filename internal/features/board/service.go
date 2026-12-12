@@ -159,8 +159,16 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// notify SSE streams again. Subscriptions from before a Close stay
 	// closed via their stale epoch; subscriptions across a plain restart
 	// (no Close) survive it.
+	// A marker-selected rebuild (previous forced rebuild timed out) is
+	// bracketed like a forced replay so live streams do not observe the
+	// cleared/partial projection mid-rebuild; EndReplay releases them
+	// once, at catch-up.
+	markerIncomplete, err := s.replayIncomplete(ctx)
+	if err != nil {
+		return fmt.Errorf("read replay incomplete marker: %w", err)
+	}
 	s.hub.Reopen()
-	if forceReplay {
+	if forceReplay || markerIncomplete {
 		s.hub.BeginReplay()
 		defer s.hub.EndReplay()
 	}
@@ -203,23 +211,27 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
 			completed := s.hub.Replayed() >= waitTarget
-			if completed {
-				s.replayTarget.Store(0)
-				s.ready.Store(true)
-			}
 			s.readyMu.Unlock()
 			if completed {
-				s.clearReplayIncomplete(ctx)
+				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
+				}
+				s.readyMu.Lock()
+				s.replayTarget.Store(0)
+				s.ready.Store(true)
+				s.readyMu.Unlock()
 			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
+	}
+	if err := s.clearReplayIncomplete(ctx); err != nil {
+		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
 	s.bound.Store(true)
 	s.ready.Store(true)
 	s.readyMu.Unlock()
-	s.clearReplayIncomplete(ctx)
 	return nil
 }
 
@@ -274,23 +286,27 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
 			completed := s.hub.Replayed() >= pending
-			if completed {
-				s.replayTarget.Store(0)
-				s.ready.Store(true)
-			}
 			s.readyMu.Unlock()
 			if completed {
-				s.clearReplayIncomplete(ctx)
+				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
+				}
+				s.readyMu.Lock()
+				s.replayTarget.Store(0)
+				s.ready.Store(true)
+				s.readyMu.Unlock()
 			}
 			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
 		}
+	}
+	if err := s.clearReplayIncomplete(ctx); err != nil {
+		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
 	s.bound.Store(true)
 	s.ready.Store(true)
 	s.readyMu.Unlock()
-	s.clearReplayIncomplete(ctx)
 	return nil
 }
 
@@ -381,7 +397,7 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 // CreateItem validates and records a new item through Rita, returning its generated ID.
 func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, error) {
 	id := uuid.New().String()
-	_, err := s.decide(ctx, id, &CmdCreateItem{
+	_, _, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
 	})
@@ -396,19 +412,22 @@ func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, 
 // the absolute desired state, so a stale control acting on an outdated
 // view is an idempotent no-op instead of flipping the wrong way.
 func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) error {
-	_, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
+	_, _, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
 	return err
 }
 
-// RenameItem renames an existing item through Rita.
-func (s *Service) RenameItem(ctx context.Context, id, title, actor string) error {
-	_, err := s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
-	return err
+// RenameItem renames an existing item through Rita. The returned synced
+// report is false when the projection had not caught up to the loaded
+// sequence within the bounded wait (including no-op renames against a
+// lagging projection), so the handler can surface the pending state.
+func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (bool, error) {
+	_, synced, err := s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
+	return synced, err
 }
 
 // DeleteItem removes an existing item through Rita.
 func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
-	_, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+	_, _, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
 	return err
 }
 
@@ -530,18 +549,18 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 	return nil, 0, lastErr
 }
 
-func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) {
+func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 	if targetSeq == 0 {
-		return
+		return true
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	_ = s.hub.WaitAtLeast(waitCtx, targetSeq)
+	return s.hub.WaitAtLeast(waitCtx, targetSeq) == nil
 }
 
-func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, error) {
+func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, bool, error) {
 	if !IsValidItemID(itemID) {
-		return 0, ErrInvalidItemID
+		return 0, false, ErrInvalidItemID
 	}
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
@@ -556,30 +575,31 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
 		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
 		if err != nil {
-			return 0, fmt.Errorf("load aggregate %s: %w", itemID, err)
+			return 0, false, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
 		emitted, seq, err := s.es.Decide(ctx, model, cmd)
 		if err == nil {
+			synced := true
 			if len(emitted) > 0 && seq > 0 {
-				s.waitSynced(ctx, seq)
+				synced = s.waitSynced(ctx, seq)
 			}
-			return seq, nil
+			return seq, synced, nil
 		}
 		if errors.Is(err, rita.ErrNoEvents) {
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
-			s.waitSynced(ctx, evolveSeq)
-			return evolveSeq, nil
+			synced := s.waitSynced(ctx, evolveSeq)
+			return evolveSeq, synced, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
-			return 0, err
+			return 0, false, err
 		}
 		lastErr = err
 	}
 
-	return 0, fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
+	return 0, false, fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
 }
 
 func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
@@ -673,14 +693,24 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		return
 	}
 	completed := s.hub.Replayed() >= target
-	if completed {
+	s.readyMu.Unlock()
+	if !completed {
+		return
+	}
+	// Clear the durable marker BEFORE publishing readiness: if the clear
+	// fails, leave the target in place (not ready) so the next applied
+	// event retries completion instead of stranding ready=true with a
+	// marker that would force a rebuild on the next restart.
+	if err := s.clearReplayIncomplete(ctx); err != nil {
+		s.log.WarnContext(ctx, "clear replay incomplete marker", slog.Any("error", err))
+		return
+	}
+	s.readyMu.Lock()
+	if s.replayTarget.Load() == target {
 		s.replayTarget.Store(0)
 		s.ready.Store(true)
 	}
 	s.readyMu.Unlock()
-	if completed {
-		s.clearReplayIncomplete(ctx)
-	}
 }
 
 func applyEventProjection(
@@ -791,8 +821,8 @@ func (s *Service) markReplayIncomplete(ctx context.Context) {
 	}
 }
 
-func (s *Service) clearReplayIncomplete(ctx context.Context) {
-	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+func (s *Service) clearReplayIncomplete(ctx context.Context) error {
+	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
 			return err
 		}
@@ -801,9 +831,7 @@ func (s *Service) clearReplayIncomplete(ctx context.Context) {
 		stmt.BindText(1, ReactorName)
 		_, err := stmt.Step()
 		return err
-	}); err != nil {
-		s.log.WarnContext(ctx, "clear replay incomplete marker", slog.Any("error", err))
-	}
+	})
 }
 
 func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
