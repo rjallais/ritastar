@@ -197,6 +197,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
+			s.markReplayIncomplete(ctx)
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
 	}
@@ -259,6 +260,7 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.ready.Store(true)
 			}
 			s.readyMu.Unlock()
+			s.markReplayIncomplete(ctx)
 			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
 		}
 	}
@@ -706,6 +708,23 @@ func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("read board checkpoint: %w", err)
 	}
 	return uint64(max(0, seq)), nil
+}
+
+// markReplayIncomplete durably records that the projection may not
+// reflect the whole stream: it deletes the checkpoint row, which the next
+// start reads as checkpoint 0 and therefore rebuilds the projection from
+// scratch instead of trusting a positive checkpoint. Within this process
+// the in-memory replay target still drives late catch-up readiness; the
+// next applied event re-creates the checkpoint row. This covers service
+// instance replacement (new process), where the in-memory target is lost
+// and consumer backlog alone cannot prove a prior replay completed (for
+// example after retention discarded unacknowledged events).
+func (s *Service) markReplayIncomplete(ctx context.Context) {
+	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		return zz.OnceResetProjectionCheckpoint(tx, ReactorName)
+	}); err != nil {
+		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
+	}
 }
 
 func (s *Service) resetReactorCursor(ctx context.Context) error {

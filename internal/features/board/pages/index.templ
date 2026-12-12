@@ -507,7 +507,7 @@ templ BoardRegion(board BoardView) {
 								method="post"
 								action="/board/replay"
 								data-indicator:_replay-pending
-								data-on:keydown="if (evt.key === 'Escape' && $_confirmReplay) { $_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); }"
+								data-on:keydown="if (evt.key === 'Escape' && $_confirmReplay && !$_replayPending) { $_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); }"
 								data-on:submit__prevent="if (!$_confirmReplay) { $_confirmReplay = true; requestAnimationFrame(() => document.getElementById('replay-confirm')?.focus()); return; } if (!$_replayPending) { $_boardError = ''; @post('/board/replay', {filterSignals: {include: /^$/}, retry: 'never'}) }"
 							>
 								<button

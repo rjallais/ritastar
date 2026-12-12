@@ -47,6 +47,12 @@ const (
 	maxConcurrentSessionLookups = 4
 )
 
+// errUnsupportedCommandBody rejects command bodies that are neither
+// Datastar JSON signals nor supported form encodings, instead of silently
+// treating them as empty forms (which would turn an absolute toggle into
+// a legacy flip, create with an empty title, and similar surprises).
+var errUnsupportedCommandBody = errors.New("unsupported command body")
+
 type commandSignals struct {
 	Title     string `json:"title"`
 	Actor     string `json:"actor"`
@@ -1056,6 +1062,9 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 		}
 		return sigs, nil
 	}
+	if mediaType != "" && mediaType != "application/x-www-form-urlencoded" && mediaType != "multipart/form-data" {
+		return sigs, errUnsupportedCommandBody
+	}
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
 	}
@@ -1146,6 +1155,10 @@ func toBoardView(snap Snapshot, access boardAccess) pages.BoardView {
 }
 
 func respondPayloadReadError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errUnsupportedCommandBody) {
+		http.Error(w, http.StatusText(http.StatusUnsupportedMediaType), http.StatusUnsupportedMediaType)
+		return
+	}
 	if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
 		http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 		return
