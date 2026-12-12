@@ -65,23 +65,23 @@ func (s Snapshot) ActiveCount() int {
 
 // Service coordinates write-side Rita commands and the read-side SQLite reactor projection.
 type Service struct {
-	es                *rita.EventStore
-	db                *db.Store
-	log               *slog.Logger
-	hub               *Broadcaster
-	readyMu           sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
-	ready             atomic.Bool
-	bound             atomic.Bool
-	replayTarget      atomic.Uint64
+	es           *rita.EventStore
+	db           *db.Store
+	log          *slog.Logger
+	hub          *Broadcaster
+	readyMu      sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
+	ready        atomic.Bool
+	bound        atomic.Bool
+	replayTarget atomic.Uint64
 	// replayGen identifies the current outstanding-target lifecycle: it
 	// advances only when a forced-rebuild timeout installs a new target,
 	// so stale completion callbacks from a previous lifecycle (same
 	// numeric target after a restart) cannot publish readiness or delete
 	// the new lifecycle's marker.
-	replayGen             atomic.Uint64
-	replayRetryInFlight   atomic.Bool
-	replayWaitTimeout time.Duration
-	beforeProject     atomic.Pointer[func(context.Context)]
+	replayGen           atomic.Uint64
+	replayRetryInFlight atomic.Bool
+	replayWaitTimeout   time.Duration
+	beforeProject       atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
 	// Start/Replay/Close can abandon lock acquisition when their context
