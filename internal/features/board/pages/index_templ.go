@@ -171,7 +171,7 @@ func Index(props IndexProps) templ.Component {
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "\" data-on:datastar-fetch__window=\"const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id === 'items-list') { if (t === 'finished' && $_renameSettledId) { const settledRow = document.getElementById('item-' + $_renameSettledId); if (settledRow) { settledRow.classList.remove('item-row--pending'); const settledBtn = settledRow.querySelector('button[type=submit]'); if (settledBtn) { settledBtn.removeAttribute('aria-busy'); settledBtn.removeAttribute('aria-disabled'); } } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== $_renameSettledId); if ($_lastRenameId === $_renameSettledId) $_lastRenameId = ''; $_renameSettledId = ''; } else if (t === 'finished' && $_lastRenameId) { /* rejected fetch: no response ever settles this rename, so release it here */ const orphanRow = document.getElementById('item-' + $_lastRenameId); if (orphanRow) { orphanRow.classList.remove('item-row--pending'); const orphanBtn = orphanRow.querySelector('button[type=submit]'); if (orphanBtn) { orphanBtn.removeAttribute('aria-busy'); orphanBtn.removeAttribute('aria-disabled'); } } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== $_lastRenameId); $_lastRenameId = ''; } if ((t === 'error' || t === 'retries-failed') && $_lastRenameId) { const failedRow = document.getElementById('item-' + $_lastRenameId); if (failedRow) { failedRow.classList.remove('item-row--pending'); const failedBtn = failedRow.querySelector('button[type=submit]'); if (failedBtn) { failedBtn.removeAttribute('aria-busy'); failedBtn.removeAttribute('aria-disabled'); } } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== $_lastRenameId); $_lastRenameId = ''; } if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }\"><p class=\"ui-sr-only\" role=\"status\" aria-live=\"polite\" data-text=\"$_statusNotice\"></p><section class=\"hero\" aria-labelledby=\"page-heading\"><hgroup class=\"ui-hgroup\" data-ignore><h1 id=\"page-heading\">Event-Sourced Hypermedia Board</h1><p>Commands validate through Rita deciders, append to NATS JetStream, project into SQLite, and stream DOM patches over Datastar SSE.</p></hgroup><div class=\"cqrs-pill-row\"><span class=\"ui-chip ui-small ui-tonal cqrs-chip--connecting\" role=\"status\" aria-live=\"polite\" data-class:cqrs-chip--live=\"$_streamState === 'live'\" data-class:cqrs-chip--reconnecting=\"$_streamState === 'reconnecting'\" data-class:cqrs-chip--offline=\"$_streamState === 'offline'\" data-text=\"$_streamState === 'live' ? 'SSE Stream Live' : ($_streamState === 'reconnecting' ? 'SSE Reconnecting…' : ($_streamState === 'offline' ? 'SSE Offline' : 'SSE Connecting…'))\">Live Updates</span> <button type=\"button\" class=\"ui-button ui-outlined ui-small\" style=\"display: none\" data-show=\"$_streamState === 'offline'\" data-on:click=\"window.location.reload()\">Reconnect</button></div></section><section class=\"ui-card ui-outlined command-card\" aria-labelledby=\"command-heading\"><div class=\"ui-content\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "\" data-on:datastar-fetch__window=\"const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); if (t === 'finished' || t === 'error' || t === 'retries-failed') { const row = document.getElementById('item-' + renameId); if (row) { row.classList.remove('item-row--pending'); const btn = row.querySelector('button[type=submit]'); if (btn) { btn.removeAttribute('aria-busy'); btn.removeAttribute('aria-disabled'); } } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if ($_renameSettledId === renameId) $_renameSettledId = ''; } if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; return; } if (id === 'items-list') { if (t === 'finished') $_statusNotice = 'Board updated.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }\"><p class=\"ui-sr-only\" role=\"status\" aria-live=\"polite\" data-text=\"$_statusNotice\"></p><section class=\"hero\" aria-labelledby=\"page-heading\"><hgroup class=\"ui-hgroup\" data-ignore><h1 id=\"page-heading\">Event-Sourced Hypermedia Board</h1><p>Commands validate through Rita deciders, append to NATS JetStream, project into SQLite, and stream DOM patches over Datastar SSE.</p></hgroup><div class=\"cqrs-pill-row\"><span class=\"ui-chip ui-small ui-tonal cqrs-chip--connecting\" role=\"status\" aria-live=\"polite\" data-class:cqrs-chip--live=\"$_streamState === 'live'\" data-class:cqrs-chip--reconnecting=\"$_streamState === 'reconnecting'\" data-class:cqrs-chip--offline=\"$_streamState === 'offline'\" data-text=\"$_streamState === 'live' ? 'SSE Stream Live' : ($_streamState === 'reconnecting' ? 'SSE Reconnecting…' : ($_streamState === 'offline' ? 'SSE Offline' : 'SSE Connecting…'))\">Live Updates</span> <button type=\"button\" class=\"ui-button ui-outlined ui-small\" style=\"display: none\" data-show=\"$_streamState === 'offline'\" data-on:click=\"window.location.reload()\">Reconnect</button></div></section><section class=\"ui-card ui-outlined command-card\" aria-labelledby=\"command-heading\"><div class=\"ui-content\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -412,7 +412,7 @@ func BoardRegion(board BoardView) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		} else {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "<ul id=\"items-list\" class=\"ui-list ui-transparent ui-bordered item-list\" data-on:click=\"const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row) row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }\" data-on:keydown=\"if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete')) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }\" data-on:submit__prevent=\"const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } row.classList.add('item-row--pending'); if (act === 'delete') row.classList.add('item-row--deleting'); const btn = form.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_boardError = ''; if (act === 'rename') { $_renameError = ''; $_lastRenameId = id; $_pendingRenameIds = [...new Set([...($_pendingRenameIds || []), id])]; const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', selector: '#rename-form-' + id, retry: 'never'}); } else { @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); }\">")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "<ul id=\"items-list\" class=\"ui-list ui-transparent ui-bordered item-list\" data-on:click=\"const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row) row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }\" data-on:keydown=\"if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete')) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }\" data-on:submit__prevent=\"const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } row.classList.add('item-row--pending'); if (act === 'delete') row.classList.add('item-row--deleting'); const btn = form.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_boardError = ''; if (act === 'rename') return; @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'});\">")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -650,14 +650,14 @@ func BoardRegion(board BoardView) templ.Component {
 					if templ_7745c5c3_Err != nil {
 						return templ_7745c5c3_Err
 					}
-					templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 49, "\" data-item-action=\"rename\" data-ignore-morph novalidate><input type=\"hidden\" name=\"actor\" value=\"\"><div class=\"item-rename-row\"><span class=\"ui-field\"><input id=\"")
+					templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 49, "\" data-item-action=\"rename\" data-ignore-morph data-on:submit__prevent=\"const id = el.dataset.itemId; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending')) return; row.classList.add('item-row--pending'); const btn = el.querySelector('button[type=submit]'); if (btn) { btn.setAttribute('aria-busy', 'true'); btn.setAttribute('aria-disabled', 'true'); } $_boardError = ''; $_renameError = ''; $_lastRenameId = id; $_pendingRenameIds = [...new Set([...($_pendingRenameIds || []), id])]; const actorInp = el.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(el.action, {contentType: 'form', retry: 'never'});\" novalidate><input type=\"hidden\" name=\"actor\" value=\"\"><div class=\"item-rename-row\"><span class=\"ui-field\"><input id=\"")
 					if templ_7745c5c3_Err != nil {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var29 string
 					templ_7745c5c3_Var29, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-title-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 360, Col: 46}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 361, Col: 46}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var29)
 					if templ_7745c5c3_Err != nil {
@@ -670,7 +670,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var30 string
 					templ_7745c5c3_Var30, templ_7745c5c3_Err = templruntime.NewAttributeExpression(renameDraftTitle(item, board)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 365, Col: 53}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 366, Col: 53}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var30)
 					if templ_7745c5c3_Err != nil {
@@ -688,7 +688,7 @@ func BoardRegion(board BoardView) templ.Component {
 						var templ_7745c5c3_Var31 string
 						templ_7745c5c3_Var31, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-error-" + item.Id).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 368, Col: 61}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 369, Col: 61}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var31)
 						if templ_7745c5c3_Err != nil {
@@ -706,7 +706,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var32 string
 					templ_7745c5c3_Var32, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(board.RenameItemID == item.Id && board.RenameError != "")).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 370, Col: 107}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 371, Col: 107}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var32)
 					if templ_7745c5c3_Err != nil {
@@ -719,7 +719,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var33 string
 					templ_7745c5c3_Var33, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 381, Col: 43}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 382, Col: 43}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var33)
 					if templ_7745c5c3_Err != nil {
@@ -732,7 +732,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var34 string
 					templ_7745c5c3_Var34, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-error-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 385, Col: 44}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 386, Col: 44}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var34)
 					if templ_7745c5c3_Err != nil {
@@ -745,7 +745,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var35 string
 					templ_7745c5c3_Var35, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_editingId === '%s' && $_renameError !== ''", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 388, Col: 94}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 389, Col: 94}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var35)
 					if templ_7745c5c3_Err != nil {
@@ -769,7 +769,7 @@ func BoardRegion(board BoardView) templ.Component {
 						var templ_7745c5c3_Var36 string
 						templ_7745c5c3_Var36, templ_7745c5c3_Err = templ.JoinStringErrs(board.RenameError)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 395, Col: 34}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 396, Col: 34}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var36))
 						if templ_7745c5c3_Err != nil {
@@ -793,7 +793,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var37 string
 					templ_7745c5c3_Var37, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(fmt.Sprintf("/board/items/%s/toggle", item.Id))).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 406, Col: 82}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 407, Col: 82}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var37)
 					if templ_7745c5c3_Err != nil {
@@ -806,7 +806,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var38 string
 					templ_7745c5c3_Var38, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 407, Col: 34}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 408, Col: 34}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var38)
 					if templ_7745c5c3_Err != nil {
@@ -824,7 +824,7 @@ func BoardRegion(board BoardView) templ.Component {
 						var templ_7745c5c3_Var39 string
 						templ_7745c5c3_Var39, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Reopen %s", item.Title)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 414, Col: 63}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 415, Col: 63}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var39)
 						if templ_7745c5c3_Err != nil {
@@ -850,7 +850,7 @@ func BoardRegion(board BoardView) templ.Component {
 						var templ_7745c5c3_Var40 string
 						templ_7745c5c3_Var40, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Complete %s", item.Title)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 424, Col: 65}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 425, Col: 65}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var40)
 						if templ_7745c5c3_Err != nil {
@@ -876,7 +876,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var41 string
 					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(fmt.Sprintf("/board/items/%s/delete", item.Id))).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 434, Col: 82}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 435, Col: 82}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var41)
 					if templ_7745c5c3_Err != nil {
@@ -889,7 +889,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var42 string
 					templ_7745c5c3_Var42, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 435, Col: 34}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 436, Col: 34}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var42)
 					if templ_7745c5c3_Err != nil {
@@ -902,7 +902,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var43 string
 					templ_7745c5c3_Var43, templ_7745c5c3_Err = templruntime.NewAttributeExpression("delete-trigger-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 439, Col: 45}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 440, Col: 45}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var43)
 					if templ_7745c5c3_Err != nil {
@@ -915,7 +915,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var44 string
 					templ_7745c5c3_Var44, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 442, Col: 62}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 443, Col: 62}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var44)
 					if templ_7745c5c3_Err != nil {
@@ -936,7 +936,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var45 string
 					templ_7745c5c3_Var45, templ_7745c5c3_Err = templruntime.NewAttributeExpression("delete-confirm-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 448, Col: 45}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 449, Col: 45}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var45)
 					if templ_7745c5c3_Err != nil {
@@ -949,7 +949,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var46 string
 					templ_7745c5c3_Var46, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Confirm delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 451, Col: 70}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 452, Col: 70}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var46)
 					if templ_7745c5c3_Err != nil {
@@ -962,7 +962,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var47 string
 					templ_7745c5c3_Var47, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Cancel delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 457, Col: 69}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 458, Col: 69}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var47)
 					if templ_7745c5c3_Err != nil {
@@ -975,7 +975,7 @@ func BoardRegion(board BoardView) templ.Component {
 					var templ_7745c5c3_Var48 string
 					templ_7745c5c3_Var48, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 458, Col: 41}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 459, Col: 41}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var48)
 					if templ_7745c5c3_Err != nil {
@@ -1011,7 +1011,7 @@ func BoardRegion(board BoardView) templ.Component {
 		var templ_7745c5c3_Var49 string
 		templ_7745c5c3_Var49, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("checkpoint seq #%d · %d recent", board.CheckpointSeq, len(board.Events)))
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 479, Col: 96}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 480, Col: 96}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var49))
 		if templ_7745c5c3_Err != nil {
@@ -1055,7 +1055,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var50 string
 				templ_7745c5c3_Var50, templ_7745c5c3_Err = templruntime.NewAttributeExpression("event-" + strconv.FormatInt(ev.Seq, 10)).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 538, Col: 57}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 539, Col: 57}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var50)
 				if templ_7745c5c3_Err != nil {
@@ -1068,7 +1068,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var51 string
 				templ_7745c5c3_Var51, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("#%d", ev.Seq))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 540, Col: 62}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 541, Col: 62}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var51))
 				if templ_7745c5c3_Err != nil {
@@ -1081,7 +1081,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var52 string
 				templ_7745c5c3_Var52, templ_7745c5c3_Err = templ.JoinStringErrs(ev.EventType)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 541, Col: 49}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 542, Col: 49}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var52))
 				if templ_7745c5c3_Err != nil {
@@ -1094,7 +1094,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var53 string
 				templ_7745c5c3_Var53, templ_7745c5c3_Err = templruntime.NewAttributeExpression(ev.OccurredAt).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 542, Col: 40}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 543, Col: 40}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var53)
 				if templ_7745c5c3_Err != nil {
@@ -1107,7 +1107,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var54 string
 				templ_7745c5c3_Var54, templ_7745c5c3_Err = templ.JoinStringErrs(formatEventTime(ev.OccurredAt))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 542, Col: 93}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 543, Col: 93}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var54))
 				if templ_7745c5c3_Err != nil {
@@ -1120,7 +1120,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var55 string
 				templ_7745c5c3_Var55, templ_7745c5c3_Err = templ.JoinStringErrs(ev.Summary)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 544, Col: 48}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 545, Col: 48}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var55))
 				if templ_7745c5c3_Err != nil {
@@ -1133,7 +1133,7 @@ func BoardRegion(board BoardView) templ.Component {
 				var templ_7745c5c3_Var56 string
 				templ_7745c5c3_Var56, templ_7745c5c3_Err = templ.JoinStringErrs(formatEventMeta(ev))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 546, Col: 31}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 547, Col: 31}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var56))
 				if templ_7745c5c3_Err != nil {
