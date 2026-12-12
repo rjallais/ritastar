@@ -78,10 +78,13 @@ type Service struct {
 	// so stale completion callbacks from a previous lifecycle (same
 	// numeric target after a restart) cannot publish readiness or delete
 	// the new lifecycle's marker.
-	replayGen           atomic.Uint64
-	replayRetryInFlight atomic.Bool
-	replayWaitTimeout   time.Duration
-	beforeProject       atomic.Pointer[func(context.Context)]
+	replayGen atomic.Uint64
+	// replayRetryGen is the generation with an active marker-clear retry
+	// worker (0 = none). Ownership is per-generation so a new lifecycle
+	// can schedule its retry without waiting for a stale worker to exit.
+	replayRetryGen    atomic.Uint64
+	replayWaitTimeout time.Duration
+	beforeProject     atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
 	// Start/Replay/Close can abandon lock acquisition when their context
@@ -728,12 +731,7 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 	// lifecycle's marker.
 	if err := s.clearReplayIncompleteGen(ctx, gen); err != nil {
 		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
-		if s.replayRetryInFlight.CompareAndSwap(false, true) {
-			go func() {
-				defer s.replayRetryInFlight.Store(false)
-				s.retryFinishLateReplayCatchup(target, gen)
-			}()
-		}
+		s.launchReplayRetry(target, gen)
 		return
 	}
 	s.publishReplayComplete(target, gen)
@@ -759,6 +757,26 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 // with bounded backoff until it commits or the target is superseded
 // (unbound, or a new target replaced it). Runs detached from any single
 // projector delivery; each attempt rechecks the lifecycle state.
+// launchReplayRetry starts the single retry worker for gen if none is
+// running for it. A worker for an older generation may still be sleeping
+// out its backoff; it exits on its next active check (generation
+// mismatch) and releases ownership only if it still holds it.
+func (s *Service) launchReplayRetry(target, gen uint64) {
+	for {
+		cur := s.replayRetryGen.Load()
+		if cur == gen {
+			return
+		}
+		if s.replayRetryGen.CompareAndSwap(cur, gen) {
+			go func() {
+				defer s.replayRetryGen.CompareAndSwap(gen, 0)
+				s.retryFinishLateReplayCatchup(target, gen)
+			}()
+			return
+		}
+	}
+}
+
 func (s *Service) retryFinishLateReplayCatchup(target, gen uint64) {
 	for attempt := 0; ; attempt++ {
 		delay := 100 * time.Millisecond << min(attempt, 3)
@@ -935,9 +953,10 @@ func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
-		if hasRow {
-			incomplete = stmt.ColumnInt64(0) != 0
-		}
+		// Row existence is the marker; the value is the generation it
+		// belongs to (possibly 0 for a reset written before any forced
+		// lifecycle claimed a generation).
+		incomplete = hasRow
 		return nil
 	})
 	return incomplete, err
@@ -962,7 +981,10 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		// projection clear, so a crash right after the clear cannot leave
 		// a positive checkpoint (written by the next applied event)
 		// without the marker that forces a rebuild on the next start.
-		return markReplayIncompleteTx(tx, int64(s.replayGen.Load()+1))
+		// The value is the current generation: a later forced timeout
+		// overwrites it with its claimed generation, and row existence
+		// (not the value) is what readers treat as incomplete.
+		return markReplayIncompleteTx(tx, int64(s.replayGen.Load()))
 	}); err != nil {
 		return err
 	}
