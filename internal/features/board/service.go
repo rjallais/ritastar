@@ -164,6 +164,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if err != nil {
 		return err
 	}
+	// The preserved outstanding target stays reachable across a normal
+	// restart: the replayed counter is monotonic here (only BeginReplay
+	// and Reset zero it, and both pair with a fresh consumer pending
+	// count), and publishes only increment it for applied events, so
+	// skipped re-deliveries of already-checkpointed events do not count.
 	waitTarget := pending
 	if outstanding > waitTarget {
 		waitTarget = outstanding

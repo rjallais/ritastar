@@ -430,25 +430,28 @@ func TestBroadcasterSeedStopsPendingCoalesceTimer(t *testing.T) {
 }
 
 func TestBroadcasterSeedPreservesNewerPendingSequence(t *testing.T) {
-	t.Parallel()
+	// Bubble time keeps all three publications and the seed at the same
+	// simulated instant, so the 200ms coalesce timer cannot fire between
+	// Publish(2) and Publish(3) and change what Seed(2) observes.
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(200*time.Millisecond))
+		defer b.Close()
 
-	b := board.NewBroadcaster(0, board.WithCoalesceWindow(200*time.Millisecond))
-	defer b.Close()
+		sub := b.Subscribe(board.DefaultScope)
+		defer sub.Close()
 
-	sub := b.Subscribe(board.DefaultScope)
-	defer sub.Close()
+		b.Publish(1) // immediate release, gen 1, seq 1
+		b.Publish(2) // coalesced pending
+		b.Publish(3) // coalesced pending=3
 
-	b.Publish(1) // immediate release, gen 1, seq 1
-	b.Publish(2) // coalesced pending
-	b.Publish(3) // coalesced pending=3
-
-	// Seeding an older checkpoint (2) must release the newer pending
-	// sequence (3), not regress pendingSeq to the seed value.
-	b.Seed(2)
-	seq, gen := sub.State()
-	if seq != 3 || gen != 2 {
-		t.Fatalf("State after Seed(2) with pending 3 = (%d, %d), want (3, 2)", seq, gen)
-	}
+		// Seeding an older checkpoint (2) must release the newer pending
+		// sequence (3), not regress pendingSeq to the seed value.
+		b.Seed(2)
+		seq, gen := sub.State()
+		if seq != 3 || gen != 2 {
+			t.Fatalf("State after Seed(2) with pending 3 = (%d, %d), want (3, 2)", seq, gen)
+		}
+	})
 }
 
 func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) {
