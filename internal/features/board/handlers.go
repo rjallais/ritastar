@@ -34,6 +34,10 @@ const (
 	sessionActorKey           = "actor"
 	defaultSSEKeepalive       = 20 * time.Second
 	defaultShutdownWriteGrace = 500 * time.Millisecond
+	// maxConcurrentSessionLookups bounds parallel per-token session
+	// revalidation lookups; distinct tokens never serialize behind one
+	// another beyond this small concurrency budget.
+	maxConcurrentSessionLookups = 4
 )
 
 type commandSignals struct {
@@ -89,11 +93,13 @@ type Handlers struct {
 	patchesSent        atomic.Uint64
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
-	// sessionLookup tracks the single in-flight background session
-	// revalidation (see sessionStillAuthenticated). It is keyed by token:
-	// streams presenting different tokens never share a result.
+	// sessionLookups tracks in-flight background session revalidations
+	// keyed by token (see sessionStillAuthenticated): streams sharing a
+	// token share one lookup, streams with different tokens run their own
+	// up to maxConcurrentSessionLookups in parallel.
 	sessionLookupMu sync.Mutex
-	sessionLookup   *sessionLookup
+	sessionLookups  map[string]*sessionLookup
+	lookupSem       chan struct{}
 }
 
 // sessionLookup is one in-flight session revalidation: done is closed
@@ -131,6 +137,8 @@ func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger
 		service:            service,
 		session:            session,
 		log:                lg,
+		sessionLookups:     make(map[string]*sessionLookup),
+		lookupSem:          make(chan struct{}, maxConcurrentSessionLookups),
 		isDev:              isDev,
 		bootID:             bootID,
 		keepalive:          defaultSSEKeepalive,
@@ -269,6 +277,12 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
+	if h.cachedEncoders == nil {
+		// No encoders: serve (and cache under) identity only, so cached
+		// bytes are never labelled with a negotiated content encoding
+		// they were not actually encoded with.
+		coding = "identity"
+	}
 
 	key := guestPageCacheKey{
 		rev:        rev,
@@ -298,15 +312,11 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 
 		body := bytes.Clone(buf.Bytes())
 		if coding != "identity" {
-			if h.cachedEncoders != nil {
-				encoded, err := h.cachedEncoders.EncodeHTML(readCtx, coding, body, []byte("</h1>"), 32<<10)
-				if err != nil {
-					return renderedGuestPage{}, err
-				}
-				body = encoded
-			} else {
-				coding = "identity"
+			encoded, err := h.cachedEncoders.EncodeHTML(readCtx, coding, body, []byte("</h1>"), 32<<10)
+			if err != nil {
+				return renderedGuestPage{}, err
 			}
+			body = encoded
 		}
 		return renderedGuestPage{
 			body: body,
@@ -627,43 +637,43 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 // Store errors are treated as "still authenticated" so a transient failure
 // does not kill live streams; the next patch revalidates again.
 //
-// At most one lookup runs at a time, but it is keyed by token: concurrent
-// streams sharing a token share its result, while a stream with a
-// different token waits for the in-flight lookup to finish and then runs
-// its own — another stream's result is never accepted as proof for this
-// token. If ctx ends while waiting (stream shutdown or disconnect), the
-// caller abandons the wait and reports false so no further frame is sent
-// on a stream that is going away.
+// Lookups are coalesced per token: concurrent streams sharing a token
+// share one result, while streams with different tokens run their own
+// lookups in parallel up to a small concurrency bound — another token's
+// result is never accepted as proof for this token. If ctx ends while
+// waiting (stream shutdown or disconnect), the caller abandons the wait
+// and reports false so no further frame is sent on a stream that is
+// going away.
 func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) bool {
-	for {
+	if ctx.Err() != nil {
+		return false
+	}
+	h.sessionLookupMu.Lock()
+	if h.sessionLookups == nil {
+		h.sessionLookups = make(map[string]*sessionLookup)
+	}
+	if h.lookupSem == nil {
+		h.lookupSem = make(chan struct{}, maxConcurrentSessionLookups)
+	}
+	lk := h.sessionLookups[token]
+	if lk == nil {
+		lk = &sessionLookup{token: token, done: make(chan struct{})}
+		h.sessionLookups[token] = lk
+		h.sessionLookupMu.Unlock()
+		go h.runSessionLookup(ctx, lk)
+	} else {
+		h.sessionLookupMu.Unlock()
+	}
+	select {
+	case <-lk.done:
+		// Both cases may have become ready together; never authorize a
+		// new frame on a cancelled stream.
 		if ctx.Err() != nil {
 			return false
 		}
-		h.sessionLookupMu.Lock()
-		lk := h.sessionLookup
-		if lk == nil {
-			lk = &sessionLookup{token: token, done: make(chan struct{})}
-			h.sessionLookup = lk
-			h.sessionLookupMu.Unlock()
-			go h.runSessionLookup(ctx, lk)
-		} else {
-			h.sessionLookupMu.Unlock()
-		}
-		select {
-		case <-lk.done:
-			if lk.token == token {
-				// Both cases may have become ready together; never
-				// authorize a new frame on a cancelled stream.
-				if ctx.Err() != nil {
-					return false
-				}
-				return lk.valid
-			}
-			// Another token's lookup finished; loop to start our own.
-			continue
-		case <-ctx.Done():
-			return false
-		}
+		return lk.valid
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -684,18 +694,25 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 
+	// Bound parallel lookups across distinct tokens. Waiting for a slot
+	// beyond the lookup deadline fails open, like other store errors.
 	valid := true
-	freshCtx, err := h.session.Load(loadCtx, lk.token)
-	if err != nil {
-		h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
-	} else {
-		valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
+	select {
+	case h.lookupSem <- struct{}{}:
+		defer func() { <-h.lookupSem }()
+		freshCtx, err := h.session.Load(loadCtx, lk.token)
+		if err != nil {
+			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
+		} else {
+			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
+		}
+	case <-loadCtx.Done():
 	}
 
 	lk.valid = valid
 	h.sessionLookupMu.Lock()
-	if h.sessionLookup == lk {
-		h.sessionLookup = nil
+	if h.sessionLookups[lk.token] == lk {
+		delete(h.sessionLookups, lk.token)
 	}
 	h.sessionLookupMu.Unlock()
 	close(lk.done)

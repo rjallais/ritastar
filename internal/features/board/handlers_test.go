@@ -55,7 +55,7 @@ func TestSessionStillAuthenticated(t *testing.T) {
 	if h.sessionStillAuthenticated(cancelledCtx, token) {
 		t.Fatal("cancelled context must not authenticate")
 	}
-	if h.sessionLookup != nil {
+	if len(h.sessionLookups) != 0 {
 		t.Fatal("cancelled context must not start a session lookup")
 	}
 	if h.sessionStillAuthenticated(ctx, "token-that-never-existed") {
