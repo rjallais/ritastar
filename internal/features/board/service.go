@@ -73,6 +73,13 @@ type Service struct {
 	ready             atomic.Bool
 	bound             atomic.Bool
 	replayTarget      atomic.Uint64
+	// replayGen identifies the current outstanding-target lifecycle: it
+	// advances only when a forced-rebuild timeout installs a new target,
+	// so stale completion callbacks from a previous lifecycle (same
+	// numeric target after a restart) cannot publish readiness or delete
+	// the new lifecycle's marker.
+	replayGen             atomic.Uint64
+	replayRetryInFlight   atomic.Bool
 	replayWaitTimeout time.Duration
 	beforeProject     atomic.Pointer[func(context.Context)]
 
@@ -203,13 +210,21 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			// forever with no target left to complete against). Only
 			// forced rebuilds persist the marker: an ordinary startup
 			// backlog timeout must not condemn the next start to a
-			// destructive full rebuild.
+			// destructive full rebuild. The marker carries the next
+			// generation, claimed atomically with the target publish
+			// below so stale completions from the previous lifecycle
+			// cannot delete it.
+			var gen uint64
 			if forceReplay {
-				s.markReplayIncomplete(ctx)
+				gen = s.replayGen.Load() + 1
+				s.markReplayIncompleteGen(ctx, gen)
 			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
+			if forceReplay {
+				s.replayGen.Store(gen)
+			}
 			completed := s.hub.Replayed() >= waitTarget
 			s.readyMu.Unlock()
 			if completed {
@@ -280,15 +295,19 @@ func (s *Service) Replay(ctx context.Context) error {
 		if err != nil {
 			// Persist the incomplete marker before publishing the
 			// target (same ordering as Start): a late catch-up that
-			// completes in between must not leave a stuck marker.
-			s.markReplayIncomplete(ctx)
+			// completes in between must not leave a stuck marker. The
+			// marker carries the next generation, claimed atomically
+			// with the target publish below.
+			gen := s.replayGen.Load() + 1
+			s.markReplayIncompleteGen(ctx, gen)
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
+			s.replayGen.Store(gen)
 			completed := s.hub.Replayed() >= pending
 			s.readyMu.Unlock()
 			if completed {
-				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+				if clearErr := s.clearReplayIncompleteGen(ctx, gen); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
 				}
 				s.readyMu.Lock()
@@ -695,6 +714,7 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		s.readyMu.Unlock()
 		return
 	}
+	gen := s.replayGen.Load()
 	completed := s.hub.Replayed() >= target
 	s.readyMu.Unlock()
 	if !completed {
@@ -703,23 +723,32 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 	// Clear the durable marker BEFORE publishing readiness: if the clear
 	// fails, leave the target in place (not ready) and retry deletion in
 	// the background — an idle board may produce no further applied
-	// event to retrigger this check.
-	if err := s.clearReplayIncomplete(ctx); err != nil {
+	// event to retrigger this check. The delete is scoped to this
+	// completion's generation so a stale worker cannot erase a newer
+	// lifecycle's marker.
+	if err := s.clearReplayIncompleteGen(ctx, gen); err != nil {
 		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
-		go s.retryFinishLateReplayCatchup(target)
+		if s.replayRetryInFlight.CompareAndSwap(false, true) {
+			go func() {
+				defer s.replayRetryInFlight.Store(false)
+				s.retryFinishLateReplayCatchup(target, gen)
+			}()
+		}
 		return
 	}
-	s.publishReplayComplete(target)
+	s.publishReplayComplete(target, gen)
 }
 
 // publishReplayComplete publishes readiness for target only if the
-// service is still bound to that same outstanding target: a restart
-// that began during marker deletion sets bound=false and must not let
-// this completion publish ready underneath it.
-func (s *Service) publishReplayComplete(target uint64) {
+// service is still bound to that same outstanding target in the same
+// replay generation: a restart that began during marker deletion sets
+// bound=false (and may rebind with the same numeric target in a new
+// generation), and must not let this completion publish ready
+// underneath it.
+func (s *Service) publishReplayComplete(target, gen uint64) {
 	s.readyMu.Lock()
 	defer s.readyMu.Unlock()
-	if !s.bound.Load() || s.replayTarget.Load() != target {
+	if !s.bound.Load() || s.replayTarget.Load() != target || s.replayGen.Load() != gen {
 		return
 	}
 	s.replayTarget.Store(0)
@@ -730,23 +759,23 @@ func (s *Service) publishReplayComplete(target uint64) {
 // with bounded backoff until it commits or the target is superseded
 // (unbound, or a new target replaced it). Runs detached from any single
 // projector delivery; each attempt rechecks the lifecycle state.
-func (s *Service) retryFinishLateReplayCatchup(target uint64) {
+func (s *Service) retryFinishLateReplayCatchup(target, gen uint64) {
 	for attempt := 0; ; attempt++ {
 		delay := 100 * time.Millisecond << min(attempt, 3)
 		timer := time.NewTimer(delay)
 		<-timer.C
 
 		s.readyMu.Lock()
-		active := s.bound.Load() && s.replayTarget.Load() == target
+		active := s.bound.Load() && s.replayTarget.Load() == target && s.replayGen.Load() == gen
 		s.readyMu.Unlock()
 		if !active {
 			return
 		}
-		if err := s.clearReplayIncomplete(context.Background()); err != nil {
+		if err := s.clearReplayIncompleteGen(context.Background(), gen); err != nil {
 			s.log.WarnContext(context.Background(), "retry clear replay incomplete marker", slog.Any("error", err))
 			continue
 		}
-		s.publishReplayComplete(target)
+		s.publishReplayComplete(target, gen)
 		return
 	}
 }
@@ -841,22 +870,43 @@ func execRebuildStateDDL(tx *sqlite.Conn) error {
 // events). It is only set on forced-rebuild timeouts (Replay / forced
 // Start); ordinary startup catch-up timeouts keep the checkpoint and
 // rely on the preserved in-memory target plus consumer backlog.
-func markReplayIncompleteTx(tx *sqlite.Conn) error {
+func markReplayIncompleteTx(tx *sqlite.Conn, gen int64) error {
 	if err := execRebuildStateDDL(tx); err != nil {
 		return err
 	}
-	stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete) VALUES (?, 1)
-		ON CONFLICT(reactor_name) DO UPDATE SET incomplete = 1`)
+	stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete) VALUES (?, ?)
+		ON CONFLICT(reactor_name) DO UPDATE SET incomplete = excluded.incomplete`)
 	defer stmt.Reset()
 	stmt.BindText(1, ReactorName)
+	stmt.BindInt64(2, gen)
 	_, err := stmt.Step()
 	return err
 }
 
-func (s *Service) markReplayIncomplete(ctx context.Context) {
-	if err := s.db.WriteTX(ctx, markReplayIncompleteTx); err != nil {
+func (s *Service) markReplayIncompleteGen(ctx context.Context, gen uint64) {
+	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		return markReplayIncompleteTx(tx, int64(gen))
+	})
+	if err != nil {
 		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
 	}
+}
+
+// clearReplayIncompleteGen deletes the marker only if it still carries
+// gen: a stale completion worker from a previous lifecycle must not
+// delete a newer lifecycle's marker.
+func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) error {
+	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ? AND incomplete = ?`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		stmt.BindInt64(2, int64(gen))
+		_, err := stmt.Step()
+		return err
+	})
 }
 
 func (s *Service) clearReplayIncomplete(ctx context.Context) error {
@@ -912,7 +962,7 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		// projection clear, so a crash right after the clear cannot leave
 		// a positive checkpoint (written by the next applied event)
 		// without the marker that forces a rebuild on the next start.
-		return markReplayIncompleteTx(tx)
+		return markReplayIncompleteTx(tx, int64(s.replayGen.Load()+1))
 	}); err != nil {
 		return err
 	}
