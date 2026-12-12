@@ -160,20 +160,26 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		s.hub.BeginReplay()
 		defer s.hub.EndReplay()
 	}
+	// waitTarget is an absolute replayed-counter value (sampled pre-bind
+	// inside startLocked plus the consumer backlog), so a normal restart
+	// waits for its backlog to be applied before reporting ready. The
+	// preserved outstanding target stays reachable across that restart:
+	// the replayed counter is monotonic here (only BeginReplay and Reset
+	// zero it, and both pair with a fresh consumer pending count), and
+	// publishes only increment it for applied events, so skipped
+	// re-deliveries of already-checkpointed events do not count. A forced
+	// start re-derives the whole backlog from a fresh consumer, so the
+	// stale preserved target (which retention may have made unreachable)
+	// does not apply there.
 	pending, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
 		return err
 	}
-	// The preserved outstanding target stays reachable across a normal
-	// restart: the replayed counter is monotonic here (only BeginReplay
-	// and Reset zero it, and both pair with a fresh consumer pending
-	// count), and publishes only increment it for applied events, so
-	// skipped re-deliveries of already-checkpointed events do not count.
 	waitTarget := pending
-	if outstanding > waitTarget {
+	if !forceReplay && outstanding > waitTarget {
 		waitTarget = outstanding
 	}
-	if waitTarget > 0 && (forceReplay || outstanding > 0) {
+	if waitTarget > 0 {
 		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
 		err := s.hub.WaitReplayed(waitCtx, waitTarget)
@@ -271,10 +277,13 @@ func (s *Service) Close(ctx context.Context) error {
 		return err
 	}
 
+	// Preserve any outstanding replay target across shutdown: clearing
+	// it here would let the next Start(false) report ready before the
+	// restarted projector applies the remaining backlog. The next Start
+	// resumes (or re-derives) the wait from the preserved value.
 	s.readyMu.Lock()
 	s.ready.Store(false)
 	s.bound.Store(false)
-	s.replayTarget.Store(0)
 	s.readyMu.Unlock()
 
 	if s.reactor != nil {
@@ -375,6 +384,10 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
 	return err
 }
 
+// startLocked provisions and binds the reactor and returns the absolute
+// replayed-counter value callers should wait for: the counter sampled
+// before binding plus the consumer backlog measured at bind time. With
+// no backlog it returns the current counter (already satisfied).
 func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, error) {
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
@@ -399,6 +412,10 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 		s.hub.Seed(checkpoint)
 	}
 
+	// Sampled before binding: no deliveries can increment the counter
+	// until createAndBindReactor binds, so this plus the measured backlog
+	// is the exact counter value at which the backlog is applied.
+	replayedBeforeBind := s.hub.Replayed()
 	reactor, pending, err := s.createAndBindReactor(ctx)
 	if err != nil {
 		return 0, err
@@ -410,7 +427,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, er
 		slog.Uint64("checkpoint_seq", checkpoint),
 		slog.Uint64("pending", pending),
 	)
-	return pending, nil
+	return replayedBeforeBind + pending, nil
 }
 
 func reactorConfig() rita.ReactorConfig {
