@@ -672,6 +672,9 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 	}
 	if !applied {
 		s.hub.RecordDelivery()
+		if target := s.replayTarget.Load(); target > 0 {
+			s.finishLateReplayCatchup(ctx, target)
+		}
 		return nil
 	}
 
@@ -698,19 +701,54 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		return
 	}
 	// Clear the durable marker BEFORE publishing readiness: if the clear
-	// fails, leave the target in place (not ready) so the next applied
-	// event retries completion instead of stranding ready=true with a
-	// marker that would force a rebuild on the next restart.
+	// fails, leave the target in place (not ready) and retry deletion in
+	// the background — an idle board may produce no further applied
+	// event to retrigger this check.
 	if err := s.clearReplayIncomplete(ctx); err != nil {
-		s.log.WarnContext(ctx, "clear replay incomplete marker", slog.Any("error", err))
+		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
+		go s.retryFinishLateReplayCatchup(target)
 		return
 	}
+	s.publishReplayComplete(target)
+}
+
+// publishReplayComplete publishes readiness for target only if the
+// service is still bound to that same outstanding target: a restart
+// that began during marker deletion sets bound=false and must not let
+// this completion publish ready underneath it.
+func (s *Service) publishReplayComplete(target uint64) {
 	s.readyMu.Lock()
-	if s.replayTarget.Load() == target {
-		s.replayTarget.Store(0)
-		s.ready.Store(true)
+	defer s.readyMu.Unlock()
+	if !s.bound.Load() || s.replayTarget.Load() != target {
+		return
 	}
-	s.readyMu.Unlock()
+	s.replayTarget.Store(0)
+	s.ready.Store(true)
+}
+
+// retryFinishLateReplayCatchup retries clearing the incomplete marker
+// with bounded backoff until it commits or the target is superseded
+// (unbound, or a new target replaced it). Runs detached from any single
+// projector delivery; each attempt rechecks the lifecycle state.
+func (s *Service) retryFinishLateReplayCatchup(target uint64) {
+	for attempt := 0; ; attempt++ {
+		delay := 100 * time.Millisecond << min(attempt, 3)
+		timer := time.NewTimer(delay)
+		<-timer.C
+
+		s.readyMu.Lock()
+		active := s.bound.Load() && s.replayTarget.Load() == target
+		s.readyMu.Unlock()
+		if !active {
+			return
+		}
+		if err := s.clearReplayIncomplete(context.Background()); err != nil {
+			s.log.WarnContext(context.Background(), "retry clear replay incomplete marker", slog.Any("error", err))
+			continue
+		}
+		s.publishReplayComplete(target)
+		return
+	}
 }
 
 func applyEventProjection(
