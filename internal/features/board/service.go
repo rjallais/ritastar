@@ -222,18 +222,19 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			// generation, claimed atomically with the target publish
 			// below so stale completions from the previous lifecycle
 			// cannot delete it.
-			var gen uint64
+			// Claim a fresh generation for every newly installed
+			// outstanding target (forced or ordinary): successive
+			// targets must not share a generation, or a retry worker
+			// for the earlier target would suppress recovery for
+			// the later one.
+			gen := s.replayGen.Add(1)
 			if forceReplay {
-				// Claimed by the destructive reset inside startLocked.
-				gen = s.replayGen.Load()
 				s.markReplayIncompleteGen(ctx, gen)
 			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
-			if forceReplay {
-				s.replayGen.Store(gen)
-			}
+			s.replayGen.Store(gen)
 			completed := s.hub.Replayed() >= waitTarget
 			s.readyMu.Unlock()
 			if completed {
@@ -307,7 +308,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			// completes in between must not leave a stuck marker. The
 			// marker carries the next generation, claimed atomically
 			// with the target publish below.
-			gen := s.replayGen.Load()
+			gen := s.replayGen.Add(1)
 			s.markReplayIncompleteGen(ctx, gen)
 			s.readyMu.Lock()
 			s.bound.Store(true)
