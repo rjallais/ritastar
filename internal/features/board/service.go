@@ -73,16 +73,21 @@ type Service struct {
 	ready        atomic.Bool
 	bound        atomic.Bool
 	replayTarget atomic.Uint64
-	// replayGen identifies the current outstanding-target lifecycle: it
-	// advances only when a forced-rebuild timeout installs a new target,
-	// so stale completion callbacks from a previous lifecycle (same
-	// numeric target after a restart) cannot publish readiness or delete
-	// the new lifecycle's marker.
+	// replayGen identifies the current rebuild lifecycle: every
+	// destructive rebuild claims a fresh generation in
+	// resetReactorCursor, and a forced-rebuild timeout installs that
+	// claimed generation alongside its outstanding target. Stale
+	// completion callbacks from a previous lifecycle (same numeric
+	// target after a restart) therefore cannot publish readiness or
+	// delete the new lifecycle's marker.
 	replayGen atomic.Uint64
-	// replayRetryGen is the generation with an active marker-clear retry
-	// worker (0 = none). Ownership is per-generation so a new lifecycle
-	// can schedule its retry without waiting for a stale worker to exit.
-	replayRetryGen    atomic.Uint64
+	// replayRetryGen/replayRetryActive track the marker-clear retry
+	// worker: ownership is per-generation (active distinguishes "no
+	// worker" from "worker for generation 0"), so a new lifecycle can
+	// schedule its retry without waiting for a stale worker to exit.
+	replayRetryMu     sync.Mutex
+	replayRetryGen    uint64
+	replayRetryActive bool
 	replayWaitTimeout time.Duration
 	beforeProject     atomic.Pointer[func(context.Context)]
 
@@ -219,7 +224,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			// cannot delete it.
 			var gen uint64
 			if forceReplay {
-				gen = s.replayGen.Load() + 1
+				// Claimed by the destructive reset inside startLocked.
+				gen = s.replayGen.Load()
 				s.markReplayIncompleteGen(ctx, gen)
 			}
 			s.readyMu.Lock()
@@ -301,7 +307,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			// completes in between must not leave a stuck marker. The
 			// marker carries the next generation, claimed atomically
 			// with the target publish below.
-			gen := s.replayGen.Load() + 1
+			gen := s.replayGen.Load()
 			s.markReplayIncompleteGen(ctx, gen)
 			s.readyMu.Lock()
 			s.bound.Store(true)
@@ -757,24 +763,30 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 // with bounded backoff until it commits or the target is superseded
 // (unbound, or a new target replaced it). Runs detached from any single
 // projector delivery; each attempt rechecks the lifecycle state.
-// launchReplayRetry starts the single retry worker for gen if none is
-// running for it. A worker for an older generation may still be sleeping
-// out its backoff; it exits on its next active check (generation
-// mismatch) and releases ownership only if it still holds it.
+// launchReplayRetry starts the retry worker for gen unless one is
+// already running for it. A worker for an older generation may still be
+// sleeping out its backoff; launching the new generation's worker does
+// not wait for it (the older worker exits on its next generation check,
+// and generation-scoped deletes keep the overlap safe).
 func (s *Service) launchReplayRetry(target, gen uint64) {
-	for {
-		cur := s.replayRetryGen.Load()
-		if cur == gen {
-			return
-		}
-		if s.replayRetryGen.CompareAndSwap(cur, gen) {
-			go func() {
-				defer s.replayRetryGen.CompareAndSwap(gen, 0)
-				s.retryFinishLateReplayCatchup(target, gen)
-			}()
-			return
-		}
+	s.replayRetryMu.Lock()
+	if s.replayRetryActive && s.replayRetryGen == gen {
+		s.replayRetryMu.Unlock()
+		return
 	}
+	s.replayRetryGen = gen
+	s.replayRetryActive = true
+	s.replayRetryMu.Unlock()
+	go func() {
+		defer func() {
+			s.replayRetryMu.Lock()
+			if s.replayRetryGen == gen {
+				s.replayRetryActive = false
+			}
+			s.replayRetryMu.Unlock()
+		}()
+		s.retryFinishLateReplayCatchup(target, gen)
+	}()
 }
 
 func (s *Service) retryFinishLateReplayCatchup(target, gen uint64) {
@@ -967,6 +979,7 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
 
+	gen := s.replayGen.Add(1)
 	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := zz.OnceClearItems(tx); err != nil {
 			return err
@@ -981,10 +994,12 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		// projection clear, so a crash right after the clear cannot leave
 		// a positive checkpoint (written by the next applied event)
 		// without the marker that forces a rebuild on the next start.
-		// The value is the current generation: a later forced timeout
-		// overwrites it with its claimed generation, and row existence
+		// The value is this rebuild's claimed generation (claimed by the
+		// caller before the transaction): stale completion workers from
+		// the previous lifecycle carry smaller generations and their
+		// conditional deletes cannot erase this marker. Row existence
 		// (not the value) is what readers treat as incomplete.
-		return markReplayIncompleteTx(tx, int64(s.replayGen.Load()))
+		return markReplayIncompleteTx(tx, int64(gen))
 	}); err != nil {
 		return err
 	}
