@@ -46,6 +46,18 @@ func TestSessionStillAuthenticated(t *testing.T) {
 	if !h.sessionStillAuthenticated(ctx, token) {
 		t.Fatal("live stored session should still authenticate")
 	}
+
+	// A cancelled context must never authorize a frame, and must not even
+	// start a lookup: this pins the loop-top guard against regressions
+	// where a dead stream launches (and waits on) a shared lookup.
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if h.sessionStillAuthenticated(cancelledCtx, token) {
+		t.Fatal("cancelled context must not authenticate")
+	}
+	if h.sessionLookup != nil {
+		t.Fatal("cancelled context must not start a session lookup")
+	}
 	if h.sessionStillAuthenticated(ctx, "token-that-never-existed") {
 		t.Fatal("unknown token must not authenticate")
 	}

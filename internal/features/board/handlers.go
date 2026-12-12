@@ -672,16 +672,17 @@ func (h *Handlers) sessionStillAuthenticated(ctx context.Context, token string) 
 // from Background, NOT from the caller's ctx: the stream context carries
 // connect-time session data, and scs Load returns that snapshot unchanged
 // without querying the store when the context already has session data —
-// revocation in another request would never be observed. Cancellation from
-// the launching stream's context is propagated explicitly instead. An
+// revocation in another request would never be observed. The lookup is
+// deliberately NOT cancelled when the launching stream goes away: other
+// streams sharing this token are waiting on the result, and the lookup's
+// own one-second bound finishes it promptly regardless. (The launching
+// stream still stops waiting immediately via its own ctx.Done case.) An
 // already-executing SQLite step cannot be interrupted by ctx (toolbelt
 // does not wire ctx into sqlite3_interrupt), but it is a point query
 // bounded by the store's busy_timeout.
 func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	loadCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	stop := context.AfterFunc(ctx, cancel)
-	defer stop()
 
 	valid := true
 	freshCtx, err := h.session.Load(loadCtx, lk.token)
