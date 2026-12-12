@@ -127,7 +127,7 @@ templ Index(props IndexProps) {
 		<div
 			data-signals={ initialSignalsJSON(props) }
 			data-effect="if ($_accessMismatch) window.location.reload()"
-			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); if (t === 'finished' || t === 'error' || t === 'retries-failed') { if ($_renameSettledId === renameId && $_editingId === renameId && $_renameError === '') $_editingId = ''; $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if ($_renameSettledId === renameId) $_renameSettledId = ''; } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; return; } if (id === 'items-list') { if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
+			data-on:datastar-fetch__window="const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.reload(); return; } if (t === 'started') $_streamState = 'connecting'; else if (t === 'retrying') $_streamState = 'reconnecting'; else if (t === 'error' || t === 'retries-failed' || t === 'finished') $_streamState = 'offline'; return; } if (id === 'new-item-form') { if (t === 'finished' && $_error === '') $_statusNotice = 'Item appended.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the new item. Check the board or try again.'; return; } if (id === 'replay-form') { if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished') $_statusNotice = 'Read model replayed from JetStream.'; if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the read-model replay. Try again.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); if (t === 'finished' && $_renameSettledId !== renameId) $_boardError = 'Could not confirm the rename. Check the board or try again.'; if (t === 'finished' || t === 'error' || t === 'retries-failed') { if ($_renameSettledId === renameId && $_editingId === renameId && $_renameError === '') $_editingId = ''; $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if ($_renameSettledId === renameId) $_renameSettledId = ''; } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; return; } if (id === 'items-list') { if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; }"
 		>
 			<p class="ui-sr-only" role="status" aria-live="polite" data-text="$_statusNotice"></p>
 			<section class="hero" aria-labelledby="page-heading">
@@ -187,7 +187,6 @@ templ Index(props IndexProps) {
 											id="actor-name"
 											name="actor"
 											type="text"
-											maxlength="32"
 											value={ props.Actor }
 											data-bind:actor
 											data-attr:readonly="$_createPending || $_pendingRenameIds.length > 0"
@@ -207,7 +206,6 @@ templ Index(props IndexProps) {
 											name="title"
 											type="text"
 											required
-											maxlength="120"
 											value={ props.FormTitle }
 											data-bind:title
 											data-attr:readonly="$_createPending"
@@ -314,7 +312,7 @@ templ BoardRegion(board BoardView) {
 							data-indicator:_items-pending
 							data-on:click="const cancelDel = evt.target.closest('button[data-cancel-delete]'); if (cancelDel) { const id = cancelDel.dataset.cancelDelete; const row = document.getElementById('item-' + id); if (row) row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); return; } const cancelRen = evt.target.closest('button[data-cancel-rename]'); if (cancelRen) { const id = cancelRen.dataset.cancelRename; $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); return; } const sum = evt.target.closest('summary.item-rename-summary'); if (sum) { evt.preventDefault(); const id = sum.dataset.itemId; const det = document.getElementById('rename-' + id); const opening = !det?.open; $_editingId = opening ? id : ''; $_renameError = ''; if (det) det.open = opening; if (opening) { const inp = document.getElementById('rename-title-' + id); if (inp) { inp.value = sum.dataset.title ?? ''; requestAnimationFrame(() => inp.focus()); } } }"
 							data-on:keydown="if (evt.key !== 'Escape') return; const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; if (form.dataset.itemAction === 'rename') { $_editingId = ''; $_renameError = ''; const det = document.getElementById('rename-' + id); if (det) det.open = false; requestAnimationFrame(() => document.getElementById('rename-summary-' + id)?.focus()); } else if (form.dataset.itemAction === 'delete') { const row = document.getElementById('item-' + id); if (row?.hasAttribute('data-confirm-delete')) { row.removeAttribute('data-confirm-delete'); requestAnimationFrame(() => document.getElementById('delete-trigger-' + id)?.focus()); } }"
-							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending') || ($_pendingItemId === id && $_itemsPending)) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } $_boardError = ''; if (act === 'rename') return; $_pendingItemId = id; if (act === 'delete') $_pendingDeleteId = id; @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'});"
+							data-on:submit__prevent="const form = evt.target.closest('form[data-item-action]'); if (!form) return; const id = form.dataset.itemId; const act = form.dataset.itemAction; const row = document.getElementById('item-' + id); if (!row || row.classList.contains('item-row--pending') || ($_pendingItemId === id && $_itemsPending)) return; if (act === 'delete' && !row.hasAttribute('data-confirm-delete')) { row.setAttribute('data-confirm-delete', 'true'); requestAnimationFrame(() => document.getElementById('delete-confirm-' + id)?.focus()); return; } $_boardError = ''; if (act === 'rename') return; $_pendingItemId = id; if (act === 'delete') { $_pendingDeleteId = id; @post(form.action, {filterSignals: {include: /^actor$/}, retry: 'never'}); } else { const actorInp = form.querySelector('input[name=actor]'); if (actorInp) actorInp.value = $actor; @post(form.action, {contentType: 'form', retry: 'never'}); }"
 						>
 							for _, item := range board.Items {
 								<li
@@ -369,7 +367,6 @@ templ BoardRegion(board BoardView) {
 																name="title"
 																type="text"
 																required
-																maxlength="120"
 																value={ renameDraftTitle(item, board) }
 																autocomplete="off"
 																if board.RenameItemID == item.Id && board.RenameError != "" {
@@ -417,6 +414,8 @@ templ BoardRegion(board BoardView) {
 												data-item-id={ item.Id }
 												data-item-action="toggle"
 											>
+												<input type="hidden" name="completed" value={ strconv.FormatBool(item.Completed == 0) }/>
+												<input type="hidden" name="actor" value=""/>
 												if item.Completed != 0 {
 													<button
 														type="submit"

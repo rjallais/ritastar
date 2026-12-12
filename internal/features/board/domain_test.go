@@ -142,3 +142,39 @@ func TestItemAggregateEvolveUsesEntityID(t *testing.T) {
 		t.Fatalf("Evolve(malformed entity) err = %v, want ErrUnprocessable", err)
 	}
 }
+
+func TestItemAggregateToggleDesiredState(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	agg := &ItemAggregate{ID: "item-1", Exists: true, Completed: true}
+	completed := true
+	reopened := false
+
+	// Already in the desired state: idempotent no-op, no event.
+	evts, err := agg.Decide(ctx, &rita.Command{Data: &CmdToggleItem{Completed: &completed, Actor: "alice"}})
+	if err != nil || len(evts) != 0 {
+		t.Fatalf("desired=completed on completed item = %d events, err=%v; want 0, nil", len(evts), err)
+	}
+
+	// Desired reopen: exactly one event carrying the absolute state.
+	evts, err = agg.Decide(ctx, &rita.Command{Data: &CmdToggleItem{Completed: &reopened, Actor: "alice"}})
+	if err != nil || len(evts) != 1 {
+		t.Fatalf("desired=reopened = %d events, err=%v; want 1, nil", len(evts), err)
+	}
+	if tog, ok := evts[0].Data.(*ItemToggled); !ok || tog.Completed {
+		t.Fatalf("toggle event = %+v, want Completed=false", evts[0].Data)
+	}
+	if err := agg.Evolve(ctx, evts[0]); err != nil {
+		t.Fatalf("Evolve toggle: %v", err)
+	}
+
+	// Nil desired state keeps the legacy flip behaviour.
+	evts, err = agg.Decide(ctx, &rita.Command{Data: &CmdToggleItem{Actor: "alice"}})
+	if err != nil || len(evts) != 1 {
+		t.Fatalf("flip toggle = %d events, err=%v; want 1, nil", len(evts), err)
+	}
+	if tog, ok := evts[0].Data.(*ItemToggled); !ok || !tog.Completed {
+		t.Fatalf("flip event = %+v, want Completed=true", evts[0].Data)
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,8 +42,9 @@ const (
 )
 
 type commandSignals struct {
-	Title string `json:"title"`
-	Actor string `json:"actor"`
+	Title     string `json:"title"`
+	Actor     string `json:"actor"`
+	Completed string `json:"completed"`
 }
 
 // TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
@@ -395,9 +397,54 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// ToggleItem toggles completion for an item through Rita.
+// ToggleItem sets completion for an item through Rita. The desired state
+// arrives as the form's hidden "completed" field (absolute, so a control
+// rendered from a stale view cannot flip the item the wrong way); absent
+// or empty values fall back to the legacy flip behaviour.
 func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
-	h.mutateItem(w, r, h.service.ToggleItem)
+	ctx := r.Context()
+	isDatastar := isDatastarRequest(r)
+	id := chi.URLParam(r, "id")
+
+	sigs, err := h.readCommandInput(w, r, isDatastar)
+	if err != nil {
+		respondPayloadReadError(w, err)
+		return
+	}
+	actor := h.resolveActor(ctx, sigs.Actor)
+
+	var desired *bool
+	if sigs.Completed != "" {
+		v, parseErr := strconv.ParseBool(sigs.Completed)
+		if parseErr != nil {
+			http.Error(w, "invalid completed value", http.StatusBadRequest)
+			return
+		}
+		desired = &v
+	}
+
+	if err := h.service.ToggleItem(ctx, id, desired, actor); err != nil {
+		switch {
+		case errors.Is(err, ErrInvalidItemID):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrItemNotFound):
+			if isDatastar {
+				h.respondStaleItemError(w, r, "")
+				return
+			}
+			http.Error(w, err.Error(), http.StatusNotFound)
+		default:
+			h.log.ErrorContext(ctx, "toggle item command failed", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, "command failed", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	if isDatastar {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 // RenameItem renames an existing item through Rita, treating identical titles as an idempotent no-op.
@@ -991,6 +1038,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	}
 	sigs.Title = r.PostFormValue("title")
 	sigs.Actor = r.PostFormValue("actor")
+	sigs.Completed = r.PostFormValue("completed")
 	return sigs, nil
 }
 

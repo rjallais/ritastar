@@ -336,9 +336,12 @@ func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, 
 	return id, nil
 }
 
-// ToggleItem toggles completion on an existing item through Rita.
-func (s *Service) ToggleItem(ctx context.Context, id, actor string) error {
-	_, err := s.decide(ctx, id, &CmdToggleItem{Actor: actor})
+// ToggleItem sets completion on an existing item through Rita. A nil
+// completed flips the current state (legacy clients); a non-nil value sets
+// the absolute desired state, so a stale control acting on an outdated
+// view is an idempotent no-op instead of flipping the wrong way.
+func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) error {
+	_, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
 	return err
 }
 

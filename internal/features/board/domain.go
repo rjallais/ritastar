@@ -62,9 +62,12 @@ type CmdCreateItem struct {
 	Actor string
 }
 
-// CmdToggleItem requests toggling completion of an existing item.
+// CmdToggleItem requests changing the completion state of an existing
+// item. Completed is the desired absolute state; nil means flip whatever
+// the current state is (legacy clients that send no desired state).
 type CmdToggleItem struct {
-	Actor string
+	Completed *bool
+	Actor     string
 }
 
 // CmdRenameItem requests renaming an existing item.
@@ -217,12 +220,21 @@ func (a *ItemAggregate) Decide(_ context.Context, cmd *rita.Command) ([]*rita.Ev
 		if !a.Exists || a.Deleted {
 			return nil, ErrItemNotFound
 		}
+		desired := !a.Completed
+		if c.Completed != nil {
+			desired = *c.Completed
+			if desired == a.Completed {
+				// Already in the desired state (e.g. a stale control
+				// acting on an outdated view): idempotent no-op.
+				return nil, nil
+			}
+		}
 		actor := NormalizeActor(c.Actor)
 		return []*rita.Event{{
 			ID:     eventID(cmd, 0),
 			Entity: entity,
 			Data: &ItemToggled{
-				Completed: !a.Completed,
+				Completed: desired,
 				ToggledBy: actor,
 			},
 			Meta: eventMeta(cmd, actor),
