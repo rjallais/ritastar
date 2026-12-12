@@ -337,7 +337,6 @@ func (b *Broadcaster) BeginReplay() {
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.dirty = false
-		s.seq = 0
 		s.pendingSeq = 0
 	}
 	close(b.projected)

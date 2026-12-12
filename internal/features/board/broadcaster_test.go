@@ -481,18 +481,23 @@ func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) 
 func TestBroadcasterCloseStopsPendingTimers(t *testing.T) {
 	t.Parallel()
 
-	b := board.NewBroadcaster(0, board.WithCoalesceWindow(30*time.Millisecond))
-	b.Publish(1)
-	_, genAfterFirst := b.State()
+	// Fake time: the burst and Close happen before the trailing deadline
+	// regardless of scheduler delays.
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(30*time.Millisecond))
+		b.Publish(1)
+		_, genAfterFirst := b.State()
 
-	b.Publish(2) // schedules trailing-edge timer
-	b.Close()
+		b.Publish(2) // schedules trailing-edge timer
+		b.Close()
 
-	time.Sleep(60 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
 
-	if _, gen := b.State(); gen != genAfterFirst {
-		t.Fatalf("generation advanced after Close: got %d, want %d", gen, genAfterFirst)
-	}
+		if _, gen := b.State(); gen != genAfterFirst {
+			t.Fatalf("generation advanced after Close: got %d, want %d", gen, genAfterFirst)
+		}
+	})
 }
 
 func TestBroadcasterRevisionAdvancesDuringCoalescing(t *testing.T) {

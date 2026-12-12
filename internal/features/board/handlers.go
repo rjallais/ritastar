@@ -97,7 +97,7 @@ type Handlers struct {
 	log                *slog.Logger
 	isDev              bool
 	bootID             string
-	authEnabled        bool
+	authEnabled        atomic.Bool
 	keepalive          time.Duration
 	shutdownCtx        context.Context
 	shutdownWriteGrace time.Duration
@@ -167,7 +167,7 @@ func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger
 
 // SetAuthEnabled toggles authenticated UI controls and role-scoped board rendering.
 func (h *Handlers) SetAuthEnabled(enabled bool) {
-	h.authEnabled = enabled
+	h.authEnabled.Store(enabled)
 }
 
 // SetKeepaliveInterval overrides the SSE comment heartbeat interval (primarily for tests).
@@ -219,7 +219,7 @@ func accessString(access boardAccess) string {
 }
 
 func (h *Handlers) accessForContext(ctx context.Context) boardAccess {
-	if !h.authEnabled {
+	if !h.authEnabled.Load() {
 		return boardAccessAdmin
 	}
 	u := auth.UserFromContext(ctx)
@@ -254,7 +254,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	rev := h.service.Broadcaster().Revision()
 	access := h.accessForContext(ctx)
 
-	if h.authEnabled && access == boardAccessGuest {
+	if h.authEnabled.Load() && access == boardAccessGuest {
 		h.serveGuestIndex(w, r, rev)
 		return
 	}
@@ -597,7 +597,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	// tab). Remember the session token and revalidate it against the store
 	// before each patch; guests and auth-disabled deployments skip this.
 	sessionToken := ""
-	if h.authEnabled && access != boardAccessGuest && h.session != nil {
+	if h.authEnabled.Load() && access != boardAccessGuest && h.session != nil {
 		if cookie, err := r.Cookie(h.session.Cookie.Name); err == nil {
 			sessionToken = cookie.Value
 		}
@@ -1014,13 +1014,13 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 			Theme:       common.ThemeFromSession(ctx, h.session),
 			BootID:      h.bootID,
 			IsDev:       h.isDev,
-			AuthEnabled: h.authEnabled,
+			AuthEnabled: h.authEnabled.Load(),
 			User:        navUserFromContext(ctx),
 		},
 		Board:       view,
 		BoardHTML:   boardHTML,
 		BoardDigest: boardDigest,
-		AuthEnabled: h.authEnabled,
+		AuthEnabled: h.authEnabled.Load(),
 		CanMutate:   access >= boardAccessMember,
 		Actor:       opts.actor,
 		FormTitle:   opts.formTitle,
@@ -1126,7 +1126,7 @@ func (h *Handlers) actorForDisplay(ctx context.Context) string {
 	if user := auth.UserFromContext(ctx); user != nil {
 		return NormalizeActor(user.DisplayName)
 	}
-	if h.authEnabled {
+	if h.authEnabled.Load() {
 		return "anonymous"
 	}
 	if h.session != nil {
@@ -1141,7 +1141,7 @@ func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
 	if user := auth.UserFromContext(ctx); user != nil {
 		return NormalizeActor(user.DisplayName)
 	}
-	if h.authEnabled {
+	if h.authEnabled.Load() {
 		return "anonymous"
 	}
 

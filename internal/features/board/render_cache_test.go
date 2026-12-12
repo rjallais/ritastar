@@ -18,6 +18,9 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 
 	started := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseWorkers := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseWorkers)
 	var calls atomic.Int32
 
 	var wg sync.WaitGroup
@@ -46,7 +49,7 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 		}
 		runtime.Gosched()
 	}
-	close(release)
+	releaseWorkers()
 	wg.Wait()
 
 	if got := calls.Load(); got != 1 {
@@ -87,6 +90,9 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	// Hold an active in-flight execution for key 0.
 	activeStarted := make(chan struct{})
 	releaseActive := make(chan struct{})
+	var releaseActiveOnce sync.Once
+	releaseActiveFlight := func() { releaseActiveOnce.Do(func() { close(releaseActive) }) }
+	t.Cleanup(releaseActiveFlight)
 	var key0Calls atomic.Int32
 	activeDone := make(chan string, 1)
 	go func() {
@@ -112,6 +118,16 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 		}
 	}
 
+	// Crossing the cap must have evicted at least one completed entry: the
+	// cache holds key 0 (active) plus maxCachedBoardRenders completed
+	// entries, so a retained total above the cap means no eviction ran.
+	cache.mu.Lock()
+	retained := len(cache.m)
+	cache.mu.Unlock()
+	if retained > maxCachedBoardRenders {
+		t.Fatalf("expected completed entries to be evicted down to the cap %d, retained %d", maxCachedBoardRenders, retained)
+	}
+
 	// A follower arriving for key 0 must still join the active flight rather than re-running fn.
 	followerDone := make(chan string, 1)
 	go func() {
@@ -133,7 +149,7 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 		runtime.Gosched()
 	}
 
-	close(releaseActive)
+	releaseActiveFlight()
 	if got := <-activeDone; got != "key-0" {
 		t.Fatalf("leader got %q, want key-0", got)
 	}
