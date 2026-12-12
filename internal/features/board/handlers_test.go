@@ -49,13 +49,17 @@ func TestSessionStillAuthenticated(t *testing.T) {
 
 	// A cancelled context must never authorize a frame, and must not even
 	// start a lookup: this pins the loop-top guard against regressions
-	// where a dead stream launches (and waits on) a shared lookup.
+	// where a dead stream launches (and waits on) a shared lookup. Use a
+	// fresh handler so the assertion is deterministic: its lookup map must
+	// remain uninitialized (a shared handler's map could be emptied again
+	// by a wrongly-started worker before the assertion runs).
 	cancelledCtx, cancel := context.WithCancel(ctx)
 	cancel()
-	if h.sessionStillAuthenticated(cancelledCtx, token) {
+	fresh := &Handlers{session: mgr, log: slog.New(slog.DiscardHandler)}
+	if fresh.sessionStillAuthenticated(cancelledCtx, token) {
 		t.Fatal("cancelled context must not authenticate")
 	}
-	if len(h.sessionLookups) != 0 {
+	if fresh.sessionLookups != nil {
 		t.Fatal("cancelled context must not start a session lookup")
 	}
 	if h.sessionStillAuthenticated(ctx, "token-that-never-existed") {
