@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -554,8 +555,26 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 	// readable projection and checkpoint intact, instead of leaving the
 	// board empty. The handle is discarded here; createAndBindReactor below
 	// provisions the handle it actually binds.
-	if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+	preflightReactor, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+	if err != nil {
 		return 0, false, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+	}
+	if !forceReplay && checkpoint > 0 {
+		info, err := preflightReactor.Info(ctx)
+		if err != nil {
+			return 0, false, fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+		}
+		savedCreatedNS, err := s.readStreamCreatedNS(ctx)
+		if err != nil {
+			return 0, false, fmt.Errorf("read stream identity: %w", err)
+		}
+		if savedCreatedNS != 0 && info != nil && info.Created.UnixNano() != savedCreatedNS {
+			// The JetStream stream/durable was replaced since this SQLite
+			// checkpoint was written; rebuild from scratch instead of
+			// seeding an incompatible checkpoint.
+			checkpoint = 0
+			bracketReplay = true
+		}
 	}
 
 	rebuilt := false
@@ -573,9 +592,14 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 	// until createAndBindReactor binds, so this plus the measured backlog
 	// is the exact counter value at which the backlog is applied.
 	replayedBeforeBind := s.hub.Replayed()
-	reactor, pending, err := s.createAndBindReactor(ctx)
+	reactor, pending, createdNS, err := s.createAndBindReactor(ctx)
 	if err != nil {
 		return 0, false, err
+	}
+	if createdNS != 0 {
+		if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
+			s.log.WarnContext(ctx, "save stream identity", slog.Any("error", err))
+		}
 	}
 
 	s.reactor = reactor
@@ -609,13 +633,13 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, int64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, 0, ctx.Err()
+				return nil, 0, 0, ctx.Err()
 			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
 			}
 		}
@@ -630,19 +654,34 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			continue
 		}
 		var pending uint64
+		var createdNS int64
 		if info != nil {
 			// NumPending excludes delivered-but-unacknowledged messages,
 			// which still need projection when redelivered after a
 			// restart; include them so readiness waits for them too.
 			pending = info.NumPending + uint64(max(0, info.NumAckPending))
+			createdNS = info.Created.UnixNano()
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
 			continue
 		}
-		return reactor, pending, nil
+		return reactor, pending, createdNS, nil
 	}
-	return nil, 0, lastErr
+	return nil, 0, 0, lastErr
+}
+
+// rebuildState atomically reports whether a destructive SQLite clear or replay
+// rebuild is active, returning the reset barrier channel when a SQLite clear
+// transaction is currently in flight.
+func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
+	s.resetMu.Lock()
+	ch := s.resetDone
+	s.resetMu.Unlock()
+	if ch != nil {
+		return true, ch
+	}
+	return s.hub.suppressingBroadcast(), nil
 }
 
 func (s *Service) resetBarrierCh() <-chan struct{} {
@@ -1048,6 +1087,49 @@ func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
 		return 0, fmt.Errorf("read board checkpoint: %w", err)
 	}
 	return uint64(max(0, seq)), nil
+}
+
+const streamIdentityTableDDL = `CREATE TABLE IF NOT EXISTS projection_stream_identity (reactor_name TEXT PRIMARY KEY, created_ns INTEGER NOT NULL)`
+
+func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, error) {
+	var createdNS int64
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		stmt := tx.Prep(`SELECT created_ns FROM projection_stream_identity WHERE reactor_name = ?`)
+		if stmt == nil {
+			return nil
+		}
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		hasRow, err := stmt.Step()
+		if err != nil {
+			return err
+		}
+		if hasRow {
+			createdNS = stmt.ColumnInt64(0)
+		}
+		return nil
+	})
+	if err != nil && strings.Contains(err.Error(), "no such table") {
+		return 0, nil
+	}
+	return createdNS, err
+}
+
+func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) error {
+	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		ddl := tx.Prep(streamIdentityTableDDL)
+		defer ddl.Reset()
+		if _, err := ddl.Step(); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`INSERT INTO projection_stream_identity (reactor_name, created_ns) VALUES (?, ?)
+			ON CONFLICT(reactor_name) DO UPDATE SET created_ns = excluded.created_ns`)
+		defer stmt.Reset()
+		stmt.BindText(1, ReactorName)
+		stmt.BindInt64(2, createdNS)
+		_, err := stmt.Step()
+		return err
+	})
 }
 
 const rebuildStateTableDDL = `CREATE TABLE IF NOT EXISTS projection_rebuild_state (reactor_name TEXT PRIMARY KEY, incomplete INTEGER NOT NULL)`

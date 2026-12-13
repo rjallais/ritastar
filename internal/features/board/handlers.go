@@ -417,6 +417,17 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
+	if h.session != nil && h.session.Status(ctx) == scs.Modified {
+		// Commit the actor session update before appending so a session-store
+		// failure cannot turn an already-committed CreateItem into a 500.
+		token, expiry, commitErr := h.session.Commit(ctx)
+		if commitErr != nil {
+			h.log.ErrorContext(ctx, "commit actor session before create", slog.Any("error", commitErr))
+			http.Error(w, "failed to save session", http.StatusInternalServerError)
+			return
+		}
+		h.session.WriteSessionCookie(ctx, w, token, expiry)
+	}
 	_, synced, err := h.service.CreateItem(ctx, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
@@ -740,7 +751,8 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, scopeGenBefore := sub.State()
-		if resetCh := h.service.resetBarrierCh(); resetCh != nil {
+		rebuilding, resetCh := h.service.rebuildState()
+		if resetCh != nil {
 			select {
 			case <-resetCh:
 				continue
@@ -748,7 +760,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if !h.service.isRebuilding() {
+		if !rebuilding {
 			rev := h.service.Broadcaster().Revision()
 			rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
 			if err != nil {
@@ -779,7 +791,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				if streamCanceled() {
 					return
 				}
-				if h.service.isRebuilding() {
+				rebuildingAfter, resetChAfter := h.service.rebuildState()
+				if resetChAfter != nil {
+					continue
+				} else if rebuildingAfter {
 					// A destructive rebuild started while we were rendering; keep
 					// the last complete board until EndReplay releases the scope.
 				} else if h.service.Broadcaster().Revision() != rev {
