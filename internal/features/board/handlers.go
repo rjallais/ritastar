@@ -64,6 +64,7 @@ type commandSignals struct {
 	Title     string `json:"title"`
 	Actor     string `json:"actor"`
 	Completed string `json:"completed"`
+	ClientID  string `json:"clientId"`
 }
 
 // TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
@@ -419,7 +420,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
-	_, synced, err := h.service.CreateItem(ctx, sigs.Title, actor)
+	_, synced, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
@@ -438,6 +439,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		defer h.closeSSE(ctx, sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
 			"title":       "",
+			"clientId":    "",
 			"_error":      "",
 			"_boardError": "",
 			"actor":       actor,
@@ -613,6 +615,21 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	if err := h.service.Replay(replayCtx); err != nil {
+		if errors.Is(err, ErrReplayPending) {
+			if isDatastarRequest(r) {
+				sse := h.newOneShotSSE(w, r)
+				if sse == nil {
+					return
+				}
+				defer h.closeSSE(ctx, sse)
+				_ = sse.MarshalAndPatchSignals(map[string]any{
+					"_boardError": "Replay started, but the board is still catching up.",
+				})
+				return
+			}
+			respondFormPending(w, "Replay started, but the board is still updating.")
+			return
+		}
 		h.log.ErrorContext(ctx, "replay read model failed", slog.Any("error", err))
 		http.Error(w, "failed to replay read model", http.StatusInternalServerError)
 		return
@@ -1093,9 +1110,13 @@ func (h *Handlers) mutateItem(
 			return
 		}
 		defer h.closeSSE(ctx, sse)
-		_ = sse.MarshalAndPatchSignals(map[string]any{
+		patch := map[string]any{
 			"_deleteAcked": map[string]bool{id: true},
-		})
+		}
+		if !synced {
+			patch["_boardError"] = "Delete saved, but the board is still catching up."
+		}
+		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
 	if !synced {

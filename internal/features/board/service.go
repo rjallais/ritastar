@@ -29,6 +29,11 @@ const (
 	defaultReplayWaitTimeout = 10 * time.Second
 )
 
+// ErrReplayPending is returned when a replay cleared and rebound the
+// projector, but the bounded catch-up wait expired while replay is still
+// progressing in the background.
+var ErrReplayPending = errors.New("board replay is still catching up")
+
 // ServiceOption configures optional board Service settings.
 type ServiceOption func(*serviceOptions)
 
@@ -376,7 +381,7 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.readyMu.Unlock()
 				return nil
 			}
-			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
+			return fmt.Errorf("%w (%d events): %w", ErrReplayPending, pending, err)
 		}
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
@@ -498,12 +503,27 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 // CreateItem validates and records a new item through Rita, returning its
 // generated ID and whether the SQLite projection caught up within the bounded wait.
 func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, bool, error) {
+	return s.CreateItemWithID(ctx, "", title, actor)
+}
+
+// CreateItemWithID is like CreateItem, but uses clientID when it is a valid
+// item ID so retrying an unconfirmed submission returns the original item
+// instead of appending a duplicate.
+func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string) (string, bool, error) {
 	id := uuid.New().String()
+	idempotent := false
+	if clientID != "" && IsValidItemID(clientID) {
+		id = clientID
+		idempotent = true
+	}
 	_, synced, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
 	})
 	if err != nil {
+		if idempotent && errors.Is(err, ErrItemAlreadyExists) {
+			return id, true, nil
+		}
 		return "", false, err
 	}
 	return id, synced, nil
@@ -617,25 +637,42 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 	}
 	if createdNS != 0 && createdNS != preflightCreatedNS {
 		if !rebuilt {
+			s.reactor = reactor
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = reactor.Unbind(unbindCtx)
+			unbindErr := reactor.Unbind(unbindCtx)
 			cancel()
+			if unbindErr != nil {
+				return 0, false, fmt.Errorf("unbind mismatched reactor %q: %w", ReactorName, unbindErr)
+			}
+			s.reactor = nil
 			if err := s.resetReactorCursor(ctx, true); err != nil {
 				return 0, false, err
 			}
 			checkpoint = 0
 			rebuilt = true
-			if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
-				return 0, false, fmt.Errorf("save stream identity: %w", err)
-			}
 			replayedBeforeBind = s.hub.Replayed()
-			reactor, pending, _, err = s.createAndBindReactor(ctx)
+			var finalCreatedNS int64
+			reactor, pending, finalCreatedNS, err = s.createAndBindReactor(ctx)
 			if err != nil {
 				return 0, false, err
 			}
+			if finalCreatedNS != 0 {
+				if err := s.saveStreamCreatedNS(ctx, finalCreatedNS); err != nil {
+					s.reactor = reactor
+					unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+					if unbindErr := reactor.Unbind(unbindCtx); unbindErr == nil {
+						s.reactor = nil
+					}
+					cancel()
+					return 0, false, fmt.Errorf("save stream identity: %w", err)
+				}
+			}
 		} else if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
+			s.reactor = reactor
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = reactor.Unbind(unbindCtx)
+			if unbindErr := reactor.Unbind(unbindCtx); unbindErr == nil {
+				s.reactor = nil
+			}
 			cancel()
 			return 0, false, fmt.Errorf("save stream identity: %w", err)
 		}
@@ -703,6 +740,21 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
+			continue
+		}
+		postInfo, err := reactor.Info(ctx)
+		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
+			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			unbindErr := reactor.Unbind(unbindCtx)
+			cancel()
+			if unbindErr != nil {
+				return nil, 0, 0, fmt.Errorf("unbind replaced reactor %q: %w", ReactorName, unbindErr)
+			}
+			if err != nil {
+				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
+			} else {
+				lastErr = fmt.Errorf("reactor %q replaced during bind", ReactorName)
+			}
 			continue
 		}
 		return reactor, pending, createdNS, nil
@@ -804,7 +856,15 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			return 0, false, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
-		emitted, seq, err := s.es.Decide(ctx, model, cmd)
+		emitted, err := model.Decide(ctx, cmd)
+		var seq uint64
+		if err == nil && len(emitted) == 0 {
+			err = rita.ErrNoEvents
+		}
+		if err == nil {
+			emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
+			seq, err = s.es.Append(ctx, emitted)
+		}
 		if err == nil {
 			synced := true
 			if len(emitted) > 0 && seq > 0 {
