@@ -716,7 +716,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
+	streamCanceled := func() bool {
+		return streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil)
+	}
+	if streamCanceled() {
 		return
 	}
 	sd.setFrame(defaultSSEWriteTimeout)
@@ -737,7 +740,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, scopeGenBefore := sub.State()
-		if !h.service.Broadcaster().suppressingBroadcast() {
+		if !h.service.isRebuilding() {
 			rev := h.service.Broadcaster().Revision()
 			rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
 			if err != nil {
@@ -758,14 +761,17 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				// Revalidate after the render wait as well: a logout or auth-mode
 				// change that completed while this render was waiting on a cache
 				// fill must not produce one last member/admin patch.
-				if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
+				if streamCanceled() {
 					return
 				}
 				if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 					h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 					return
 				}
-				if h.service.Broadcaster().suppressingBroadcast() {
+				if streamCanceled() {
+					return
+				}
+				if h.service.isRebuilding() {
 					// A destructive rebuild started while we were rendering; keep
 					// the last complete board until EndReplay releases the scope.
 				} else if h.service.Broadcaster().Revision() != rev {
@@ -803,6 +809,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			// heartbeating a revoked connection indefinitely.
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				return
+			}
+			if streamCanceled() {
 				return
 			}
 			sd.setFrame(defaultSSEWriteTimeout)
@@ -1155,7 +1164,7 @@ func (h *Handlers) respondRenameValidationError(
 		return
 	}
 	if !slices.ContainsFunc(snap.Items, func(it *zz.ItemModel) bool { return it.Id == itemID }) {
-		http.Error(w, ErrItemNotFound.Error(), http.StatusNotFound)
+		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
 	h.renderIndex(w, r, indexRenderOpts{

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -143,10 +144,12 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
 	h.SetKeepaliveInterval(20 * time.Millisecond)
-	waitCh := make(chan struct{}, 4)
+	var waitSeq atomic.Int64
+	waitCh := make(chan int64, 16)
 	onWait := func() {
+		n := waitSeq.Add(1)
 		select {
-		case waitCh <- struct{}{}:
+		case waitCh <- n:
 		default:
 		}
 	}
@@ -199,13 +202,22 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for SSE keepalive inside subscription wait")
 	}
-	// Ensure the stream has re-entered its subscription wait and has not
-	// already exited before SetAuthEnabled(true) fires.
-	select {
-	case <-waitCh:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for stream to enter subscription wait")
+	// Ensure the stream has entered a new subscription wait AFTER the first
+	// heartbeat (wait #2+) and has not already exited before SetAuthEnabled(true).
+	waitDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case n := <-waitCh:
+			if n >= 2 {
+				goto readyForAuthFlip
+			}
+		case scanErr := <-doneCh:
+			t.Fatalf("stream exited before SetAuthEnabled(true): %v", scanErr)
+		case <-waitDeadline:
+			t.Fatal("timed out waiting for stream to enter post-heartbeat subscription wait")
+		}
 	}
+readyForAuthFlip:
 	select {
 	case scanErr := <-doneCh:
 		t.Fatalf("stream exited before SetAuthEnabled(true): %v", scanErr)

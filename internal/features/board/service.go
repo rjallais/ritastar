@@ -627,6 +627,16 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 	return nil, 0, lastErr
 }
 
+// isRebuilding reports whether a destructive SQLite clear or replay rebuild is
+// currently in progress, starting before the SQLite clear commits and ending
+// when EndReplay releases the rebuilt state.
+func (s *Service) isRebuilding() bool {
+	s.resetMu.Lock()
+	resetting := s.resetDone != nil
+	s.resetMu.Unlock()
+	return resetting || s.hub.suppressingBroadcast()
+}
+
 func (s *Service) waitResetBarrier(ctx context.Context) bool {
 	for {
 		s.resetMu.Lock()
