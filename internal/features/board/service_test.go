@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,8 +353,12 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 
 	replayCtx, cancelReplay := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelReplay()
-	if err := svc.Replay(replayCtx); err == nil {
+	err = svc.Replay(replayCtx)
+	if err == nil {
 		t.Fatal("expected Replay to fail when JetStream is unavailable")
+	}
+	if !strings.Contains(err.Error(), "provision reactor") {
+		t.Fatalf("expected Replay to fail during reactor provisioning, got: %v", err)
 	}
 
 	// SQLite and the broadcaster sequence must both retain their pre-failure position.
@@ -472,6 +477,13 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	// Late retries arriving after Close disabled admission must be rejected
 	// instead of registering on replayRetryWG while Close is joining.
 	svc.launchReplayRetry(1, 2)
+	svc.replayRetryMu.Lock()
+	gotGen := svc.replayRetryGen
+	gotActive := svc.replayRetryActive
+	svc.replayRetryMu.Unlock()
+	if gotGen != 1 || gotActive {
+		t.Fatalf("late retry should be rejected while Close is joining: gen=%d active=%v, want gen=1 active=false", gotGen, gotActive)
+	}
 
 	select {
 	case err := <-closeErrCh:

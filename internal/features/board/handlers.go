@@ -426,7 +426,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isDatastar {
-		sse := h.newSSE(w, r)
+		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
 			return
 		}
@@ -532,7 +532,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isDatastar {
-		sse := h.newSSE(w, r)
+		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
 			return
 		}
@@ -972,7 +972,7 @@ func mergeStreamContext(sd *streamDeadline, reqCtx context.Context, writeGrace t
 func (h *Handlers) mutateItem(
 	w http.ResponseWriter,
 	r *http.Request,
-	fn func(ctx context.Context, id, actor string) error,
+	fn func(ctx context.Context, id, actor string) (bool, error),
 ) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
@@ -985,7 +985,8 @@ func (h *Handlers) mutateItem(
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
 
-	if err := fn(ctx, id, actor); err != nil {
+	synced, err := fn(ctx, id, actor)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -1006,11 +1007,17 @@ func (h *Handlers) mutateItem(
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if !synced {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, "Delete saved, but the board is still updating.")
+		return
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
-	sse := h.newSSE(w, r)
+	sse := h.newOneShotSSE(w, r)
 	if sse == nil {
 		return
 	}
@@ -1307,6 +1314,11 @@ func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
 
 func isDatastarRequest(r *http.Request) bool {
 	return r.Header.Get("Datastar-Request") == "true"
+}
+
+func (h *Handlers) newOneShotSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
+	return h.newSSE(w, r)
 }
 
 func (h *Handlers) newSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {

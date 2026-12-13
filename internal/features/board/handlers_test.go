@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -302,11 +303,19 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 
 type deadlineRecordingWriter struct {
 	http.ResponseWriter
-	deadlines []time.Time
+	mu           sync.Mutex
+	deadlines    []time.Time
+	firstNonZero chan struct{}
+	signalOnce   sync.Once
 }
 
 func (w *deadlineRecordingWriter) SetWriteDeadline(t time.Time) error {
+	w.mu.Lock()
 	w.deadlines = append(w.deadlines, t)
+	w.mu.Unlock()
+	if !t.IsZero() && w.firstNonZero != nil {
+		w.signalOnce.Do(func() { close(w.firstNonZero) })
+	}
 	return nil
 }
 
@@ -315,7 +324,10 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 
 	shutdownCtx, cancelShutdown := context.WithCancel(t.Context())
 	authCtx, cancelAuth := context.WithCancel(t.Context())
-	rec := &deadlineRecordingWriter{ResponseWriter: httptest.NewRecorder()}
+	rec := &deadlineRecordingWriter{
+		ResponseWriter: httptest.NewRecorder(),
+		firstNonZero:   make(chan struct{}),
+	}
 	sd := &streamDeadline{w: rec}
 
 	streamCtx, cleanup := mergeStreamContext(sd, t.Context(), 500*time.Millisecond, shutdownCtx, authCtx)
@@ -323,13 +335,20 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 
 	cancelShutdown()
 	<-streamCtx.Done()
-	time.Sleep(15 * time.Millisecond)
+	select {
+	case <-rec.firstNonZero:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown write deadline to be recorded")
+	}
 	cancelAuth()
 	sd.clearFrame()
 	cleanup()
 
-	if len(rec.deadlines) != 1 {
-		t.Fatalf("SetWriteDeadline call count = %d, want 1", len(rec.deadlines))
+	rec.mu.Lock()
+	got := len(rec.deadlines)
+	rec.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("SetWriteDeadline call count = %d, want 1", got)
 	}
 }
 

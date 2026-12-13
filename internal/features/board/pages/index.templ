@@ -470,7 +470,7 @@ templ BoardRegion(board BoardView) {
 													<button
 														type="submit"
 														class="ui-button ui-outlined ui-small"
-														aria-label={ fmt.Sprintf("Complete %s", item.Title) }
+														aria-label={ fmt.Sprintf("Done %s", item.Title) }
 														aria-busy="false"
 														data-attr:aria-busy={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
 														data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }

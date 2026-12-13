@@ -496,10 +496,11 @@ func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint
 	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
 }
 
-// DeleteItem removes an existing item through Rita.
-func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
-	_, _, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
-	return err
+// DeleteItem removes an existing item through Rita, returning whether the
+// SQLite projection caught up within the bounded wait.
+func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error) {
+	_, synced, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+	return synced, err
 }
 
 // startLocked provisions and binds the reactor and returns the absolute
@@ -1149,13 +1150,9 @@ func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) er
 	}
 	// Apply the new zero baseline only after the SQLite clear commits:
 	// pre-clear failures keep the existing checkpoint and broadcaster
-	// sequence intact. Bracketed rebuilds mute intermediate wakeups until
-	// EndReplay releases the rebuilt state once; unbracketed cold starts
-	// reset immediately.
-	if bracketReplay {
-		s.hub.BeginReplay()
-	} else {
-		s.hub.Reset()
-	}
+	// sequence intact. Every destructive rebuild mutes intermediate wakeups
+	// until EndReplay releases the rebuilt state once at catch-up.
+	_ = bracketReplay
+	s.hub.BeginReplay()
 	return nil
 }
