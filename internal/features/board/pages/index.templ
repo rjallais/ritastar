@@ -383,6 +383,7 @@ templ BoardRegion(board BoardView) {
 																required
 																value={ renameDraftTitle(item, board) }
 																autocomplete="off"
+																data-attr:readonly={ fmt.Sprintf("$_pendingRenameIds.includes('%s')", item.Id) }
 																if board.RenameItemID == item.Id && board.RenameError != "" {
 																	aria-describedby={ "rename-error-" + item.Id }
 																}

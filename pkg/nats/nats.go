@@ -85,12 +85,27 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// power loss could lose part or all of the store directory
 		// (acknowledged events included) while the SQLite projection
 		// survives.
-		for d := storeDir; ; d = filepath.Dir(d) {
-			if err := syncDir(d); err != nil {
-				return nil, err
+		syncChain := func(dir string) error {
+			for d := dir; ; d = filepath.Dir(d) {
+				if err := syncDir(d); err != nil {
+					return err
+				}
+				if parent := filepath.Dir(d); parent == d {
+					break
+				}
 			}
-			if parent := filepath.Dir(d); parent == d {
-				break
+			return nil
+		}
+		if err := syncChain(storeDir); err != nil {
+			return nil, err
+		}
+		resolvedDir, err := filepath.EvalSymlinks(storeDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve nats store dir %q: %w", storeDir, err)
+		}
+		if resolvedDir != storeDir {
+			if err := syncChain(resolvedDir); err != nil {
+				return nil, err
 			}
 		}
 	}

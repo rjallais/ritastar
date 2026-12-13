@@ -179,8 +179,8 @@ func (b *Broadcaster) Reopen() {
 				delete(b.scopes, scope)
 			}
 		}
+		b.suppressBroadcast = false
 	}
-	b.suppressBroadcast = false
 	b.rev++
 	close(b.projected)
 	b.projected = make(chan struct{})
@@ -280,10 +280,7 @@ func (b *Broadcaster) Seed(seq uint64) {
 		if def.pendingSeq > releaseSeq {
 			releaseSeq = def.pendingSeq
 		}
-		if b.suppressBroadcast {
-			def.seq = releaseSeq
-			def.pendingSeq = releaseSeq
-		} else {
+		if !b.suppressBroadcast {
 			b.releaseScopeLocked(def, releaseSeq, time.Now())
 		}
 	}

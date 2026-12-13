@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -1091,6 +1092,12 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 			// dispatching with zero values (e.g. a legacy toggle flip).
 			// An empty object remains valid for the legacy flip.
 			return sigs, errUnsupportedCommandBody
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err == nil {
+			if v, ok := fields["completed"]; ok && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+				return sigs, errUnsupportedCommandBody
+			}
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if err := datastar.ReadSignals(r, &sigs); err != nil {
