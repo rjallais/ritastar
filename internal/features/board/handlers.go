@@ -747,6 +747,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	revRetries := 0
 	for {
 		if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
@@ -799,9 +800,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				} else if rebuildingAfter {
 					// A destructive rebuild started while we were rendering; keep
 					// the last complete board until EndReplay releases the scope.
-				} else if h.service.Broadcaster().Revision() != rev {
+				} else if h.service.Broadcaster().Revision() != rev && revRetries < 3 {
+					revRetries++
 					continue
 				} else {
+					revRetries = 0
 					sd.setFrame(defaultSSEWriteTimeout)
 					if err := sse.PatchElements(rendered.HTML); err != nil {
 						return
@@ -812,6 +815,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					h.patchesSent.Add(1)
 				}
 			} else {
+				revRetries = 0
 				connSkips++
 				h.digestSkips.Add(1)
 			}

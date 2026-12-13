@@ -568,19 +568,23 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 	if err != nil {
 		return 0, false, fmt.Errorf("provision reactor %q: %w", ReactorName, err)
 	}
+	preflightInfo, err := preflightReactor.Info(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+	}
+	var preflightCreatedNS int64
+	if preflightInfo != nil {
+		preflightCreatedNS = preflightInfo.Created.UnixNano()
+	}
 	if !forceReplay && checkpoint > 0 {
-		info, err := preflightReactor.Info(ctx)
-		if err != nil {
-			return 0, false, fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
-		}
 		savedCreatedNS, err := s.readStreamCreatedNS(ctx)
 		if err != nil {
 			return 0, false, fmt.Errorf("read stream identity: %w", err)
 		}
-		if savedCreatedNS != 0 && info != nil && info.Created.UnixNano() != savedCreatedNS {
-			// The JetStream stream/durable was replaced since this SQLite
-			// checkpoint was written; rebuild from scratch instead of
-			// seeding an incompatible checkpoint.
+		if savedCreatedNS == 0 || preflightCreatedNS == 0 || preflightCreatedNS != savedCreatedNS {
+			// The JetStream stream/durable was replaced (or no source identity
+			// was persisted) since this SQLite checkpoint was written; rebuild
+			// from scratch instead of seeding an unverified checkpoint.
 			checkpoint = 0
 			bracketReplay = true
 		}
@@ -597,6 +601,12 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 		s.hub.Seed(checkpoint)
 	}
 
+	if preflightCreatedNS != 0 {
+		if err := s.saveStreamCreatedNS(ctx, preflightCreatedNS); err != nil {
+			return 0, false, fmt.Errorf("save stream identity: %w", err)
+		}
+	}
+
 	// Sampled before binding: no deliveries can increment the counter
 	// until createAndBindReactor binds, so this plus the measured backlog
 	// is the exact counter value at which the backlog is applied.
@@ -605,9 +615,29 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 	if err != nil {
 		return 0, false, err
 	}
-	if createdNS != 0 {
-		if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
-			s.log.WarnContext(ctx, "save stream identity", slog.Any("error", err))
+	if createdNS != 0 && createdNS != preflightCreatedNS {
+		if !rebuilt {
+			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = reactor.Unbind(unbindCtx)
+			cancel()
+			if err := s.resetReactorCursor(ctx, true); err != nil {
+				return 0, false, err
+			}
+			checkpoint = 0
+			rebuilt = true
+			if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
+				return 0, false, fmt.Errorf("save stream identity: %w", err)
+			}
+			replayedBeforeBind = s.hub.Replayed()
+			reactor, pending, _, err = s.createAndBindReactor(ctx)
+			if err != nil {
+				return 0, false, err
+			}
+		} else if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
+			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = reactor.Unbind(unbindCtx)
+			cancel()
+			return 0, false, fmt.Errorf("save stream identity: %w", err)
 		}
 	}
 
