@@ -851,9 +851,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var41 string
-					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending)) ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending) || $_acceptedDeleteIds.includes('%s')) ? 'true' : 'false'", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 421, Col: 176}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 421, Col: 223}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var41)
 					if templ_7745c5c3_Err != nil {
@@ -1060,9 +1060,9 @@ func BoardRegion(board BoardView) templ.Component {
 							return templ_7745c5c3_Err
 						}
 						var templ_7745c5c3_Var55 string
-						templ_7745c5c3_Var55, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id)).Resolve(ctx)
+						templ_7745c5c3_Var55, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 468, Col: 134}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 468, Col: 181}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var55)
 						if templ_7745c5c3_Err != nil {
@@ -1112,9 +1112,9 @@ func BoardRegion(board BoardView) templ.Component {
 							return templ_7745c5c3_Err
 						}
 						var templ_7745c5c3_Var58 string
-						templ_7745c5c3_Var58, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id)).Resolve(ctx)
+						templ_7745c5c3_Var58, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 480, Col: 134}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 480, Col: 181}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var58)
 						if templ_7745c5c3_Err != nil {
@@ -1203,9 +1203,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var64 string
-					templ_7745c5c3_Var64, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var64, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 500, Col: 133}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 500, Col: 180}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var64)
 					if templ_7745c5c3_Err != nil {
@@ -1263,9 +1263,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var68 string
-					templ_7745c5c3_Var68, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var68, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 511, Col: 133}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 511, Col: 180}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var68)
 					if templ_7745c5c3_Err != nil {

@@ -418,7 +418,7 @@ templ BoardRegion(board BoardView) {
 															class="ui-button ui-primary ui-outlined ui-small"
 															aria-busy="false"
 															data-attr:aria-busy={ fmt.Sprintf("$_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }
-															data-attr:aria-disabled={ fmt.Sprintf("($_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending)) ? 'true' : 'false'", item.Id, item.Id) }
+															data-attr:aria-disabled={ fmt.Sprintf("($_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending) || $_acceptedDeleteIds.includes('%s')) ? 'true' : 'false'", item.Id, item.Id, item.Id) }
 															data-text={ fmt.Sprintf("$_pendingRenameIds.includes('%s') ? 'Saving…' : 'Save'", item.Id) }
 														>Save</button>
 														<button
@@ -465,7 +465,7 @@ templ BoardRegion(board BoardView) {
 														aria-label={ fmt.Sprintf("Reopen %s", item.Title) }
 														aria-busy="false"
 														data-attr:aria-busy={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-														data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }
+														data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id) }
 													>
 														@components.IconUndo()
 														<span>Reopen</span>
@@ -477,7 +477,7 @@ templ BoardRegion(board BoardView) {
 														aria-label={ fmt.Sprintf("Done %s", item.Title) }
 														aria-busy="false"
 														data-attr:aria-busy={ fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-														data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }
+														data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id) }
 													>
 														@components.IconCheck()
 														<span>Done</span>
@@ -497,7 +497,7 @@ templ BoardRegion(board BoardView) {
 													aria-label={ fmt.Sprintf("Delete %s", item.Title) }
 													aria-busy="false"
 													data-attr:aria-busy={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-													data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }
+													data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id) }
 												>
 													@components.IconTrash()
 												</button>
@@ -508,7 +508,7 @@ templ BoardRegion(board BoardView) {
 													aria-label={ fmt.Sprintf("Confirm delete %s", item.Title) }
 													aria-busy="false"
 													data-attr:aria-busy={ fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id) }
-													data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id) }
+													data-attr:aria-disabled={ fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id) }
 												>Confirm</button>
 												<button
 													type="button"

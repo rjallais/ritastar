@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"uuid"
 
 	"ritastar/internal/datastarstream"
+	"ritastar/internal/db/zz"
 	"ritastar/internal/features/auth"
 	"ritastar/internal/features/board/pages"
 	"ritastar/internal/features/common"
@@ -735,47 +737,53 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, scopeGenBefore := sub.State()
-		rev := h.service.Broadcaster().Revision()
-		rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
-		if err != nil {
-			if streamCtx.Err() == nil {
-				h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
+		if !h.service.Broadcaster().suppressingBroadcast() {
+			rev := h.service.Broadcaster().Revision()
+			rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
+			if err != nil {
+				if streamCtx.Err() == nil {
+					h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
+				}
+				return
 			}
-			return
-		}
 
-		if primedPending {
-			primedPending = false
-			if subtle.ConstantTimeCompare([]byte(primedDigest), []byte(rendered.Digest)) == 1 {
-				lastDigest = rendered.Digest
+			if primedPending {
+				primedPending = false
+				if subtle.ConstantTimeCompare([]byte(primedDigest), []byte(rendered.Digest)) == 1 {
+					lastDigest = rendered.Digest
+				}
 			}
-		}
 
-		if rendered.Digest != lastDigest {
-			// Revalidate after the render wait as well: a logout or auth-mode
-			// change that completed while this render was waiting on a cache
-			// fill must not produce one last member/admin patch.
-			if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
-				return
+			if rendered.Digest != lastDigest {
+				// Revalidate after the render wait as well: a logout or auth-mode
+				// change that completed while this render was waiting on a cache
+				// fill must not produce one last member/admin patch.
+				if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
+					return
+				}
+				if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+					h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+					return
+				}
+				if h.service.Broadcaster().suppressingBroadcast() {
+					// A destructive rebuild started while we were rendering; keep
+					// the last complete board until EndReplay releases the scope.
+				} else if h.service.Broadcaster().Revision() != rev {
+					continue
+				} else {
+					sd.setFrame(defaultSSEWriteTimeout)
+					if err := sse.PatchElements(rendered.HTML); err != nil {
+						return
+					}
+					sd.clearFrame()
+					lastDigest = rendered.Digest
+					connPatches++
+					h.patchesSent.Add(1)
+				}
+			} else {
+				connSkips++
+				h.digestSkips.Add(1)
 			}
-			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
-				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
-				return
-			}
-			if h.service.Broadcaster().Revision() != rev {
-				continue
-			}
-			sd.setFrame(defaultSSEWriteTimeout)
-			if err := sse.PatchElements(rendered.HTML); err != nil {
-				return
-			}
-			sd.clearFrame()
-			lastDigest = rendered.Digest
-			connPatches++
-			h.patchesSent.Add(1)
-		} else {
-			connSkips++
-			h.digestSkips.Add(1)
 		}
 
 		for {
@@ -1144,6 +1152,10 @@ func (h *Handlers) respondRenameValidationError(
 	snap, err := h.service.Snapshot(r.Context())
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	if !slices.ContainsFunc(snap.Items, func(it *zz.ItemModel) bool { return it.Id == itemID }) {
+		http.Error(w, ErrItemNotFound.Error(), http.StatusNotFound)
 		return
 	}
 	h.renderIndex(w, r, indexRenderOpts{
