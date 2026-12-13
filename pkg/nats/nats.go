@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -24,6 +25,67 @@ func syncDir(path string) error {
 		return fmt.Errorf("sync dir %q: %w", path, err)
 	}
 	return nil
+}
+
+// syncIntermediateSymlinkParents resolves path component by component and syncs
+// the parent directory chain of every symlink traversed (including chained
+// symlinks like a/link1 -> ../mid/link2 -> ../real).
+func syncIntermediateSymlinkParents(path string, syncChain func(string) error) error {
+	const maxSymlinks = 255
+	cur := filepath.Clean(path)
+	linksFollowed := 0
+
+	for {
+		vol := filepath.VolumeName(cur)
+		rest := cur[len(vol):]
+		var prefix string
+		if strings.HasPrefix(rest, string(filepath.Separator)) {
+			prefix = vol + string(filepath.Separator)
+			rest = strings.TrimLeft(rest, string(filepath.Separator))
+		} else {
+			prefix = vol
+		}
+		if rest == "" {
+			return nil
+		}
+
+		parts := strings.Split(rest, string(filepath.Separator))
+		expanded := false
+		for i, part := range parts {
+			if part == "" || part == "." {
+				continue
+			}
+			next := filepath.Join(prefix, part)
+			fi, err := os.Lstat(next)
+			if err != nil {
+				return fmt.Errorf("lstat nats store path %q: %w", next, err)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				linksFollowed++
+				if linksFollowed > maxSymlinks {
+					return fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+				}
+				if err := syncChain(filepath.Dir(next)); err != nil {
+					return err
+				}
+				target, err := os.Readlink(next)
+				if err != nil {
+					return fmt.Errorf("readlink nats store path %q: %w", next, err)
+				}
+				if !filepath.IsAbs(target) {
+					target = filepath.Join(filepath.Dir(next), target)
+				}
+				remaining := append([]string{target}, parts[i+1:]...)
+				cur = filepath.Clean(filepath.Join(remaining...))
+				expanded = true
+				break
+			}
+			prefix = next
+		}
+		if !expanded {
+			return nil
+		}
+	}
 }
 
 // Config controls the embedded NATS JetStream server.
@@ -85,10 +147,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// power loss could lose part or all of the store directory
 		// (acknowledged events included) while the SQLite projection
 		// survives.
+		synced := make(map[string]struct{})
 		syncChain := func(dir string) error {
-			for d := dir; ; d = filepath.Dir(d) {
-				if err := syncDir(d); err != nil {
-					return err
+			for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+				if _, ok := synced[d]; !ok {
+					if err := syncDir(d); err != nil {
+						return err
+					}
+					synced[d] = struct{}{}
 				}
 				if parent := filepath.Dir(d); parent == d {
 					break
@@ -99,14 +165,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if err := syncChain(storeDir); err != nil {
 			return nil, err
 		}
+		// Walk symlinks hop-by-hop so intermediate symlink parent directories
+		// (e.g. a/link1 -> ../mid/link2 -> ../real) are also synced.
+		if err := syncIntermediateSymlinkParents(storeDir, syncChain); err != nil {
+			return nil, err
+		}
 		resolvedDir, err := filepath.EvalSymlinks(storeDir)
 		if err != nil {
 			return nil, fmt.Errorf("resolve nats store dir %q: %w", storeDir, err)
 		}
-		if resolvedDir != storeDir {
-			if err := syncChain(resolvedDir); err != nil {
-				return nil, err
-			}
+		if err := syncChain(resolvedDir); err != nil {
+			return nil, err
 		}
 	}
 

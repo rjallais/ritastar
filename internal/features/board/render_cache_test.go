@@ -41,7 +41,11 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 		}(i)
 	}
 
-	<-started
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for leader flight to start")
+	}
 	deadline := time.Now().Add(2 * time.Second)
 	for cache.stats().Waits < callers-1 {
 		if time.Now().After(deadline) {
@@ -50,7 +54,16 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 		runtime.Gosched()
 	}
 	releaseWorkers()
-	wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced callers to finish")
+	}
 
 	if got := calls.Load(); got != 1 {
 		t.Fatalf("expected 1 single-flight execution, got %d", got)
@@ -107,7 +120,11 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 		}
 		activeDone <- v
 	}()
-	<-activeStarted
+	select {
+	case <-activeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for active key 0 flight to start")
+	}
 
 	// Fill remaining cache capacity with completed entries, then add one more to trigger eviction.
 	for k := uint64(1); k <= maxCachedBoardRenders; k++ {
@@ -129,9 +146,11 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	}
 
 	// A follower arriving for key 0 must still join the active flight rather than re-running fn.
+	followerCtx, cancelFollower := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelFollower()
 	followerDone := make(chan string, 1)
 	go func() {
-		v, err := cache.get(t.Context(), 0, func(context.Context) (string, error) {
+		v, err := cache.get(followerCtx, 0, func(context.Context) (string, error) {
 			key0Calls.Add(1)
 			return "duplicate-key-0", nil
 		})
@@ -150,11 +169,21 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	}
 
 	releaseActiveFlight()
-	if got := <-activeDone; got != "key-0" {
-		t.Fatalf("leader got %q, want key-0", got)
+	select {
+	case got := <-activeDone:
+		if got != "key-0" {
+			t.Fatalf("leader got %q, want key-0", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for leader key 0 completion")
 	}
-	if got := <-followerDone; got != "key-0" {
-		t.Fatalf("follower got %q, want key-0", got)
+	select {
+	case got := <-followerDone:
+		if got != "key-0" {
+			t.Fatalf("follower got %q, want key-0", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for follower key 0 completion")
 	}
 	if got := key0Calls.Load(); got != 1 {
 		t.Fatalf("expected active flight key 0 to remain single-flight across eviction, calls=%d", got)
@@ -216,7 +245,11 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 		leaderCh <- outcome{v, err}
 	}()
 
-	<-leaderStarted
+	select {
+	case <-leaderStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for leader flight to start")
+	}
 	cancelLeader()
 
 	go func() {
@@ -226,8 +259,10 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 		followerCanceledCh <- outcome{v, err}
 	}()
 
+	survivorCtx, cancelSurvivor := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelSurvivor()
 	go func() {
-		v, err := cache.get(t.Context(), 8, func(context.Context) (string, error) {
+		v, err := cache.get(survivorCtx, 8, func(context.Context) (string, error) {
 			return "", errors.New("should coalesce")
 		})
 		followerSurvivorCh <- outcome{v, err}
@@ -253,12 +288,20 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 	}
 
 	unblockLeader()
-	survivorOut := <-followerSurvivorCh
-	if survivorOut.err != nil || survivorOut.val != "shared-value" {
-		t.Fatalf("expected surviving follower to receive shared result, got %+v", survivorOut)
+	select {
+	case survivorOut := <-followerSurvivorCh:
+		if survivorOut.err != nil || survivorOut.val != "shared-value" {
+			t.Fatalf("expected surviving follower to receive shared result, got %+v", survivorOut)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for surviving follower")
 	}
-	leaderOut := <-leaderCh
-	if leaderOut.err != nil || leaderOut.val != "shared-value" {
-		t.Fatalf("expected leader read to succeed via WithoutCancel, got %+v", leaderOut)
+	select {
+	case leaderOut := <-leaderCh:
+		if leaderOut.err != nil || leaderOut.val != "shared-value" {
+			t.Fatalf("expected leader read to succeed via WithoutCancel, got %+v", leaderOut)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for leader outcome")
 	}
 }
