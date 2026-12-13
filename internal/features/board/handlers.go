@@ -1081,7 +1081,14 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDatastar bool) (commandSignals, error) {
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	var sigs commandSignals
-	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	var mediaType string
+	if ct := strings.TrimSpace(r.Header.Get("Content-Type")); ct != "" {
+		var err error
+		mediaType, _, err = mime.ParseMediaType(ct)
+		if err != nil {
+			return sigs, errUnsupportedCommandBody
+		}
+	}
 	if isDatastar && strings.EqualFold(mediaType, "application/json") {
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
