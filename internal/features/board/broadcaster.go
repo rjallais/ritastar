@@ -237,16 +237,26 @@ func (b *Broadcaster) Stats() BroadcasterStats {
 // Subscribe registers interest in scope so invalidations targeting that scope
 // are tracked until Close is called.
 func (b *Broadcaster) Subscribe(scope string) *ScopeSubscription {
+	sub, ok := b.TrySubscribe(scope)
+	if !ok {
+		return &ScopeSubscription{}
+	}
+	return sub
+}
+
+// TrySubscribe registers interest in scope and reports false if the
+// broadcaster is already closed.
+func (b *Broadcaster) TrySubscribe(scope string) (*ScopeSubscription, bool) {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
-		return &ScopeSubscription{}
+		return nil, false
 	}
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	epoch := b.epoch
 	b.mu.Unlock()
-	return &ScopeSubscription{b: b, scope: scope, epoch: epoch}
+	return &ScopeSubscription{b: b, scope: scope, epoch: epoch}, true
 }
 
 // Seed initializes the broadcaster's sequence and revision from a startup checkpoint

@@ -401,3 +401,35 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 		t.Fatalf("expected sanitized draft %q in signals/body", wantTitle)
 	}
 }
+
+func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(nil, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	req := httptest.NewRequest(http.MethodPost, "/board/replay", nil).WithContext(canceledCtx)
+	rec := httptest.NewRecorder()
+	h.Replay(rec, req)
+	if rec.Code < 400 {
+		t.Fatalf("Replay with canceled context status = %d, want >= 400", rec.Code)
+	}
+}
+
+func TestStreamRejectsClosedBroadcasterBeforeOpeningSSE(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, slog.New(slog.DiscardHandler))
+	svc.Broadcaster().Close()
+	h := NewHandlers(svc, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+
+	req := httptest.NewRequest(http.MethodGet, "/board/stream", nil)
+	rec := httptest.NewRecorder()
+	h.Stream(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Stream on closed broadcaster status = %d, want 503", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
+		t.Fatalf("closed broadcaster stream must not announce live, got:\n%s", rec.Body.String())
+	}
+}

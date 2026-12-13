@@ -36,6 +36,7 @@ import (
 const (
 	sessionActorKey           = "actor"
 	defaultSSEKeepalive       = 20 * time.Second
+	defaultSSEWriteTimeout    = 5 * time.Second
 	defaultShutdownWriteGrace = 500 * time.Millisecond
 	// sessionLookupWaitTimeout bounds how long a stream waits for its
 	// session revalidation result before failing closed (closing the
@@ -572,6 +573,7 @@ func (h *Handlers) DeleteItem(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := ctx.Err(); err != nil {
+		http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
 		return
 	}
 	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -605,6 +607,13 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sub, ok := h.service.Broadcaster().TrySubscribe(scope)
+	if !ok {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	defer sub.Close()
+
 	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
 	streamCtx, cancelStream := mergeStreamContext(w, reqCtx, h.shutdownWriteGrace, h.shutdownCtx, authCtx)
 	defer cancelStream()
@@ -616,6 +625,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 
 	var connPatches, connSkips uint64
 	defer func() {
+		if streamCtx.Err() == nil {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, h.shutdownWriteGrace)))
+		}
 		h.closeSSE(reqCtx, sse)
 		st := sse.Stats()
 		h.log.DebugContext(reqCtx, "board sse telemetry",
@@ -629,9 +641,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			slog.Uint64("keepalives", st.Keepalives),
 		)
 	}()
-
-	sub := h.service.Broadcaster().Subscribe(scope)
-	defer sub.Close()
 
 	// An authenticated stream must not keep rendering member/admin controls
 	// after its session is destroyed elsewhere (e.g. logout in another
@@ -728,6 +737,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
 			}
+			if streamCtx.Err() == nil {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
+			}
 			if err := sse.PatchElements(rendered.HTML); err != nil {
 				return
 			}
@@ -757,6 +769,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
+			}
+			if streamCtx.Err() == nil {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
 			}
 			if err := sse.Keepalive(); err != nil {
 				return

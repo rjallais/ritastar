@@ -9,11 +9,15 @@ import (
 func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T) {
 	t.Parallel()
 
-	tmp := t.TempDir()
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
 	xDeep := filepath.Join(tmp, "x", "deep")
+	xNested := filepath.Join(xDeep, "nested")
 	xz := filepath.Join(tmp, "x", "z")
 	aDir := filepath.Join(tmp, "a")
-	for _, dir := range []string{xDeep, xz, aDir} {
+	for _, dir := range []string{xNested, xz, aDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("MkdirAll(%q): %v", dir, err)
 		}
@@ -24,6 +28,9 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 	if err := os.Symlink("sub/../z", filepath.Join(aDir, "link")); err != nil {
 		t.Fatalf("Symlink a/link: %v", err)
+	}
+	if err := os.Symlink("../x/deep/nested/../../z", filepath.Join(aDir, "nested-link")); err != nil {
+		t.Fatalf("Symlink a/nested-link: %v", err)
 	}
 
 	synced := make(map[string]struct{})
@@ -50,5 +57,14 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 	if resolved != xz {
 		t.Fatalf("EvalSymlinks = %q, want %q", resolved, xz)
+	}
+
+	clear(synced)
+	nestedLinkPath := filepath.Join(aDir, "nested-link")
+	if err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain); err != nil {
+		t.Fatalf("syncIntermediateSymlinkParents(nested-link): %v", err)
+	}
+	if _, ok := synced[xDeep]; !ok {
+		t.Fatalf("expected traversed parent %q to be synced before .., got %v", xDeep, synced)
 	}
 }

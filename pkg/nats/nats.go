@@ -60,7 +60,14 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 			if prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
 				prefix = filepath.Join(prefix, "..")
 			} else {
-				prefix = filepath.Dir(prefix)
+				// Sync the parent containing the component we are backing out
+				// of: the configured symlink path still depends on that entry
+				// existing even though it is outside the final ancestor chain.
+				parent := filepath.Dir(prefix)
+				if err := syncChain(parent); err != nil {
+					return err
+				}
+				prefix = parent
 			}
 			continue
 		}

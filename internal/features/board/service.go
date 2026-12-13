@@ -378,22 +378,31 @@ func (s *Service) Close(ctx context.Context) error {
 	s.bound.Store(false)
 	s.readyMu.Unlock()
 	s.cancelReplayRetry(true)
+	s.hub.Close()
 
 	if s.reactor != nil {
 		if err := s.reactor.Unbind(ctx); err != nil {
-			// Even when the drain times out, close the hub and join any
-			// retry worker so SSE streams and background SQLite writes
-			// terminate. The reactor handle is retained so Close can be
-			// retried.
-			s.replayRetryWG.Wait()
-			s.hub.Close()
+			// Retain the reactor handle and outstanding retry join so a
+			// later Close can finish draining them.
 			return err
 		}
 		s.reactor = nil
 	}
-	s.replayRetryWG.Wait()
-	s.hub.Close()
-	return nil
+	return s.waitReplayRetry(ctx)
+}
+
+func (s *Service) waitReplayRetry(ctx context.Context) error {
+	done := make(chan struct{})
+	go func() {
+		s.replayRetryWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Ready reports whether the board projector reactor is bound and its backing SQLite store responds.

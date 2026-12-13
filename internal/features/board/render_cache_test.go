@@ -107,7 +107,11 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	releaseActiveFlight := func() { releaseActiveOnce.Do(func() { close(releaseActive) }) }
 	t.Cleanup(releaseActiveFlight)
 	var key0Calls atomic.Int32
-	activeDone := make(chan string, 1)
+	type flightRes struct {
+		val string
+		err error
+	}
+	activeDone := make(chan flightRes, 1)
 	go func() {
 		v, err := cache.get(t.Context(), 0, func(context.Context) (string, error) {
 			key0Calls.Add(1)
@@ -115,10 +119,7 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 			<-releaseActive
 			return "key-0", nil
 		})
-		if err != nil {
-			t.Errorf("active key 0 unexpected error: %v", err)
-		}
-		activeDone <- v
+		activeDone <- flightRes{val: v, err: err}
 	}()
 	select {
 	case <-activeStarted:
@@ -148,16 +149,13 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	// A follower arriving for key 0 must still join the active flight rather than re-running fn.
 	followerCtx, cancelFollower := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelFollower()
-	followerDone := make(chan string, 1)
+	followerDone := make(chan flightRes, 1)
 	go func() {
 		v, err := cache.get(followerCtx, 0, func(context.Context) (string, error) {
 			key0Calls.Add(1)
 			return "duplicate-key-0", nil
 		})
-		if err != nil {
-			t.Errorf("follower key 0 unexpected error: %v", err)
-		}
-		followerDone <- v
+		followerDone <- flightRes{val: v, err: err}
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -171,16 +169,22 @@ func TestFlightCacheEvictsCompletedPreservingActiveFlights(t *testing.T) {
 	releaseActiveFlight()
 	select {
 	case got := <-activeDone:
-		if got != "key-0" {
-			t.Fatalf("leader got %q, want key-0", got)
+		if got.err != nil {
+			t.Fatalf("active key 0 unexpected error: %v", got.err)
+		}
+		if got.val != "key-0" {
+			t.Fatalf("leader got %q, want key-0", got.val)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for leader key 0 completion")
 	}
 	select {
 	case got := <-followerDone:
-		if got != "key-0" {
-			t.Fatalf("follower got %q, want key-0", got)
+		if got.err != nil {
+			t.Fatalf("follower key 0 unexpected error: %v", got.err)
+		}
+		if got.val != "key-0" {
+			t.Fatalf("follower got %q, want key-0", got.val)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for follower key 0 completion")

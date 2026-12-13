@@ -178,3 +178,19 @@ func TestItemAggregateToggleDesiredState(t *testing.T) {
 		t.Fatalf("flip event = %+v, want Completed=true", evts[0].Data)
 	}
 }
+
+func TestNormalizeTitleReplacesEmbeddedNUL(t *testing.T) {
+	t.Parallel()
+
+	got, err := NormalizeTitle("A\x00B")
+	if err != nil {
+		t.Fatalf("NormalizeTitle(A\\x00B): %v", err)
+	}
+	if got != "A\uFFFDB" {
+		t.Fatalf("NormalizeTitle(A\\x00B) = %q, want %q", got, "A\uFFFDB")
+	}
+	ordinary, err := NormalizeTitle("Ordinary title")
+	if err != nil || ordinary != "Ordinary title" {
+		t.Fatalf("NormalizeTitle(ordinary) = (%q, %v), want (%q, nil)", ordinary, err, "Ordinary title")
+	}
+}
