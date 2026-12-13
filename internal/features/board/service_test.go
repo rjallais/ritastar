@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,21 +333,18 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 	if _, err := svc.CreateItem(ctx, "Item A", "alice"); err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
+	var seqBefore uint64
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap, err := svc.Snapshot(ctx)
-		if err == nil && snap.CheckpointSeq >= 1 {
+		seqBefore, _ = svc.Broadcaster().State()
+		if err == nil && snap.CheckpointSeq >= 1 && seqBefore >= 1 {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("timed out waiting for initial item projection")
 		}
 		time.Sleep(15 * time.Millisecond)
-	}
-
-	seqBefore, _ := svc.Broadcaster().State()
-	if seqBefore == 0 {
-		t.Fatal("expected non-zero broadcaster sequence before Replay")
 	}
 
 	// Shut down NATS so Replay fails during reactor provisioning BEFORE clearing SQLite.
@@ -419,7 +417,20 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		t.Fatalf("svc.Start: %v", err)
 	}
 
-	// Simulate an active marker-clear retry worker sleeping in backoff.
+	// Simulate an active marker-clear retry worker sleeping in backoff and
+	// hold its post-cancellation cleanup behind a gate so the test proves
+	// Service.Close blocks until the worker actually exits (not merely
+	// until cancellation flips replayRetryActive) and rejects late retries.
+	cleanupEntered := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var workerExited atomic.Bool
+	hook := func() {
+		close(cleanupEntered)
+		<-releaseCleanup
+		workerExited.Store(true)
+	}
+	svc.replayRetryCleanupHook.Store(&hook)
+
 	svc.readyMu.Lock()
 	svc.bound.Store(true)
 	svc.replayTarget.Store(1)
@@ -429,14 +440,40 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 
 	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	if err := svc.Close(closeCtx); err != nil {
-		t.Fatalf("svc.Close: %v", err)
+	closeErrCh := make(chan error, 1)
+	go func() {
+		closeErrCh <- svc.Close(closeCtx)
+	}()
+
+	select {
+	case <-cleanupEntered:
+	case <-time.After(2 * time.Second):
+		close(releaseCleanup)
+		t.Fatal("timed out waiting for retry worker to enter cleanup after cancellation")
 	}
-	svc.replayRetryMu.Lock()
-	active := svc.replayRetryActive
-	svc.replayRetryMu.Unlock()
-	if active {
-		t.Fatal("expected replay retry worker to stop before Service.Close returned")
+
+	// Late retries arriving after Close disabled admission must be rejected
+	// instead of registering on replayRetryWG while Close is joining.
+	svc.launchReplayRetry(1, 2)
+
+	select {
+	case err := <-closeErrCh:
+		close(releaseCleanup)
+		t.Fatalf("Service.Close returned before retry worker exited cleanup: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(releaseCleanup)
+	select {
+	case err := <-closeErrCh:
+		if err != nil {
+			t.Fatalf("svc.Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Service.Close after releasing retry worker gate")
+	}
+	if !workerExited.Load() {
+		t.Fatal("expected Service.Close to return only after retry worker exited")
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("store.Close after Service.Close: %v", err)

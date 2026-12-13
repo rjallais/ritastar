@@ -81,16 +81,19 @@ type Service struct {
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
 	replayGen atomic.Uint64
-	// replayRetryGen/replayRetryActive/replayRetryCancel/replayRetryWG
+	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
 	// track the marker-clear retry worker: ownership is per-generation
 	// (active distinguishes "no worker" from "worker for generation 0"),
-	// and Close cancels and joins any running worker before returning.
-	replayRetryMu     sync.Mutex
-	replayRetryGen    uint64
-	replayRetryActive bool
-	replayRetryCancel context.CancelFunc
-	replayRetryWG     sync.WaitGroup
-	replayWaitTimeout time.Duration
+	// and Close disables admission and cancels/joins any running worker
+	// before returning.
+	replayRetryMu          sync.Mutex
+	replayRetryGen         uint64
+	replayRetryActive      bool
+	replayRetryClosed      bool
+	replayRetryCancel      context.CancelFunc
+	replayRetryWG          sync.WaitGroup
+	replayRetryCleanupHook atomic.Pointer[func()]
+	replayWaitTimeout      time.Duration
 	beforeProject     atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
@@ -374,7 +377,7 @@ func (s *Service) Close(ctx context.Context) error {
 	s.ready.Store(false)
 	s.bound.Store(false)
 	s.readyMu.Unlock()
-	s.cancelReplayRetry()
+	s.cancelReplayRetry(true)
 
 	if s.reactor != nil {
 		if err := s.reactor.Unbind(ctx); err != nil {
@@ -464,13 +467,13 @@ func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, ac
 	return err
 }
 
-// RenameItem renames an existing item through Rita. The returned synced
-// report is false when the projection had not caught up to the loaded
-// sequence within the bounded wait (including no-op renames against a
-// lagging projection), so the handler can surface the pending state.
-func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (bool, error) {
-	_, synced, err := s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
-	return synced, err
+// RenameItem renames an existing item through Rita, returning the authoritative
+// stream sequence for the item and whether the SQLite projection caught up
+// within the bounded wait (including no-op renames against a lagging
+// projection), so the handler can surface pending state and keep the client
+// rename editor seeded with the acknowledged title.
+func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint64, bool, error) {
+	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
 }
 
 // DeleteItem removes an existing item through Rita.
@@ -487,7 +490,7 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
 // (cursor reset), in which case callers must not apply a preserved
 // absolute replay target from the pre-rebuild counter baseline.
 func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bool) (uint64, bool, error) {
-	s.cancelReplayRetry()
+	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
 		return 0, false, err
@@ -806,11 +809,12 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 // sleeping out its backoff; launching the new generation's worker does
 // not wait for it (the older worker exits on its next generation check,
 // and generation-scoped deletes keep the overlap safe).
-func (s *Service) cancelReplayRetry() {
+func (s *Service) cancelReplayRetry(disableAdmission bool) {
 	s.replayRetryMu.Lock()
 	cancel := s.replayRetryCancel
 	s.replayRetryCancel = nil
 	s.replayRetryActive = false
+	s.replayRetryClosed = disableAdmission
 	s.replayRetryMu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -819,7 +823,7 @@ func (s *Service) cancelReplayRetry() {
 
 func (s *Service) launchReplayRetry(target, gen uint64) {
 	s.replayRetryMu.Lock()
-	if s.replayRetryActive && s.replayRetryGen == gen {
+	if s.replayRetryClosed || (s.replayRetryActive && s.replayRetryGen == gen) {
 		s.replayRetryMu.Unlock()
 		return
 	}
@@ -828,14 +832,12 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 	s.replayRetryGen = gen
 	s.replayRetryActive = true
 	s.replayRetryCancel = cancel
-	s.replayRetryMu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
-	}
-
 	s.replayRetryWG.Go(func() {
 		defer func() {
 			cancel()
+			if hook := s.replayRetryCleanupHook.Load(); hook != nil && *hook != nil {
+				(*hook)()
+			}
 			s.replayRetryMu.Lock()
 			if s.replayRetryGen == gen {
 				s.replayRetryActive = false
@@ -845,6 +847,10 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 		}()
 		s.retryFinishLateReplayCatchup(retryCtx, target, gen)
 	})
+	s.replayRetryMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 }
 
 func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen uint64) {

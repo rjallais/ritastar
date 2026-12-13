@@ -111,6 +111,10 @@ func (s *SessionStore) Commit(token string, b []byte, expiry time.Time) error {
 
 // CommitCtx is Commit with a caller-supplied context (capped at
 // sessionOpTimeout), preferred by scs when the store provides it.
+// Writes intentionally go through WriteBatchTX to share WAL fsyncs across
+// concurrent commits under synchronous=FULL; ctx bounds queue admission and
+// pre-execution eligibility in the batch worker, not the post-enqueue wait
+// once queued behind an already-running batch transaction.
 func (s *SessionStore) CommitCtx(ctx context.Context, token string, b []byte, expiry time.Time) error {
 	ctx, cancel := context.WithTimeout(ctx, sessionOpTimeout)
 	defer cancel()
@@ -140,6 +144,10 @@ func (s *SessionStore) Delete(token string) error {
 
 // DeleteCtx is Delete with a caller-supplied context (capped at
 // sessionOpTimeout), preferred by scs when the store provides it.
+// Writes intentionally go through WriteBatchTX to share WAL fsyncs across
+// concurrent deletes under synchronous=FULL; ctx bounds queue admission and
+// pre-execution eligibility in the batch worker, not the post-enqueue wait
+// once queued behind an already-running batch transaction.
 func (s *SessionStore) DeleteCtx(ctx context.Context, token string) error {
 	if token == "" {
 		return nil

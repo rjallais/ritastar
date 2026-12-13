@@ -535,3 +535,24 @@ func TestBroadcasterRevisionAdvancesDuringCoalescing(t *testing.T) {
 		t.Fatalf("expected strictly monotonic revisions across replay/reset: %d < %d < %d < %d", revBurst, revReplayStart, revReplayEnd, revReset)
 	}
 }
+
+func TestBroadcasterSubscribeDuringReplayUsesReleasedBaseline(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(9)
+	defer b.Close()
+
+	b.BeginReplay()
+	b.Publish(2)
+
+	sub := b.Subscribe("item.alpha")
+	defer sub.Close()
+	if seq, gen := sub.State(); seq != 0 || gen != 0 {
+		t.Fatalf("scope State during replay = (%d, %d), want (0, 0)", seq, gen)
+	}
+
+	b.EndReplay()
+	if seq, gen := sub.State(); seq != 2 || gen != 1 {
+		t.Fatalf("scope State after EndReplay = (%d, %d), want (2, 1)", seq, gen)
+	}
+}

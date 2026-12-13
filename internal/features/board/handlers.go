@@ -119,6 +119,7 @@ type Handlers struct {
 	sessionLookupMu sync.Mutex
 	sessionLookups  map[string]*sessionLookup
 	lookupSem       chan struct{}
+	onStreamWait    atomic.Pointer[func()]
 }
 
 // sessionLookup is one in-flight session revalidation: done is closed
@@ -509,7 +510,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
-	synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
+	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
@@ -535,13 +536,22 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.closeSSE(ctx, sse)
+		normTitle, _ := NormalizeTitle(sigs.Title)
 		patch := map[string]any{
 			// Editor/error clearing is conditional client-side (only when
 			// this item is still the active editor); the settled ID is
-			// the signal it keys on.
+			// the signal it keys on. _renameSaved carries the acknowledged
+			// normalized title and sequence so reopening before the board
+			// patch arrives does not seed from a superseded data-title.
 			"_renameAcked": map[string]bool{id: true},
-			"_boardError":  "",
-			"actor":        actor,
+			"_renameSaved": map[string]map[string]any{
+				id: {
+					"title": normTitle,
+					"seq":   seq,
+				},
+			},
+			"_boardError": "",
+			"actor":       actor,
 		}
 		if !synced {
 			patch["_boardError"] = "Rename saved, but the board is still catching up."
@@ -651,6 +661,15 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	case "guest", "member", "admin":
 		accessMismatch = ssrAccess != accessString(access)
 	}
+	// SSR auth mode also changes the page shell (actor field vs signed-in
+	// banner) even when tier and account ID stay identical (e.g. toggling
+	// auth on while an admin session is already present).
+	switch ssrAuth := strings.TrimSpace(r.URL.Query().Get("auth")); ssrAuth {
+	case "0", "1":
+		if (ssrAuth == "1") != authEnabled {
+			accessMismatch = true
+		}
+	}
 	// Account identity matters too: a same-tier account switch (logout +
 	// login as a different user in another tab) leaves the shell showing
 	// the previous account even though the tier matches. The URL carries
@@ -721,6 +740,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 
 		for {
+			if fn := h.onStreamWait.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
 			waitCtx, cancel := context.WithTimeout(streamCtx, keepalive)
 			_, _, waitErr := sub.WaitAfterGen(waitCtx, scopeGenBefore)
 			cancel()
@@ -862,6 +884,7 @@ func mergeStreamContext(w http.ResponseWriter, reqCtx context.Context, writeGrac
 	var dones []chan struct{}
 	var ctx context.Context
 	var cancel context.CancelFunc
+	var deadlineOnce sync.Once
 	for _, parent := range cancelOn {
 		if parent == nil {
 			continue
@@ -874,7 +897,9 @@ func mergeStreamContext(w http.ResponseWriter, reqCtx context.Context, writeGrac
 			defer close(done)
 			cancel()
 			if w != nil {
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
+				deadlineOnce.Do(func() {
+					_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
+				})
 			}
 		})
 		stops = append(stops, stop)
@@ -981,7 +1006,7 @@ func (h *Handlers) respondValidationError(
 	h.renderIndex(w, r, indexRenderOpts{
 		rendered:   &rendered,
 		actor:      actor,
-		formTitle:  title,
+		formTitle:  strings.ToValidUTF8(title, "\uFFFD"),
 		titleError: msg,
 		status:     http.StatusUnprocessableEntity,
 	})
@@ -1018,7 +1043,7 @@ func (h *Handlers) respondRenameValidationError(
 		snap:         snap,
 		actor:        actor,
 		renameItemID: itemID,
-		renameTitle:  title,
+		renameTitle:  strings.ToValidUTF8(title, "\uFFFD"),
 		renameError:  msg,
 		status:       http.StatusUnprocessableEntity,
 	})

@@ -570,8 +570,12 @@ func (b *Broadcaster) ensureScopeLocked(scope string) *scopeState {
 	if s, ok := b.scopes[scope]; ok {
 		return s
 	}
+	initSeq := b.seq
+	if b.suppressBroadcast {
+		initSeq = 0
+	}
 	s := &scopeState{
-		seq:     b.seq,
+		seq:     initSeq,
 		changed: make(chan struct{}),
 	}
 	b.scopes[scope] = s

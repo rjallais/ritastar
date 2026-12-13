@@ -29,63 +29,72 @@ func syncDir(path string) error {
 
 // syncIntermediateSymlinkParents resolves path component by component and syncs
 // the parent directory chain of every symlink traversed (including chained
-// symlinks like a/link1 -> ../mid/link2 -> ../real).
+// symlinks like a/link1 -> ../mid/link2 -> ../real). Target components are
+// processed in order so each symlink is followed before applying any
+// subsequent "..".
 func syncIntermediateSymlinkParents(path string, syncChain func(string) error) error {
 	const maxSymlinks = 255
-	cur := filepath.Clean(path)
+	vol := filepath.VolumeName(path)
+	rest := path[len(vol):]
+	var prefix string
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		prefix = vol + string(filepath.Separator)
+		rest = strings.TrimLeft(rest, string(filepath.Separator))
+	} else {
+		prefix = vol
+	}
+	if rest == "" {
+		return nil
+	}
+
+	parts := strings.Split(rest, string(filepath.Separator))
 	linksFollowed := 0
 
-	for {
-		vol := filepath.VolumeName(cur)
-		rest := cur[len(vol):]
-		var prefix string
-		if strings.HasPrefix(rest, string(filepath.Separator)) {
-			prefix = vol + string(filepath.Separator)
-			rest = strings.TrimLeft(rest, string(filepath.Separator))
-		} else {
-			prefix = vol
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "" || part == "." {
+			continue
 		}
-		if rest == "" {
-			return nil
+		if part == ".." {
+			if prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
+				prefix = filepath.Join(prefix, "..")
+			} else {
+				prefix = filepath.Dir(prefix)
+			}
+			continue
 		}
 
-		parts := strings.Split(rest, string(filepath.Separator))
-		expanded := false
-		for i, part := range parts {
-			if part == "" || part == "." {
-				continue
+		next := filepath.Join(prefix, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			return fmt.Errorf("lstat nats store path %q: %w", next, err)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			linksFollowed++
+			if linksFollowed > maxSymlinks {
+				return fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
 			}
-			next := filepath.Join(prefix, part)
-			fi, err := os.Lstat(next)
+			if err := syncChain(filepath.Dir(next)); err != nil {
+				return err
+			}
+			target, err := os.Readlink(next)
 			if err != nil {
-				return fmt.Errorf("lstat nats store path %q: %w", next, err)
+				return fmt.Errorf("readlink nats store path %q: %w", next, err)
 			}
-			if fi.Mode()&os.ModeSymlink != 0 {
-				linksFollowed++
-				if linksFollowed > maxSymlinks {
-					return fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
-				}
-				if err := syncChain(filepath.Dir(next)); err != nil {
-					return err
-				}
-				target, err := os.Readlink(next)
-				if err != nil {
-					return fmt.Errorf("readlink nats store path %q: %w", next, err)
-				}
-				if !filepath.IsAbs(target) {
-					target = filepath.Join(filepath.Dir(next), target)
-				}
-				remaining := append([]string{target}, parts[i+1:]...)
-				cur = filepath.Clean(filepath.Join(remaining...))
-				expanded = true
-				break
+			tVol := filepath.VolumeName(target)
+			tRest := target[len(tVol):]
+			if filepath.IsAbs(target) || strings.HasPrefix(tRest, string(filepath.Separator)) {
+				prefix = tVol + string(filepath.Separator)
+				tRest = strings.TrimLeft(tRest, string(filepath.Separator))
 			}
-			prefix = next
+			tParts := strings.Split(tRest, string(filepath.Separator))
+			parts = append(tParts, parts...)
+			continue
 		}
-		if !expanded {
-			return nil
-		}
+		prefix = next
 	}
+	return nil
 }
 
 // Config controls the embedded NATS JetStream server.

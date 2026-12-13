@@ -141,12 +141,21 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	})
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
+	h.SetKeepaliveInterval(20 * time.Millisecond)
+	waitCh := make(chan struct{}, 4)
+	onWait := func() {
+		select {
+		case waitCh <- struct{}{}:
+		default:
+		}
+	}
+	h.onStreamWait.Store(&onWait)
 	r := chi.NewRouter()
 	RegisterRoutes(r, h)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=&auth=0", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -157,15 +166,21 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	defer resp.Body.Close()
 
 	liveCh := make(chan struct{})
+	keepaliveCh := make(chan struct{})
 	doneCh := make(chan error, 1)
 	go func() {
 		scanner := bufio.NewScanner(resp.Body)
 		signaledLive := false
+		signaledKeepalive := false
 		for scanner.Scan() {
 			line := scanner.Text()
 			if !signaledLive && strings.Contains(line, `"_accessMismatch":false`) {
 				signaledLive = true
 				close(liveCh)
+			}
+			if signaledLive && !signaledKeepalive && strings.HasPrefix(line, ": keepalive") {
+				signaledKeepalive = true
+				close(keepaliveCh)
 			}
 		}
 		doneCh <- scanner.Err()
@@ -175,6 +190,25 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	case <-liveCh:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for initial SSE live signal")
+	}
+	select {
+	case <-keepaliveCh:
+	case scanErr := <-doneCh:
+		t.Fatalf("stream exited before reaching keepalive wait: %v", scanErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SSE keepalive inside subscription wait")
+	}
+	// Ensure the stream has re-entered its subscription wait and has not
+	// already exited before SetAuthEnabled(true) fires.
+	select {
+	case <-waitCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream to enter subscription wait")
+	}
+	select {
+	case scanErr := <-doneCh:
+		t.Fatalf("stream exited before SetAuthEnabled(true): %v", scanErr)
+	default:
 	}
 
 	// Flipping auth mode must close the open admin stream promptly so the
@@ -191,8 +225,11 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	}
 
 	// Reconnecting as an unauthenticated viewer with the stale ?a=admin
-	// shell tier now signals _accessMismatch:true and closes.
-	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=", nil)
+	// shell tier now signals _accessMismatch:true and closes. Use a local
+	// deadline so a stuck-open stream fails this test promptly.
+	req2Ctx, cancelReq2 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelReq2()
+	req2, err := http.NewRequestWithContext(req2Ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=&auth=0", nil)
 	if err != nil {
 		t.Fatalf("NewRequest reconnect: %v", err)
 	}
@@ -207,6 +244,26 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	}
 	if !strings.Contains(string(bodyBytes), `"_accessMismatch":true`) {
 		t.Fatalf("expected _accessMismatch:true on reconnect, got:\n%s", string(bodyBytes))
+	}
+
+	// Same-tier, same-account reconnect across an auth-mode flip (e.g. an
+	// admin session already active when auth was disabled) must also signal
+	// _accessMismatch:true so the page shell reloads from actor input to banner.
+	req3Ctx, cancelReq3 := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelReq3()
+	req3, err := http.NewRequestWithContext(req3Ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=admin-1&auth=0", nil)
+	if err != nil {
+		t.Fatalf("NewRequest auth-mode reconnect: %v", err)
+	}
+	req3 = req3.WithContext(auth.WithUser(req3.Context(), &auth.User{
+		ID:          "admin-1",
+		DisplayName: "Admin",
+		Role:        auth.RoleAdmin,
+	}))
+	rec3 := httptest.NewRecorder()
+	h.Stream(rec3, req3)
+	if !strings.Contains(rec3.Body.String(), `"_accessMismatch":true`) {
+		t.Fatalf("expected _accessMismatch:true when SSR auth mode changed for same admin user, got:\n%s", rec3.Body.String())
 	}
 }
 
@@ -232,11 +289,115 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	for _, want := range []string{
 		`id="items-heading" class="card-title" tabindex="-1"`,
 		`data-text="$_pendingRenameIds.includes(&#39;item-1&#39;) ? &#39;Saving…&#39; : &#39;Save&#39;"`,
-		`data-show="!$_pendingRenameIds.includes(&#39;item-1&#39;)"`,
+		`style="display: none" data-show="!$_pendingRenameIds.includes(&#39;item-1&#39;)"`,
+		`data-seq="1"`,
+		`&amp;auth=0`,
 		`without Datastar, item actions use the saved actor (alice) until Append Item submits a new name.`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
 		}
+	}
+}
+
+type deadlineRecordingWriter struct {
+	http.ResponseWriter
+	deadlines []time.Time
+}
+
+func (w *deadlineRecordingWriter) SetWriteDeadline(t time.Time) error {
+	w.deadlines = append(w.deadlines, t)
+	return nil
+}
+
+func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
+	t.Parallel()
+
+	shutdownCtx, cancelShutdown := context.WithCancel(t.Context())
+	authCtx, cancelAuth := context.WithCancel(t.Context())
+	rec := &deadlineRecordingWriter{ResponseWriter: httptest.NewRecorder()}
+
+	streamCtx, cleanup := mergeStreamContext(rec, t.Context(), 500*time.Millisecond, shutdownCtx, authCtx)
+	defer cleanup()
+
+	cancelShutdown()
+	<-streamCtx.Done()
+	time.Sleep(15 * time.Millisecond)
+	cancelAuth()
+	cleanup()
+
+	if len(rec.deadlines) != 1 {
+		t.Fatalf("SetWriteDeadline call count = %d, want 1", len(rec.deadlines))
+	}
+}
+
+func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "utf8-err.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-utf8-err",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log)
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	badDraft := strings.Repeat("a", MaxTitleRunes) + "\xff"
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+badDraft))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	h.CreateItem(rec, req)
+
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status = %d, want 422", rec.Code)
+	}
+	body := rec.Body.String()
+	wantTitle := strings.Repeat("a", MaxTitleRunes) + "\uFFFD"
+	if !strings.Contains(body, ErrTitleTooLong.Error()) {
+		t.Fatalf("expected validation error %q in body", ErrTitleTooLong.Error())
+	}
+	if !strings.Contains(body, wantTitle) {
+		t.Fatalf("expected sanitized draft %q in signals/body", wantTitle)
 	}
 }
