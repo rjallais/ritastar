@@ -516,13 +516,13 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		id = clientID
 		idempotent = true
 	}
-	_, synced, err := s.decide(ctx, id, &CmdCreateItem{
+	seq, synced, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
 	})
 	if err != nil {
 		if idempotent && errors.Is(err, ErrItemAlreadyExists) {
-			return id, true, nil
+			return id, s.waitSynced(ctx, seq), nil
 		}
 		return "", false, err
 	}
@@ -742,14 +742,16 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
 			continue
 		}
+		s.reactor = reactor
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
-			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			unbindCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			unbindErr := reactor.Unbind(unbindCtx)
 			cancel()
 			if unbindErr != nil {
 				return nil, 0, 0, fmt.Errorf("unbind replaced reactor %q: %w", ReactorName, unbindErr)
 			}
+			s.reactor = nil
 			if err != nil {
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
 			} else {
@@ -880,7 +882,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			return evolveSeq, synced, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
-			return 0, false, err
+			return evolveSeq, false, err
 		}
 		lastErr = err
 	}

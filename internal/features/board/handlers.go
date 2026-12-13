@@ -289,6 +289,11 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 // Index renders the initial SSR board page from the SQLite read model.
 func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if rebuilding, _ := h.service.rebuildState(); rebuilding {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
+		return
+	}
 	rev := h.service.Broadcaster().Revision()
 	access := h.accessForContext(ctx)
 
@@ -304,6 +309,13 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
 		return
+	}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
+		if rebuilding {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	cacheDesc := "miss"
@@ -437,13 +449,17 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer h.closeSSE(ctx, sse)
-		_ = sse.MarshalAndPatchSignals(map[string]any{
+		patch := map[string]any{
 			"title":       "",
 			"clientId":    "",
 			"_error":      "",
 			"_boardError": "",
 			"actor":       actor,
-		})
+		}
+		if !synced {
+			patch["_boardError"] = "Item saved, but the board is still catching up."
+		}
+		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
 
@@ -610,6 +626,11 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := ctx.Err(); err != nil {
 		http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
+		return
+	}
+	if isDatastarRequest(r) && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
 	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)

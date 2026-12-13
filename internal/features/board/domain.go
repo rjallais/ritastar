@@ -198,7 +198,7 @@ func (a *ItemAggregate) Decide(_ context.Context, cmd *rita.Command) ([]*rita.Ev
 
 	switch c := cmd.Data.(type) {
 	case *CmdCreateItem:
-		if a.Exists && !a.Deleted {
+		if a.Exists {
 			return nil, ErrItemAlreadyExists
 		}
 		title, err := NormalizeTitle(c.Title)

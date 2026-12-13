@@ -346,7 +346,11 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 	defer cleanup()
 
 	cancelShutdown()
-	<-streamCtx.Done()
+	select {
+	case <-streamCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for shutdown to cancel streamCtx")
+	}
 	select {
 	case <-rec.firstNonZero:
 	case <-time.After(2 * time.Second):
