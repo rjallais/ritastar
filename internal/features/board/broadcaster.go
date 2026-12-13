@@ -56,10 +56,11 @@ type scopeState struct {
 // from the earlier epoch stay closed and report ErrBroadcasterClosed instead
 // of silently resuming against the new epoch's scopes.
 type ScopeSubscription struct {
-	b     *Broadcaster
-	scope string
-	epoch uint64
-	once  sync.Once
+	b      *Broadcaster
+	scope  string
+	epoch  uint64
+	closed bool
+	once   sync.Once
 }
 
 // State returns the scope's latest released sequence and generation.
@@ -69,7 +70,7 @@ func (s *ScopeSubscription) State() (seq, gen uint64) {
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	if s.epoch != s.b.epoch {
+	if s.closed || s.epoch != s.b.epoch {
 		return 0, 0
 	}
 	if st, ok := s.b.scopes[s.scope]; ok {
@@ -83,6 +84,12 @@ func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (
 	if s == nil || s.b == nil {
 		return 0, 0, ErrBroadcasterClosed
 	}
+	s.b.mu.Lock()
+	closed := s.closed
+	s.b.mu.Unlock()
+	if closed {
+		return 0, 0, ErrBroadcasterClosed
+	}
 	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, s.epoch, true)
 }
 
@@ -92,7 +99,10 @@ func (s *ScopeSubscription) Close() {
 		return
 	}
 	s.once.Do(func() {
-		s.b.releaseSubscription(s.scope, s.epoch)
+		s.b.mu.Lock()
+		s.closed = true
+		s.b.releaseSubscriptionLocked(s.scope, s.epoch)
+		s.b.mu.Unlock()
 	})
 }
 
@@ -620,6 +630,10 @@ func (b *Broadcaster) ensureScopeLocked(scope string) *scopeState {
 func (b *Broadcaster) releaseSubscription(scope string, epoch uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.releaseSubscriptionLocked(scope, epoch)
+}
+
+func (b *Broadcaster) releaseSubscriptionLocked(scope string, epoch uint64) {
 	if epoch != b.epoch {
 		// The subscription belonged to a pre-reopen epoch whose references
 		// were already reset by Reopen; releasing now would corrupt the new

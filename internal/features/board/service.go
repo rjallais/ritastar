@@ -150,6 +150,15 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		return err
 	}
 
+	// Preflight JetStream provisioning before draining an incumbent reactor
+	// so a transient provisioning failure leaves the running projector and
+	// SQLite snapshot intact.
+	if s.reactor != nil {
+		if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+		}
+	}
+
 	// Preserve an outstanding replay target from a timed-out Replay: a
 	// normal restart must resume that rebuild (waited on below) rather
 	// than forgetting it and reporting ready mid-rebuild.
@@ -286,6 +295,15 @@ func (s *Service) Replay(ctx context.Context) error {
 	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	// Preflight JetStream provisioning before draining an incumbent reactor
+	// so a transient provisioning failure leaves the running projector and
+	// SQLite snapshot intact.
+	if s.reactor != nil {
+		if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+		}
 	}
 
 	s.readyMu.Lock()
@@ -625,6 +643,13 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 		return reactor, pending, nil
 	}
 	return nil, 0, lastErr
+}
+
+func (s *Service) resetBarrierCh() <-chan struct{} {
+	s.resetMu.Lock()
+	ch := s.resetDone
+	s.resetMu.Unlock()
+	return ch
 }
 
 // isRebuilding reports whether a destructive SQLite clear or replay rebuild is

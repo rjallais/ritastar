@@ -740,6 +740,14 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, scopeGenBefore := sub.State()
+		if resetCh := h.service.resetBarrierCh(); resetCh != nil {
+			select {
+			case <-resetCh:
+				continue
+			case <-streamCtx.Done():
+				return
+			}
+		}
 		if !h.service.isRebuilding() {
 			rev := h.service.Broadcaster().Revision()
 			rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
@@ -1327,6 +1335,9 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
+	}
+	if len(r.PostForm["completed"]) > 1 {
+		return sigs, errUnsupportedCommandBody
 	}
 	sigs.Title = r.PostFormValue("title")
 	sigs.Actor = r.PostFormValue("actor")
