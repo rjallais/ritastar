@@ -142,6 +142,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if rawTrimmed == "." || strings.HasSuffix(rawTrimmed, string(filepath.Separator)+".") {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", cfg.StoreDir)
 			}
+			for part := range strings.SplitSeq(cfg.StoreDir, string(filepath.Separator)) {
+				if part == ".." {
+					return nil, fmt.Errorf("clear NATS store dir %q: refusing ambiguous '..' reset path", cfg.StoreDir)
+				}
+			}
 		}
 		// Resolve to an absolute path first so ClearData, the ancestor walk,
 		// and the server all operate on the exact same directory even if

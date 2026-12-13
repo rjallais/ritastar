@@ -634,7 +634,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	defer cancelStream()
 
 	sd.setFrame(defaultSSEWriteTimeout)
-	sse := h.newSSE(w, r)
+	sse := h.newSSE(w, r.WithContext(streamCtx))
 	if sse == nil {
 		return
 	}
@@ -709,7 +709,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if authCtx != nil && authCtx.Err() != nil {
+	if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
 		return
 	}
 	sd.setFrame(defaultSSEWriteTimeout)
@@ -750,7 +750,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			// Revalidate after the render wait as well: a logout or auth-mode
 			// change that completed while this render was waiting on a cache
 			// fill must not produce one last member/admin patch.
-			if streamCtx.Err() != nil {
+			if streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil) {
 				return
 			}
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
@@ -1032,7 +1032,14 @@ func (h *Handlers) mutateItem(
 	}
 
 	if isDatastar {
-		w.WriteHeader(http.StatusNoContent)
+		sse := h.newOneShotSSE(w, r)
+		if sse == nil {
+			return
+		}
+		defer h.closeSSE(ctx, sse)
+		_ = sse.MarshalAndPatchSignals(map[string]any{
+			"_deleteAcked": map[string]bool{id: true},
+		})
 		return
 	}
 	if !synced {
@@ -1263,13 +1270,8 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 			// An empty object remains valid for the legacy flip.
 			return sigs, errUnsupportedCommandBody
 		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err == nil {
-			for k, v := range fields {
-				if strings.EqualFold(k, "completed") && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-					return sigs, errUnsupportedCommandBody
-				}
-			}
+		if err := validateJSONCompletedField(raw); err != nil {
+			return sigs, err
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
 		if err := datastar.ReadSignals(r, &sigs); err != nil {
@@ -1342,6 +1344,40 @@ func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
 	generated := "dev-" + uuid.New().String()[:6]
 	h.session.Put(ctx, sessionActorKey, generated)
 	return generated
+}
+
+func validateJSONCompletedField(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
+	if err != nil {
+		return nil
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return nil
+	}
+	completedCount := 0
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil
+		}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return nil
+		}
+		if strings.EqualFold(key, "completed") {
+			completedCount++
+			if completedCount > 1 || bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				return errUnsupportedCommandBody
+			}
+		}
+	}
+	return nil
 }
 
 func isDatastarRequest(r *http.Request) bool {

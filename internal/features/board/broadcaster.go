@@ -203,10 +203,10 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 func (b *Broadcaster) RecordDelivery() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.replayed++
 	if b.closed {
 		return
 	}
-	b.replayed++
 	close(b.projected)
 	b.projected = make(chan struct{})
 }
@@ -393,6 +393,10 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
+		// Still advance replayed so an in-flight event committed and
+		// acknowledged during Close's Unbind drain does not strand a
+		// preserved startup replay target on the next Start(false).
+		b.replayed++
 		return
 	}
 

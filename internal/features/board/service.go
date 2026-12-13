@@ -94,7 +94,8 @@ type Service struct {
 	replayRetryWG          sync.WaitGroup
 	replayRetryCleanupHook atomic.Pointer[func()]
 	replayWaitTimeout      time.Duration
-	resetMu                sync.RWMutex
+	resetMu                sync.Mutex
+	resetDone              chan struct{}
 	beforeProject          atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
@@ -626,6 +627,22 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 	return nil, 0, lastErr
 }
 
+func (s *Service) waitResetBarrier(ctx context.Context) bool {
+	for {
+		s.resetMu.Lock()
+		ch := s.resetDone
+		s.resetMu.Unlock()
+		if ch == nil {
+			return true
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
 func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 	if targetSeq == 0 {
 		return true
@@ -635,15 +652,20 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 	for {
 		// Wait for any in-progress destructive SQLite clear to finish
 		// resetting the broadcaster before checking WaitAtLeast.
-		s.resetMu.RLock()
-		s.resetMu.RUnlock()
+		if !s.waitResetBarrier(waitCtx) {
+			return false
+		}
 		if err := s.hub.WaitAtLeast(waitCtx, targetSeq); err != nil {
 			return false
 		}
-		s.resetMu.RLock()
-		stillSynced := s.hub.ProjectedSeq() >= targetSeq
-		s.resetMu.RUnlock()
-		if stillSynced {
+		if !s.waitResetBarrier(waitCtx) {
+			return false
+		}
+		s.resetMu.Lock()
+		resetting := s.resetDone != nil
+		seq := s.hub.ProjectedSeq()
+		s.resetMu.Unlock()
+		if !resetting && seq >= targetSeq {
 			return true
 		}
 	}
@@ -1142,8 +1164,18 @@ func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) er
 	}
 
 	gen := s.replayGen.Add(1)
+	resetCh := make(chan struct{})
 	s.resetMu.Lock()
-	defer s.resetMu.Unlock()
+	s.resetDone = resetCh
+	s.resetMu.Unlock()
+	defer func() {
+		s.resetMu.Lock()
+		if s.resetDone == resetCh {
+			s.resetDone = nil
+		}
+		s.resetMu.Unlock()
+		close(resetCh)
+	}()
 	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := zz.OnceClearItems(tx); err != nil {
 			return err
