@@ -423,9 +423,10 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	// until cancellation flips replayRetryActive) and rejects late retries.
 	cleanupEntered := make(chan struct{})
 	releaseCleanup := make(chan struct{})
+	var cleanupOnce sync.Once
 	var workerExited atomic.Bool
 	hook := func() {
-		close(cleanupEntered)
+		cleanupOnce.Do(func() { close(cleanupEntered) })
 		<-releaseCleanup
 		workerExited.Store(true)
 	}
@@ -450,6 +451,22 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		close(releaseCleanup)
 		t.Fatal("timed out waiting for retry worker to enter cleanup after cancellation")
+	}
+
+	// Wait until Close has disabled retry admission before injecting a late retry.
+	admissionDeadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.replayRetryMu.Lock()
+		closed := svc.replayRetryClosed
+		svc.replayRetryMu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(admissionDeadline) {
+			close(releaseCleanup)
+			t.Fatal("timed out waiting for Close to disable replay retry admission")
+		}
+		time.Sleep(time.Millisecond)
 	}
 
 	// Late retries arriving after Close disabled admission must be rejected

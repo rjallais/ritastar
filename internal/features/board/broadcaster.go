@@ -101,6 +101,7 @@ func (s *ScopeSubscription) Close() {
 type Broadcaster struct {
 	mu                sync.Mutex
 	epoch             uint64
+	gen               uint64
 	seq               uint64
 	rev               uint64
 	replayed          uint64
@@ -291,7 +292,8 @@ func (b *Broadcaster) Seed(seq uint64) {
 			releaseSeq = def.pendingSeq
 		}
 		if !b.suppressBroadcast {
-			b.releaseScopeLocked(def, releaseSeq, time.Now())
+			b.gen++
+			b.releaseScopeLocked(def, releaseSeq, b.gen, time.Now())
 		}
 	}
 	if advanced {
@@ -359,13 +361,15 @@ func (b *Broadcaster) EndReplay() {
 	}
 	b.suppressBroadcast = false
 	b.rev++
+	b.gen++
+	gen := b.gen
 	now := time.Now()
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		// Release the exact rebuilt sequence: a scope's pre-replay
 		// released/pending sequence must not leak into the new baseline.
 		s.seq = b.seq
-		b.releaseScopeLocked(s, b.seq, now)
+		b.releaseScopeLocked(s, b.seq, gen, now)
 	}
 	close(b.projected)
 	b.projected = make(chan struct{})
@@ -398,6 +402,14 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	}
 
 	b.publishes++
+	var releaseGen uint64
+	nextGen := func() uint64 {
+		if releaseGen == 0 {
+			b.gen++
+			releaseGen = b.gen
+		}
+		return releaseGen
+	}
 	now := time.Now()
 	seen := scopes[:0:0]
 	for _, scope := range scopes {
@@ -410,7 +422,7 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 		if !ok {
 			continue
 		}
-		b.notifyScopeLocked(scope, s, seq, now)
+		b.notifyScopeLocked(scope, s, seq, nextGen, now)
 	}
 }
 
@@ -425,12 +437,14 @@ func (b *Broadcaster) Reset() {
 	b.seq = 0
 	b.rev++
 	b.replayed = 0
+	b.gen++
+	gen := b.gen
 	now := time.Now()
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.seq = 0
 		s.pendingSeq = 0
-		b.releaseScopeLocked(s, 0, now)
+		b.releaseScopeLocked(s, 0, gen, now)
 	}
 	close(b.projected)
 	b.projected = make(chan struct{})
@@ -615,14 +629,14 @@ func (b *Broadcaster) releaseSubscription(scope string, epoch uint64) {
 	}
 }
 
-func (b *Broadcaster) notifyScopeLocked(scope string, s *scopeState, seq uint64, now time.Time) {
+func (b *Broadcaster) notifyScopeLocked(scope string, s *scopeState, seq uint64, nextGen func() uint64, now time.Time) {
 	if seq > s.pendingSeq {
 		s.pendingSeq = seq
 	}
 
 	if b.coalesceWindow <= 0 || s.lastRelease.IsZero() || now.Sub(s.lastRelease) >= b.coalesceWindow {
 		stopScopeTimerLocked(s)
-		b.releaseScopeLocked(s, s.pendingSeq, now)
+		b.releaseScopeLocked(s, s.pendingSeq, nextGen(), now)
 		return
 	}
 
@@ -650,17 +664,22 @@ func (b *Broadcaster) flushScope(scope string, target *scopeState, epoch uint64)
 		return
 	}
 	s.timer = nil
-	b.releaseScopeLocked(s, s.pendingSeq, time.Now())
+	b.gen++
+	b.releaseScopeLocked(s, s.pendingSeq, b.gen, time.Now())
 }
 
-func (b *Broadcaster) releaseScopeLocked(s *scopeState, seq uint64, now time.Time) {
+func (b *Broadcaster) releaseScopeLocked(s *scopeState, seq, gen uint64, now time.Time) {
 	if seq > s.seq {
 		s.seq = seq
 	}
 	s.pendingSeq = s.seq
 	s.dirty = false
 	s.lastRelease = now
-	s.gen++
+	if gen > s.gen {
+		s.gen = gen
+	} else {
+		s.gen++
+	}
 	b.releases++
 	close(s.changed)
 	s.changed = make(chan struct{})

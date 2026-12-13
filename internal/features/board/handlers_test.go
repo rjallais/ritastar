@@ -316,14 +316,16 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 	shutdownCtx, cancelShutdown := context.WithCancel(t.Context())
 	authCtx, cancelAuth := context.WithCancel(t.Context())
 	rec := &deadlineRecordingWriter{ResponseWriter: httptest.NewRecorder()}
+	sd := &streamDeadline{w: rec}
 
-	streamCtx, cleanup := mergeStreamContext(rec, t.Context(), 500*time.Millisecond, shutdownCtx, authCtx)
+	streamCtx, cleanup := mergeStreamContext(sd, t.Context(), 500*time.Millisecond, shutdownCtx, authCtx)
 	defer cleanup()
 
 	cancelShutdown()
 	<-streamCtx.Done()
 	time.Sleep(15 * time.Millisecond)
 	cancelAuth()
+	sd.clearFrame()
 	cleanup()
 
 	if len(rec.deadlines) != 1 {

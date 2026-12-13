@@ -258,6 +258,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
 				s.readyMu.Unlock()
+				return nil
 			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
@@ -343,6 +344,7 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
 				s.readyMu.Unlock()
+				return nil
 			}
 			return fmt.Errorf("wait for replay catch-up (%d events): %w", pending, err)
 		}
@@ -364,7 +366,12 @@ func (s *Service) Close(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer release()
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -388,10 +395,6 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 		s.reactor = nil
 	}
-	return s.waitReplayRetry(ctx)
-}
-
-func (s *Service) waitReplayRetry(ctx context.Context) error {
 	done := make(chan struct{})
 	go func() {
 		s.replayRetryWG.Wait()
@@ -401,6 +404,14 @@ func (s *Service) waitReplayRetry(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
+		// Keep the lifecycle lock held until the WaitGroup join completes so
+		// a later Start/Replay cannot reopen retry admission while Wait is
+		// still active.
+		released = true
+		go func() {
+			<-done
+			release()
+		}()
 		return ctx.Err()
 	}
 }

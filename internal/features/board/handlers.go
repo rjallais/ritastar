@@ -615,19 +615,20 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	defer sub.Close()
 
 	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
-	streamCtx, cancelStream := mergeStreamContext(w, reqCtx, h.shutdownWriteGrace, h.shutdownCtx, authCtx)
+	sd := &streamDeadline{w: w}
+	streamCtx, cancelStream := mergeStreamContext(sd, reqCtx, h.shutdownWriteGrace, h.shutdownCtx, authCtx)
 	defer cancelStream()
 
+	sd.setFrame(defaultSSEWriteTimeout)
 	sse := h.newSSE(w, r)
 	if sse == nil {
 		return
 	}
+	sd.clearFrame()
 
 	var connPatches, connSkips uint64
 	defer func() {
-		if streamCtx.Err() == nil {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, h.shutdownWriteGrace)))
-		}
+		sd.setCancel(h.shutdownWriteGrace)
 		h.closeSSE(reqCtx, sse)
 		st := sse.Stats()
 		h.log.DebugContext(reqCtx, "board sse telemetry",
@@ -694,12 +695,14 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sd.setFrame(defaultSSEWriteTimeout)
 	if err := sse.MarshalAndPatchSignals(map[string]any{
 		"_streamState":    "live",
 		"_accessMismatch": accessMismatch,
 	}); err != nil {
 		return
 	}
+	sd.clearFrame()
 	if accessMismatch {
 		return
 	}
@@ -737,12 +740,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
 			}
-			if streamCtx.Err() == nil {
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
-			}
+			sd.setFrame(defaultSSEWriteTimeout)
 			if err := sse.PatchElements(rendered.HTML); err != nil {
 				return
 			}
+			sd.clearFrame()
 			lastDigest = rendered.Digest
 			connPatches++
 			h.patchesSent.Add(1)
@@ -770,12 +772,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
 			}
-			if streamCtx.Err() == nil {
-				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
-			}
+			sd.setFrame(defaultSSEWriteTimeout)
 			if err := sse.Keepalive(); err != nil {
 				return
 			}
+			sd.clearFrame()
 		}
 
 		if sse.IsClosed() {
@@ -894,12 +895,51 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	close(lk.done)
 }
 
-func mergeStreamContext(w http.ResponseWriter, reqCtx context.Context, writeGrace time.Duration, cancelOn ...context.Context) (context.Context, context.CancelFunc) {
+type streamDeadline struct {
+	mu        sync.Mutex
+	w         http.ResponseWriter
+	cancelled bool
+}
+
+func (d *streamDeadline) setFrame(timeout time.Duration) {
+	if d == nil || d.w == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cancelled {
+		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Now().Add(timeout))
+	}
+}
+
+func (d *streamDeadline) clearFrame() {
+	if d == nil || d.w == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cancelled {
+		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Time{})
+	}
+}
+
+func (d *streamDeadline) setCancel(grace time.Duration) {
+	if d == nil || d.w == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.cancelled {
+		d.cancelled = true
+		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Now().Add(max(0, grace)))
+	}
+}
+
+func mergeStreamContext(sd *streamDeadline, reqCtx context.Context, writeGrace time.Duration, cancelOn ...context.Context) (context.Context, context.CancelFunc) {
 	var stops []func() bool
 	var dones []chan struct{}
 	var ctx context.Context
 	var cancel context.CancelFunc
-	var deadlineOnce sync.Once
 	for _, parent := range cancelOn {
 		if parent == nil {
 			continue
@@ -911,11 +951,7 @@ func mergeStreamContext(w http.ResponseWriter, reqCtx context.Context, writeGrac
 		stop := context.AfterFunc(parent, func() {
 			defer close(done)
 			cancel()
-			if w != nil {
-				deadlineOnce.Do(func() {
-					_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
-				})
-			}
+			sd.setCancel(writeGrace)
 		})
 		stops = append(stops, stop)
 		dones = append(dones, done)

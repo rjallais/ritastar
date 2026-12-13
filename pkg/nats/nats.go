@@ -135,21 +135,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	}
 	timeout := cmp.Or(cfg.ReadyTimeout, 10*time.Second)
 
-	if cfg.ClearData && cfg.StoreDir != "" {
-		if err := os.RemoveAll(cfg.StoreDir); err != nil {
-			return nil, fmt.Errorf("clear NATS store dir %q: %w", cfg.StoreDir, err)
-		}
-	}
 	storeDir := ""
 	if cfg.StoreDir != "" {
-		// Resolve to an absolute path first: the ancestor walk below and
-		// the server must agree on the directory even if the process
-		// later changes working directory.
+		// Resolve to an absolute path first so ClearData, the ancestor walk,
+		// and the server all operate on the exact same directory even if
+		// StoreDir contains ".." or the process later changes cwd.
 		absStoreDir, err := filepath.Abs(filepath.Clean(cfg.StoreDir))
 		if err != nil {
 			return nil, fmt.Errorf("resolve NATS store dir %q: %w", cfg.StoreDir, err)
 		}
 		storeDir = absStoreDir
+		if cfg.ClearData {
+			if err := os.RemoveAll(storeDir); err != nil {
+				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
+			}
+		}
 		if err := os.MkdirAll(storeDir, 0o755); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
 		}

@@ -130,7 +130,8 @@ func IsValidItemID(id string) bool {
 
 // NormalizeTitle trims surrounding whitespace and validates title invariants.
 func NormalizeTitle(raw string) (string, error) {
-	title := strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(raw, "\uFFFD"), "\x00", "\uFFFD"))
+	cleaned := strings.NewReplacer("\x00", "\uFFFD", "\r", " ", "\n", " ").Replace(strings.ToValidUTF8(raw, "\uFFFD"))
+	title := strings.TrimSpace(cleaned)
 	if title == "" {
 		return "", ErrTitleEmpty
 	}
