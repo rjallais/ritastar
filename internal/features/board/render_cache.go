@@ -162,6 +162,9 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 		}
 	}()
 	e.val, e.err = fn(readCtx)
+	if e.err == nil && readCtx.Err() != nil {
+		e.err = readCtx.Err()
+	}
 	done = true
 
 	// Remove failed and oversized entries from the map BEFORE publishing

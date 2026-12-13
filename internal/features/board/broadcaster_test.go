@@ -478,7 +478,7 @@ func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) 
 	})
 }
 
-func TestBroadcasterCloseStopsPendingTimers(t *testing.T) {
+func TestBroadcasterClosePreventsTrailingRelease(t *testing.T) {
 	t.Parallel()
 
 	// Fake time: the burst and Close happen before the trailing deadline

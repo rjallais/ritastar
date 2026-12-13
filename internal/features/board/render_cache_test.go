@@ -192,6 +192,9 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 
 	leaderStarted := make(chan struct{})
 	releaseLeader := make(chan struct{})
+	var releaseLeaderOnce sync.Once
+	unblockLeader := func() { releaseLeaderOnce.Do(func() { close(releaseLeader) }) }
+	t.Cleanup(unblockLeader)
 
 	type outcome struct {
 		val string
@@ -245,11 +248,11 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 			t.Fatalf("expected canceled follower to receive context.Canceled, got %+v", canceledOut)
 		}
 	case <-time.After(2 * time.Second):
-		close(releaseLeader)
+		unblockLeader()
 		t.Fatal("timed out waiting for canceled follower to exit")
 	}
 
-	close(releaseLeader)
+	unblockLeader()
 	survivorOut := <-followerSurvivorCh
 	if survivorOut.err != nil || survivorOut.val != "shared-value" {
 		t.Fatalf("expected surviving follower to receive shared result, got %+v", survivorOut)

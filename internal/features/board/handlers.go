@@ -1095,8 +1095,10 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 		}
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err == nil {
-			if v, ok := fields["completed"]; ok && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
-				return sigs, errUnsupportedCommandBody
+			for k, v := range fields {
+				if strings.EqualFold(k, "completed") && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+					return sigs, errUnsupportedCommandBody
+				}
 			}
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
