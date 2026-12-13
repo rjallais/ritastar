@@ -302,6 +302,13 @@ func (b *Broadcaster) Seed(seq uint64) {
 	}
 }
 
+// ProjectedSeq returns the broadcaster's latest committed projection sequence.
+func (b *Broadcaster) ProjectedSeq() uint64 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.seq
+}
+
 // Revision returns a monotonic counter advancing on every committed projection,
 // replay transition, or reset, independent of SSE notification coalescing.
 func (b *Broadcaster) Revision() uint64 {

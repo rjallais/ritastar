@@ -137,6 +137,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 
 	storeDir := ""
 	if cfg.StoreDir != "" {
+		if cfg.ClearData {
+			rawTrimmed := strings.TrimRight(cfg.StoreDir, string(filepath.Separator))
+			if rawTrimmed == "." || strings.HasSuffix(rawTrimmed, string(filepath.Separator)+".") {
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", cfg.StoreDir)
+			}
+		}
 		// Resolve to an absolute path first so ClearData, the ancestor walk,
 		// and the server all operate on the exact same directory even if
 		// StoreDir contains ".." or the process later changes cwd.
@@ -146,6 +152,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 		storeDir = absStoreDir
 		if cfg.ClearData {
+			if filepath.Dir(storeDir) == storeDir {
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", cfg.StoreDir)
+			}
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}

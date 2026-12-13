@@ -94,7 +94,8 @@ type Service struct {
 	replayRetryWG          sync.WaitGroup
 	replayRetryCleanupHook atomic.Pointer[func()]
 	replayWaitTimeout      time.Duration
-	beforeProject     atomic.Pointer[func(context.Context)]
+	resetMu                sync.RWMutex
+	beforeProject          atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
 	// Start/Replay/Close can abandon lock acquisition when their context
@@ -631,7 +632,21 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return s.hub.WaitAtLeast(waitCtx, targetSeq) == nil
+	for {
+		// Wait for any in-progress destructive SQLite clear to finish
+		// resetting the broadcaster before checking WaitAtLeast.
+		s.resetMu.RLock()
+		s.resetMu.RUnlock()
+		if err := s.hub.WaitAtLeast(waitCtx, targetSeq); err != nil {
+			return false
+		}
+		s.resetMu.RLock()
+		stillSynced := s.hub.ProjectedSeq() >= targetSeq
+		s.resetMu.RUnlock()
+		if stillSynced {
+			return true
+		}
+	}
 }
 
 func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, bool, error) {
@@ -1127,6 +1142,8 @@ func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) er
 	}
 
 	gen := s.replayGen.Add(1)
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
 	if err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := zz.OnceClearItems(tx); err != nil {
 			return err

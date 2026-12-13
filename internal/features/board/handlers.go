@@ -709,6 +709,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if authCtx != nil && authCtx.Err() != nil {
+		return
+	}
 	sd.setFrame(defaultSSEWriteTimeout)
 	if err := sse.MarshalAndPatchSignals(map[string]any{
 		"_streamState":    "live",
@@ -913,9 +916,10 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 }
 
 type streamDeadline struct {
-	mu        sync.Mutex
-	w         http.ResponseWriter
-	cancelled bool
+	mu            sync.Mutex
+	w             http.ResponseWriter
+	cancelled     bool
+	frameDeadline time.Time
 }
 
 func (d *streamDeadline) setFrame(timeout time.Duration) {
@@ -925,7 +929,9 @@ func (d *streamDeadline) setFrame(timeout time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.cancelled {
-		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Now().Add(timeout))
+		deadline := time.Now().Add(timeout)
+		d.frameDeadline = deadline
+		_ = http.NewResponseController(d.w).SetWriteDeadline(deadline)
 	}
 }
 
@@ -936,6 +942,7 @@ func (d *streamDeadline) clearFrame() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.cancelled {
+		d.frameDeadline = time.Time{}
 		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Time{})
 	}
 }
@@ -948,7 +955,11 @@ func (d *streamDeadline) setCancel(grace time.Duration) {
 	defer d.mu.Unlock()
 	if !d.cancelled {
 		d.cancelled = true
-		_ = http.NewResponseController(d.w).SetWriteDeadline(time.Now().Add(max(0, grace)))
+		cancelAt := time.Now().Add(max(0, grace))
+		if !d.frameDeadline.IsZero() && d.frameDeadline.Before(cancelAt) {
+			return
+		}
+		_ = http.NewResponseController(d.w).SetWriteDeadline(cancelAt)
 	}
 }
 

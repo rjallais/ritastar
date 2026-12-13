@@ -429,6 +429,8 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	cleanupEntered := make(chan struct{})
 	releaseCleanup := make(chan struct{})
 	var cleanupOnce sync.Once
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(releaseCleanup) }) }
 	var workerExited atomic.Bool
 	hook := func() {
 		cleanupOnce.Do(func() { close(cleanupEntered) })
@@ -436,6 +438,13 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		workerExited.Store(true)
 	}
 	svc.replayRetryCleanupHook.Store(&hook)
+	t.Cleanup(func() {
+		releaseGate()
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+		_ = store.Close()
+	})
 
 	svc.readyMu.Lock()
 	svc.bound.Store(true)
@@ -454,7 +463,6 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	select {
 	case <-cleanupEntered:
 	case <-time.After(2 * time.Second):
-		close(releaseCleanup)
 		t.Fatal("timed out waiting for retry worker to enter cleanup after cancellation")
 	}
 
@@ -468,7 +476,6 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 			break
 		}
 		if time.Now().After(admissionDeadline) {
-			close(releaseCleanup)
 			t.Fatal("timed out waiting for Close to disable replay retry admission")
 		}
 		time.Sleep(time.Millisecond)
@@ -487,12 +494,11 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 
 	select {
 	case err := <-closeErrCh:
-		close(releaseCleanup)
 		t.Fatalf("Service.Close returned before retry worker exited cleanup: %v", err)
 	case <-time.After(30 * time.Millisecond):
 	}
 
-	close(releaseCleanup)
+	releaseGate()
 	select {
 	case err := <-closeErrCh:
 		if err != nil {
