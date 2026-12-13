@@ -421,6 +421,9 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if !strings.Contains(body, wantTitle) {
 		t.Fatalf("expected sanitized draft %q in signals/body", wantTitle)
 	}
+	if !strings.Contains(body, `value="`+wantTitle+`"`) {
+		t.Fatalf("expected sanitized draft %q in input value", wantTitle)
+	}
 }
 
 func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {

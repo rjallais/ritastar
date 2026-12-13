@@ -465,26 +465,28 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	return snap, err
 }
 
-// CreateItem validates and records a new item through Rita, returning its generated ID.
-func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, error) {
+// CreateItem validates and records a new item through Rita, returning its
+// generated ID and whether the SQLite projection caught up within the bounded wait.
+func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, bool, error) {
 	id := uuid.New().String()
-	_, _, err := s.decide(ctx, id, &CmdCreateItem{
+	_, synced, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
 	})
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return id, nil
+	return id, synced, nil
 }
 
-// ToggleItem sets completion on an existing item through Rita. A nil
+// ToggleItem sets completion on an existing item through Rita, returning
+// whether the SQLite projection caught up within the bounded wait. A nil
 // completed flips the current state (legacy clients); a non-nil value sets
 // the absolute desired state, so a stale control acting on an outdated
 // view is an idempotent no-op instead of flipping the wrong way.
-func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) error {
-	_, _, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
-	return err
+func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) (bool, error) {
+	_, synced, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
+	return synced, err
 }
 
 // RenameItem renames an existing item through Rita, returning the authoritative

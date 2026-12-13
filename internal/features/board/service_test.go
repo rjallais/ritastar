@@ -72,7 +72,7 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 
 	const totalItems = 3
 	for i := range totalItems {
-		if _, err := svc.CreateItem(ctx, fmt.Sprintf("Item %d", i), "alice"); err != nil {
+		if _, _, err := svc.CreateItem(ctx, fmt.Sprintf("Item %d", i), "alice"); err != nil {
 			t.Fatalf("CreateItem %d: %v", i, err)
 		}
 	}
@@ -240,7 +240,7 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 	revBefore := svc.Broadcaster().Revision()
 	restartSub := svc.Broadcaster().Subscribe(DefaultScope)
 	_, restartGen := restartSub.State()
-	if _, err := svc.CreateItem(ctx, "After restart", "alice"); err != nil {
+	if _, _, err := svc.CreateItem(ctx, "After restart", "alice"); err != nil {
 		t.Fatalf("CreateItem after restart: %v", err)
 	}
 	waitCtx, cancelWait = context.WithTimeout(ctx, 5*time.Second)
@@ -331,7 +331,7 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 		_ = svc.Close(closeCtx)
 	})
 
-	if _, err := svc.CreateItem(ctx, "Item A", "alice"); err != nil {
+	if _, _, err := svc.CreateItem(ctx, "Item A", "alice"); err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
 	var seqBefore uint64

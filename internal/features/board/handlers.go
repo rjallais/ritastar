@@ -415,7 +415,8 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
-	if _, err := h.service.CreateItem(ctx, sigs.Title, actor); err != nil {
+	_, synced, err := h.service.CreateItem(ctx, sigs.Title, actor)
+	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
 			return
@@ -440,6 +441,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !synced {
+		respondFormPending(w, "Item saved, but the board is still updating. Refresh shortly.")
+		return
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -469,7 +474,8 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		desired = &v
 	}
 
-	if err := h.service.ToggleItem(ctx, id, desired, actor); err != nil {
+	synced, err := h.service.ToggleItem(ctx, id, desired, actor)
+	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -488,6 +494,10 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 
 	if isDatastar {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !synced {
+		respondFormPending(w, "Update saved, but the board is still updating. Refresh shortly.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -561,6 +571,10 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !synced {
+		respondFormPending(w, "Rename saved, but the board is still updating. Refresh shortly.")
+		return
+	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
@@ -739,6 +753,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
+			}
+			if h.service.Broadcaster().Revision() != rev {
+				continue
 			}
 			sd.setFrame(defaultSSEWriteTimeout)
 			if err := sse.PatchElements(rendered.HTML); err != nil {
@@ -1008,12 +1025,16 @@ func (h *Handlers) mutateItem(
 		return
 	}
 	if !synced {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = io.WriteString(w, "Delete saved, but the board is still updating.")
+		respondFormPending(w, "Delete saved, but the board is still updating. Refresh shortly.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func respondFormPending(w http.ResponseWriter, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = io.WriteString(w, msg)
 }
 
 func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
@@ -1043,7 +1064,7 @@ func (h *Handlers) respondValidationError(
 	actor, title, msg string,
 ) {
 	if isDatastar {
-		sse := h.newSSE(w, r)
+		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
 			return
 		}
@@ -1077,7 +1098,7 @@ func (h *Handlers) respondRenameValidationError(
 	itemID, actor, title, msg string,
 ) {
 	if isDatastar {
-		sse := h.newSSE(w, r)
+		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
 			return
 		}
