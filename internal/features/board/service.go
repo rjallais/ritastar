@@ -201,8 +201,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	}
 	s.hub.Reopen()
 	bracketReplay := forceReplay || markerIncomplete
+	releaseReplay := true
 	defer func() {
-		if s.hub.suppressingBroadcast() {
+		if releaseReplay && s.hub.suppressingBroadcast() {
 			s.hub.EndReplay()
 		}
 	}()
@@ -219,6 +220,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// does not apply there.
 	pending, _, err := s.startLocked(ctx, forceReplay, bracketReplay)
 	if err != nil {
+		if s.hub.suppressingBroadcast() {
+			// Clear already committed and wrote the incomplete marker; keep
+			// live patches suppressed until a later replay completes.
+			releaseReplay = false
+		}
 		return err
 	}
 	waitTarget := pending
@@ -325,14 +331,20 @@ func (s *Service) Replay(ctx context.Context) error {
 	// BeginReplay; a pre-clear failure keeps the existing checkpoint and
 	// broadcaster sequence intact.
 	s.hub.Reopen()
+	releaseReplay := true
 	defer func() {
-		if s.hub.suppressingBroadcast() {
+		if releaseReplay && s.hub.suppressingBroadcast() {
 			s.hub.EndReplay()
 		}
 	}()
 
 	pending, _, err := s.startLocked(ctx, true, true)
 	if err != nil {
+		if s.hub.suppressingBroadcast() {
+			// Clear already committed and wrote the incomplete marker; keep
+			// live patches suppressed until a later replay completes.
+			releaseReplay = false
+		}
 		return err
 	}
 	if pending > 0 {

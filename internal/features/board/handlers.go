@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,6 +37,7 @@ import (
 )
 
 const (
+	actorCookieName           = "board_actor"
 	sessionActorKey           = "actor"
 	defaultSSEKeepalive       = 20 * time.Second
 	defaultSSEWriteTimeout    = 5 * time.Second
@@ -309,7 +311,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
 
-	actor := h.actorForDisplay(ctx)
+	actor := h.actorForDisplay(r)
 	h.renderIndex(w, r, indexRenderOpts{
 		rendered: &rendered,
 		actor:    actor,
@@ -416,12 +418,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
-	if err != nil {
-		h.log.ErrorContext(ctx, "commit actor session before create", slog.Any("error", err))
-		http.Error(w, "failed to save session", http.StatusInternalServerError)
-		return
-	}
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
 	_, synced, err := h.service.CreateItem(ctx, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
@@ -474,12 +471,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
-	if err != nil {
-		h.log.ErrorContext(ctx, "commit actor session before toggle", slog.Any("error", err))
-		http.Error(w, "failed to save session", http.StatusInternalServerError)
-		return
-	}
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
 
 	var desired *bool
 	if sigs.Completed != "" {
@@ -548,12 +540,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
-	if err != nil {
-		h.log.ErrorContext(ctx, "commit actor session before rename", slog.Any("error", err))
-		http.Error(w, "failed to save session", http.StatusInternalServerError)
-		return
-	}
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
 	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
@@ -1076,12 +1063,7 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
-	if err != nil {
-		h.log.ErrorContext(ctx, "commit actor session before mutation", slog.Any("error", err))
-		http.Error(w, "failed to save session", http.StatusInternalServerError)
-		return
-	}
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
 
 	synced, err := fn(ctx, id, actor)
 	if err != nil {
@@ -1380,68 +1362,71 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	return sigs, nil
 }
 
-func (h *Handlers) actorForDisplay(ctx context.Context) string {
-	if user := auth.UserFromContext(ctx); user != nil {
+func (h *Handlers) savedActor(r *http.Request) string {
+	if c, err := r.Cookie(actorCookieName); err == nil && c.Value != "" {
+		if decoded, err := url.QueryUnescape(c.Value); err == nil && strings.TrimSpace(decoded) != "" {
+			return NormalizeActor(decoded)
+		}
+	}
+	if h.session != nil {
+		if existing := h.session.GetString(r.Context(), sessionActorKey); existing != "" {
+			return existing
+		}
+	}
+	return ""
+}
+
+func (h *Handlers) actorForDisplay(r *http.Request) string {
+	if user := auth.UserFromContext(r.Context()); user != nil {
 		return NormalizeActor(user.DisplayName)
 	}
 	if h.authEnabled.Load() {
 		return "anonymous"
 	}
-	if h.session != nil {
-		if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
-			return existing
-		}
+	if existing := h.savedActor(r); existing != "" {
+		return existing
 	}
 	return "anonymous"
 }
 
-func (h *Handlers) resolveActor(ctx context.Context, requested string) (string, bool) {
-	if user := auth.UserFromContext(ctx); user != nil {
-		return NormalizeActor(user.DisplayName), false
+// resolveAndSaveActor resolves the actor name and, when auth is disabled,
+// persists anonymous actor changes in a dedicated cookie so they never touch
+// the SCS session store or race with concurrent theme updates.
+func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested string) string {
+	if user := auth.UserFromContext(r.Context()); user != nil {
+		return NormalizeActor(user.DisplayName)
 	}
 	if h.authEnabled.Load() {
-		return "anonymous", false
+		return "anonymous"
 	}
 
 	trimmed := strings.TrimSpace(requested)
-	if h.session == nil {
-		return NormalizeActor(trimmed), false
+	existing := h.savedActor(r)
+	var actor string
+	var changed bool
+	switch {
+	case trimmed != "":
+		actor = NormalizeActor(trimmed)
+		changed = actor != existing
+	case existing != "":
+		actor = existing
+	default:
+		actor = "dev-" + uuid.New().String()[:6]
+		changed = true
 	}
 
-	existing := h.session.GetString(ctx, sessionActorKey)
-	if trimmed != "" {
-		actor := NormalizeActor(trimmed)
-		return actor, actor != existing
+	if changed {
+		http.SetCookie(w, &http.Cookie{
+			Name:     actorCookieName,
+			Value:    url.QueryEscape(actor),
+			Path:     "/",
+			MaxAge:   86400 * 30,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   r.TLS != nil,
+		})
 	}
-
-	if existing != "" {
-		return existing, false
-	}
-
-	generated := "dev-" + uuid.New().String()[:6]
-	return generated, true
-}
-
-// resolveAndCommitActor resolves the actor name and, if the anonymous session
-// actor changed, persists it using a detached SCS load context so the request
-// context stays Unmodified and LoadAndSave does not attempt a second commit on
-// response write.
-func (h *Handlers) resolveAndCommitActor(w http.ResponseWriter, ctx context.Context, requested string) (string, error) {
-	actor, changed := h.resolveActor(ctx, requested)
-	if !changed || h.session == nil {
-		return actor, nil
-	}
-	saveCtx, err := h.session.Load(context.Background(), h.session.Token(ctx))
-	if err != nil {
-		return "", err
-	}
-	h.session.Put(saveCtx, sessionActorKey, actor)
-	token, expiry, err := h.session.Commit(saveCtx)
-	if err != nil {
-		return "", err
-	}
-	h.session.WriteSessionCookie(saveCtx, w, token, expiry)
-	return actor, nil
+	return actor
 }
 
 func validateJSONCompletedField(raw []byte) error {
