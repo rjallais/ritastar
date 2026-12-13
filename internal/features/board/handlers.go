@@ -518,7 +518,6 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 			defer h.closeSSE(ctx, sse)
 			_ = sse.MarshalAndPatchSignals(map[string]any{
 				"_boardError": "Update saved, but the board is still catching up.",
-				"actor":       actor,
 			})
 			return
 		}
@@ -1432,7 +1431,7 @@ func (h *Handlers) resolveAndCommitActor(w http.ResponseWriter, ctx context.Cont
 	if !changed || h.session == nil {
 		return actor, nil
 	}
-	saveCtx, err := h.session.Load(ctx, h.session.Token(ctx))
+	saveCtx, err := h.session.Load(context.Background(), h.session.Token(ctx))
 	if err != nil {
 		return "", err
 	}

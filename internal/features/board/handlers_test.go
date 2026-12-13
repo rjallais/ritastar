@@ -353,6 +353,7 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 		t.Fatal("timed out waiting for shutdown write deadline to be recorded")
 	}
 	cancelAuth()
+	sd.setCancel(500 * time.Millisecond)
 	sd.clearFrame()
 	cleanup()
 

@@ -217,14 +217,11 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, rebuilt, err := s.startLocked(ctx, forceReplay, bracketReplay)
+	pending, _, err := s.startLocked(ctx, forceReplay, bracketReplay)
 	if err != nil {
 		return err
 	}
 	waitTarget := pending
-	if !forceReplay && !rebuilt && outstanding > waitTarget {
-		waitTarget = outstanding
-	}
 	if waitTarget > 0 {
 		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
