@@ -279,3 +279,166 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 		t.Fatal("expected svc.Ready to fail after final Close")
 	}
 }
+
+func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-preclear-fail",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log)
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+
+	if _, err := svc.CreateItem(ctx, "Item A", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, err := svc.Snapshot(ctx)
+		if err == nil && snap.CheckpointSeq >= 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for initial item projection")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	seqBefore, _ := svc.Broadcaster().State()
+	if seqBefore == 0 {
+		t.Fatal("expected non-zero broadcaster sequence before Replay")
+	}
+
+	// Shut down NATS so Replay fails during reactor provisioning BEFORE clearing SQLite.
+	_ = natsSrv.Close()
+
+	replayCtx, cancelReplay := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelReplay()
+	if err := svc.Replay(replayCtx); err == nil {
+		t.Fatal("expected Replay to fail when JetStream is unavailable")
+	}
+
+	// SQLite and the broadcaster sequence must both retain their pre-failure position.
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after failed Replay: %v", err)
+	}
+	if snap.CheckpointSeq != seqBefore || len(snap.Items) != 1 {
+		t.Fatalf("expected intact SQLite projection (seq=%d, items=1), got seq=%d items=%d", seqBefore, snap.CheckpointSeq, len(snap.Items))
+	}
+	if seqAfter, _ := svc.Broadcaster().State(); seqAfter != seqBefore {
+		t.Fatalf("broadcaster sequence after pre-clear Replay failure = %d, want preserved %d", seqAfter, seqBefore)
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancelWait()
+	if err := svc.Broadcaster().WaitAtLeast(waitCtx, seqBefore); err != nil {
+		t.Fatalf("WaitAtLeast(%d) after pre-clear Replay failure = %v, want nil", seqBefore, err)
+	}
+}
+
+func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-close-retry",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log)
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	// Simulate an active marker-clear retry worker sleeping in backoff.
+	svc.readyMu.Lock()
+	svc.bound.Store(true)
+	svc.replayTarget.Store(1)
+	svc.replayGen.Store(1)
+	svc.readyMu.Unlock()
+	svc.launchReplayRetry(1, 1)
+
+	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := svc.Close(closeCtx); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+	svc.replayRetryMu.Lock()
+	active := svc.replayRetryActive
+	svc.replayRetryMu.Unlock()
+	if active {
+		t.Fatal("expected replay retry worker to stop before Service.Close returned")
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close after Service.Close: %v", err)
+	}
+}

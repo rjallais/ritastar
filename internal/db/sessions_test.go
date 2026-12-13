@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/alexedwards/scs/v2"
+	toolbeltdb "github.com/delaneyj/toolbelt/db"
+	"zombiezen.com/go/sqlite"
 )
 
 func TestSessionStoreLifecycleAndPersistence(t *testing.T) {
@@ -245,5 +247,25 @@ func TestSessionStoreFindCtxHonorsCancellation(t *testing.T) {
 	}
 	if _, found, err := ss.FindCtx(ctx, "tok-ctx-2"); err != nil || found {
 		t.Fatalf("FindCtx after DeleteCtx = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+}
+
+func TestStoreWriteTXAfterCloseReturnsErrDatabaseClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "closed-write.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	if err := store.WriteTX(ctx, func(*sqlite.Conn) error { return nil }); !errors.Is(err, toolbeltdb.ErrDatabaseClosed) {
+		t.Fatalf("WriteTX after Close = %v, want ErrDatabaseClosed", err)
+	}
+	if err := store.WriteBatchTX(ctx, func(*sqlite.Conn) error { return nil }); !errors.Is(err, toolbeltdb.ErrDatabaseClosed) {
+		t.Fatalf("WriteBatchTX after Close = %v, want ErrDatabaseClosed", err)
 	}
 }

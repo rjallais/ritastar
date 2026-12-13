@@ -81,13 +81,15 @@ type Service struct {
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
 	replayGen atomic.Uint64
-	// replayRetryGen/replayRetryActive track the marker-clear retry
-	// worker: ownership is per-generation (active distinguishes "no
-	// worker" from "worker for generation 0"), so a new lifecycle can
-	// schedule its retry without waiting for a stale worker to exit.
+	// replayRetryGen/replayRetryActive/replayRetryCancel/replayRetryWG
+	// track the marker-clear retry worker: ownership is per-generation
+	// (active distinguishes "no worker" from "worker for generation 0"),
+	// and Close cancels and joins any running worker before returning.
 	replayRetryMu     sync.Mutex
 	replayRetryGen    uint64
 	replayRetryActive bool
+	replayRetryCancel context.CancelFunc
+	replayRetryWG     sync.WaitGroup
 	replayWaitTimeout time.Duration
 	beforeProject     atomic.Pointer[func(context.Context)]
 
@@ -183,10 +185,12 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		return fmt.Errorf("read replay incomplete marker: %w", err)
 	}
 	s.hub.Reopen()
-	if forceReplay || markerIncomplete {
-		s.hub.BeginReplay()
-		defer s.hub.EndReplay()
-	}
+	bracketReplay := forceReplay || markerIncomplete
+	defer func() {
+		if s.hub.suppressingBroadcast() {
+			s.hub.EndReplay()
+		}
+	}()
 	// waitTarget is an absolute replayed-counter value (sampled pre-bind
 	// inside startLocked plus the consumer backlog), so a normal restart
 	// waits for its backlog to be applied before reporting ready. The
@@ -198,7 +202,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, rebuilt, err := s.startLocked(ctx, forceReplay)
+	pending, rebuilt, err := s.startLocked(ctx, forceReplay, bracketReplay)
 	if err != nil {
 		return err
 	}
@@ -295,11 +299,17 @@ func (s *Service) Replay(ctx context.Context) error {
 	}
 
 	// Same reopen contract as Start: a Replay after Close must publish again.
+	// Defer EndReplay only if the SQLite clear actually commits and enters
+	// BeginReplay; a pre-clear failure keeps the existing checkpoint and
+	// broadcaster sequence intact.
 	s.hub.Reopen()
-	s.hub.BeginReplay()
-	defer s.hub.EndReplay()
+	defer func() {
+		if s.hub.suppressingBroadcast() {
+			s.hub.EndReplay()
+		}
+	}()
 
-	pending, _, err := s.startLocked(ctx, true)
+	pending, _, err := s.startLocked(ctx, true, true)
 	if err != nil {
 		return err
 	}
@@ -364,18 +374,21 @@ func (s *Service) Close(ctx context.Context) error {
 	s.ready.Store(false)
 	s.bound.Store(false)
 	s.readyMu.Unlock()
+	s.cancelReplayRetry()
 
 	if s.reactor != nil {
 		if err := s.reactor.Unbind(ctx); err != nil {
-			// Even when the drain times out, close the hub so SSE
-			// streams terminate instead of heartbeating against a
-			// service whose reactor may still finish draining. The
-			// reactor handle is retained so Close can be retried.
+			// Even when the drain times out, close the hub and join any
+			// retry worker so SSE streams and background SQLite writes
+			// terminate. The reactor handle is retained so Close can be
+			// retried.
+			s.replayRetryWG.Wait()
 			s.hub.Close()
 			return err
 		}
 		s.reactor = nil
 	}
+	s.replayRetryWG.Wait()
 	s.hub.Close()
 	return nil
 }
@@ -473,7 +486,8 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) error {
 // second result reports whether the projection was destructively rebuilt
 // (cursor reset), in which case callers must not apply a preserved
 // absolute replay target from the pre-rebuild counter baseline.
-func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
+func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bool) (uint64, bool, error) {
+	s.cancelReplayRetry()
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
 		return 0, false, err
@@ -486,6 +500,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		return 0, false, fmt.Errorf("read replay incomplete marker: %w", err)
 	} else if incomplete {
 		checkpoint = 0
+		bracketReplay = true
 	}
 
 	// Provision (but do not bind) the reactor durable before any reset so a
@@ -499,7 +514,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 
 	rebuilt := false
 	if forceReplay || checkpoint == 0 {
-		if err := s.resetReactorCursor(ctx); err != nil {
+		if err := s.resetReactorCursor(ctx, bracketReplay); err != nil {
 			return 0, false, err
 		}
 		checkpoint = 0
@@ -791,41 +806,72 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 // sleeping out its backoff; launching the new generation's worker does
 // not wait for it (the older worker exits on its next generation check,
 // and generation-scoped deletes keep the overlap safe).
+func (s *Service) cancelReplayRetry() {
+	s.replayRetryMu.Lock()
+	cancel := s.replayRetryCancel
+	s.replayRetryCancel = nil
+	s.replayRetryActive = false
+	s.replayRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (s *Service) launchReplayRetry(target, gen uint64) {
 	s.replayRetryMu.Lock()
 	if s.replayRetryActive && s.replayRetryGen == gen {
 		s.replayRetryMu.Unlock()
 		return
 	}
+	prevCancel := s.replayRetryCancel
+	retryCtx, cancel := context.WithCancel(context.Background())
 	s.replayRetryGen = gen
 	s.replayRetryActive = true
+	s.replayRetryCancel = cancel
 	s.replayRetryMu.Unlock()
-	go func() {
+	if prevCancel != nil {
+		prevCancel()
+	}
+
+	s.replayRetryWG.Go(func() {
 		defer func() {
+			cancel()
 			s.replayRetryMu.Lock()
 			if s.replayRetryGen == gen {
 				s.replayRetryActive = false
+				s.replayRetryCancel = nil
 			}
 			s.replayRetryMu.Unlock()
 		}()
-		s.retryFinishLateReplayCatchup(target, gen)
-	}()
+		s.retryFinishLateReplayCatchup(retryCtx, target, gen)
+	})
 }
 
-func (s *Service) retryFinishLateReplayCatchup(target, gen uint64) {
+func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen uint64) {
 	for attempt := 0; ; attempt++ {
 		delay := 100 * time.Millisecond << min(attempt, 3)
 		timer := time.NewTimer(delay)
-		<-timer.C
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 
 		s.readyMu.Lock()
-		active := s.bound.Load() && s.replayTarget.Load() == target && s.replayGen.Load() == gen
+		active := ctx.Err() == nil && s.bound.Load() && s.replayTarget.Load() == target && s.replayGen.Load() == gen
 		s.readyMu.Unlock()
 		if !active {
 			return
 		}
-		if err := s.clearReplayIncompleteGen(context.Background(), gen); err != nil {
-			s.log.WarnContext(context.Background(), "retry clear replay incomplete marker", slog.Any("error", err))
+		opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
+		err := s.clearReplayIncompleteGen(opCtx, gen)
+		opCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.WarnContext(ctx, "retry clear replay incomplete marker", slog.Any("error", err))
 			continue
 		}
 		s.publishReplayComplete(target, gen)
@@ -1046,7 +1092,7 @@ func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
 	return incomplete, err
 }
 
-func (s *Service) resetReactorCursor(ctx context.Context) error {
+func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) error {
 	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
@@ -1075,16 +1121,14 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	// The clear has committed: advance the render revision so any render
-	// cached under the pre-clear revision (e.g. one taken between
-	// BeginReplay and this commit, or on the checkpoint==0 path where no
-	// replay bracket bumps the revision) can no longer be served. Outside
-	// a replay bracket no EndReplay release will follow, so also reset
-	// the broadcaster: live streams wake and re-render the cleared board
-	// instead of heartbeating a stale generation, and the projection
-	// sequence/counter return to the same baseline as SQLite.
-	s.hub.AdvanceRevision()
-	if !s.hub.suppressingBroadcast() {
+	// Apply the new zero baseline only after the SQLite clear commits:
+	// pre-clear failures keep the existing checkpoint and broadcaster
+	// sequence intact. Bracketed rebuilds mute intermediate wakeups until
+	// EndReplay releases the rebuilt state once; unbracketed cold starts
+	// reset immediately.
+	if bracketReplay {
+		s.hub.BeginReplay()
+	} else {
 		s.hub.Reset()
 	}
 	return nil

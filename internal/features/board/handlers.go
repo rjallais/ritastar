@@ -99,6 +99,9 @@ type Handlers struct {
 	isDev              bool
 	bootID             string
 	authEnabled        atomic.Bool
+	authEpochMu        sync.Mutex
+	authEpochCtx       context.Context
+	authEpochCancel    context.CancelFunc
 	keepalive          time.Duration
 	shutdownCtx        context.Context
 	shutdownWriteGrace time.Duration
@@ -149,10 +152,13 @@ func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger
 	if liveErr != nil {
 		lg.Error("init live encoders failed; falling back to identity encoding", slog.Any("error", liveErr))
 	}
+	authEpochCtx, authEpochCancel := context.WithCancel(context.Background())
 	return &Handlers{
 		service:            service,
 		session:            session,
 		log:                lg,
+		authEpochCtx:       authEpochCtx,
+		authEpochCancel:    authEpochCancel,
 		sessionLookups:     make(map[string]*sessionLookup),
 		lookupSem:          make(chan struct{}, maxConcurrentSessionLookups),
 		isDev:              isDev,
@@ -167,8 +173,32 @@ func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger
 }
 
 // SetAuthEnabled toggles authenticated UI controls and role-scoped board rendering.
+// When the auth mode changes, active board SSE streams are closed so clients
+// reconnect and derive access under the new mode.
 func (h *Handlers) SetAuthEnabled(enabled bool) {
-	h.authEnabled.Store(enabled)
+	h.authEpochMu.Lock()
+	prev := h.authEnabled.Swap(enabled)
+	var cancel context.CancelFunc
+	if prev != enabled {
+		cancel = h.authEpochCancel
+		h.authEpochCtx, h.authEpochCancel = context.WithCancel(context.Background())
+	}
+	h.authEpochMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (h *Handlers) streamAccessAndAuthCtx(ctx context.Context) (boardAccess, bool, context.Context) {
+	h.authEpochMu.Lock()
+	if h.authEpochCtx == nil {
+		h.authEpochCtx, h.authEpochCancel = context.WithCancel(context.Background())
+	}
+	authCtx := h.authEpochCtx
+	authEnabled := h.authEnabled.Load()
+	access := h.accessForContext(ctx)
+	h.authEpochMu.Unlock()
+	return access, authEnabled, authCtx
 }
 
 // SetKeepaliveInterval overrides the SSE comment heartbeat interval (primarily for tests).
@@ -565,7 +595,8 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	streamCtx, cancelStream := mergeShutdownContext(w, reqCtx, h.shutdownCtx, h.shutdownWriteGrace)
+	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
+	streamCtx, cancelStream := mergeStreamContext(w, reqCtx, h.shutdownWriteGrace, h.shutdownCtx, authCtx)
 	defer cancelStream()
 
 	sse := h.newSSE(w, r)
@@ -592,13 +623,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	sub := h.service.Broadcaster().Subscribe(scope)
 	defer sub.Close()
 
-	access := h.accessForContext(reqCtx)
 	// An authenticated stream must not keep rendering member/admin controls
 	// after its session is destroyed elsewhere (e.g. logout in another
 	// tab). Remember the session token and revalidate it against the store
 	// before each patch; guests and auth-disabled deployments skip this.
 	sessionToken := ""
-	if h.authEnabled.Load() && access != boardAccessGuest && h.session != nil {
+	if authEnabled && access != boardAccessGuest && h.session != nil {
 		if cookie, err := r.Cookie(h.session.Cookie.Name); err == nil {
 			sessionToken = cookie.Value
 		}
@@ -669,9 +699,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if rendered.Digest != lastDigest {
-			// Revalidate after the render wait as well: a logout that
-			// completed while this render was waiting on a cache fill must
-			// not produce one last member/admin patch.
+			// Revalidate after the render wait as well: a logout or auth-mode
+			// change that completed while this render was waiting on a cache
+			// fill must not produce one last member/admin patch.
+			if streamCtx.Err() != nil {
+				return
+			}
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
@@ -824,22 +857,37 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	close(lk.done)
 }
 
-func mergeShutdownContext(w http.ResponseWriter, reqCtx, shutdownCtx context.Context, writeGrace time.Duration) (context.Context, context.CancelFunc) {
-	if shutdownCtx == nil {
+func mergeStreamContext(w http.ResponseWriter, reqCtx context.Context, writeGrace time.Duration, cancelOn ...context.Context) (context.Context, context.CancelFunc) {
+	var stops []func() bool
+	var dones []chan struct{}
+	var ctx context.Context
+	var cancel context.CancelFunc
+	for _, parent := range cancelOn {
+		if parent == nil {
+			continue
+		}
+		if ctx == nil {
+			ctx, cancel = context.WithCancel(reqCtx)
+		}
+		done := make(chan struct{})
+		stop := context.AfterFunc(parent, func() {
+			defer close(done)
+			cancel()
+			if w != nil {
+				_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
+			}
+		})
+		stops = append(stops, stop)
+		dones = append(dones, done)
+	}
+	if ctx == nil {
 		return reqCtx, func() {}
 	}
-	ctx, cancel := context.WithCancel(reqCtx)
-	done := make(chan struct{})
-	stop := context.AfterFunc(shutdownCtx, func() {
-		defer close(done)
-		cancel()
-		if w != nil {
-			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(max(0, writeGrace)))
-		}
-	})
 	return ctx, func() {
-		if !stop() {
-			<-done
+		for i, stop := range stops {
+			if !stop() {
+				<-dones[i]
+			}
 		}
 		cancel()
 	}
