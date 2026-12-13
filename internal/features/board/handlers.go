@@ -442,7 +442,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !synced {
-		respondFormPending(w, "Item saved, but the board is still updating. Refresh shortly.")
+		respondFormPending(w, "Item saved, but the board is still updating.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -460,6 +460,11 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
 		respondPayloadReadError(w, err)
+		return
+	}
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
 	actor := h.resolveActor(ctx, sigs.Actor)
@@ -497,7 +502,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !synced {
-		respondFormPending(w, "Update saved, but the board is still updating. Refresh shortly.")
+		respondFormPending(w, "Update saved, but the board is still updating.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -572,7 +577,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !synced {
-		respondFormPending(w, "Rename saved, but the board is still updating. Refresh shortly.")
+		respondFormPending(w, "Rename saved, but the board is still updating.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
@@ -1011,6 +1016,11 @@ func (h *Handlers) mutateItem(
 		respondPayloadReadError(w, err)
 		return
 	}
+	if isDatastar && !datastarstream.Acceptable(r) {
+		datastarstream.VaryAcceptEncoding(w.Header())
+		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
 	actor := h.resolveActor(ctx, sigs.Actor)
 
 	synced, err := fn(ctx, id, actor)
@@ -1043,16 +1053,16 @@ func (h *Handlers) mutateItem(
 		return
 	}
 	if !synced {
-		respondFormPending(w, "Delete saved, but the board is still updating. Refresh shortly.")
+		respondFormPending(w, "Delete saved, but the board is still updating.")
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func respondFormPending(w http.ResponseWriter, msg string) {
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
-	_, _ = io.WriteString(w, msg)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><body><p>%s</p><p><a href="/">Open the board</a></p></body></html>`, msg)
 }
 
 func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
