@@ -1094,9 +1094,9 @@ const streamIdentityTableDDL = `CREATE TABLE IF NOT EXISTS projection_stream_ide
 func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, error) {
 	var createdNS int64
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
-		stmt := tx.Prep(`SELECT created_ns FROM projection_stream_identity WHERE reactor_name = ?`)
-		if stmt == nil {
-			return nil
+		stmt, err := tx.Prepare(`SELECT created_ns FROM projection_stream_identity WHERE reactor_name = ?`)
+		if err != nil {
+			return err
 		}
 		defer stmt.Reset()
 		stmt.BindText(1, ReactorName)

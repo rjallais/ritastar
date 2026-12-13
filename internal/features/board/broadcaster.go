@@ -56,11 +56,12 @@ type scopeState struct {
 // from the earlier epoch stay closed and report ErrBroadcasterClosed instead
 // of silently resuming against the new epoch's scopes.
 type ScopeSubscription struct {
-	b      *Broadcaster
-	scope  string
-	epoch  uint64
-	closed bool
-	once   sync.Once
+	b        *Broadcaster
+	scope    string
+	epoch    uint64
+	closed   bool
+	closedCh chan struct{}
+	once     sync.Once
 }
 
 // State returns the scope's latest released sequence and generation.
@@ -84,13 +85,7 @@ func (s *ScopeSubscription) WaitAfterGen(ctx context.Context, afterGen uint64) (
 	if s == nil || s.b == nil {
 		return 0, 0, ErrBroadcasterClosed
 	}
-	s.b.mu.Lock()
-	closed := s.closed
-	s.b.mu.Unlock()
-	if closed {
-		return 0, 0, ErrBroadcasterClosed
-	}
-	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, s.epoch, true)
+	return s.b.waitAfterScopeGen(ctx, s.scope, afterGen, s.epoch, true, s)
 }
 
 // Close releases this subscription reference. Safe to call multiple times.
@@ -101,6 +96,9 @@ func (s *ScopeSubscription) Close() {
 	s.once.Do(func() {
 		s.b.mu.Lock()
 		s.closed = true
+		if s.closedCh != nil {
+			close(s.closedCh)
+		}
 		s.b.releaseSubscriptionLocked(s.scope, s.epoch)
 		s.b.mu.Unlock()
 	})
@@ -267,7 +265,7 @@ func (b *Broadcaster) TrySubscribe(scope string) (*ScopeSubscription, bool) {
 	s.refs++
 	epoch := b.epoch
 	b.mu.Unlock()
-	return &ScopeSubscription{b: b, scope: scope, epoch: epoch}, true
+	return &ScopeSubscription{b: b, scope: scope, epoch: epoch, closedCh: make(chan struct{})}, true
 }
 
 // Seed initializes the broadcaster's sequence and revision from a startup checkpoint
@@ -484,11 +482,15 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 // reopened broadcaster. A Reopen while already open keeps the epoch and
 // lets waits continue across the restart.
 func (b *Broadcaster) WaitAfterScopeGen(ctx context.Context, scope string, afterGen uint64) (seq, gen uint64, err error) {
-	return b.waitAfterScopeGen(ctx, scope, afterGen, 0, false)
+	return b.waitAfterScopeGen(ctx, scope, afterGen, 0, false, nil)
 }
 
-func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, afterGen uint64, boundEpoch uint64, hasBoundEpoch bool) (seq, gen uint64, err error) {
+func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, afterGen uint64, boundEpoch uint64, hasBoundEpoch bool, sub *ScopeSubscription) (seq, gen uint64, err error) {
 	b.mu.Lock()
+	if sub != nil && sub.closed {
+		b.mu.Unlock()
+		return 0, 0, ErrBroadcasterClosed
+	}
 	if hasBoundEpoch && boundEpoch != b.epoch {
 		b.mu.Unlock()
 		return 0, 0, ErrBroadcasterClosed
@@ -509,6 +511,11 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 	b.mu.Unlock()
 	defer b.releaseSubscription(scope, epoch)
 
+	var subClosedCh <-chan struct{}
+	if sub != nil {
+		subClosedCh = sub.closedCh
+	}
+
 	for {
 		b.mu.Lock()
 		curSeq := s.seq
@@ -517,9 +524,10 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 		closed := b.closed
 		closedCh := b.closedCh
 		curEpoch := b.epoch
+		subClosed := sub != nil && sub.closed
 		b.mu.Unlock()
 
-		if curEpoch != epoch {
+		if subClosed || curEpoch != epoch {
 			return curSeq, curGen, ErrBroadcasterClosed
 		}
 		if curGen > afterGen {
@@ -532,6 +540,7 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 		select {
 		case <-ctx.Done():
 			return curSeq, curGen, ctx.Err()
+		case <-subClosedCh:
 		case <-closedCh:
 		case <-ch:
 		}

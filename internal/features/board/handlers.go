@@ -416,17 +416,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveActor(ctx, sigs.Actor)
-	if h.session != nil && h.session.Status(ctx) == scs.Modified {
-		// Commit the actor session update before appending so a session-store
-		// failure cannot turn an already-committed CreateItem into a 500.
-		token, expiry, commitErr := h.session.Commit(ctx)
-		if commitErr != nil {
-			h.log.ErrorContext(ctx, "commit actor session before create", slog.Any("error", commitErr))
-			http.Error(w, "failed to save session", http.StatusInternalServerError)
-			return
-		}
-		h.session.WriteSessionCookie(ctx, w, token, expiry)
+	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
+	if err != nil {
+		h.log.ErrorContext(ctx, "commit actor session before create", slog.Any("error", err))
+		http.Error(w, "failed to save session", http.StatusInternalServerError)
+		return
 	}
 	_, synced, err := h.service.CreateItem(ctx, sigs.Title, actor)
 	if err != nil {
@@ -480,7 +474,12 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveActor(ctx, sigs.Actor)
+	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
+	if err != nil {
+		h.log.ErrorContext(ctx, "commit actor session before toggle", slog.Any("error", err))
+		http.Error(w, "failed to save session", http.StatusInternalServerError)
+		return
+	}
 
 	var desired *bool
 	if sigs.Completed != "" {
@@ -511,6 +510,18 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isDatastar {
+		if !synced {
+			sse := h.newOneShotSSE(w, r)
+			if sse == nil {
+				return
+			}
+			defer h.closeSSE(ctx, sse)
+			_ = sse.MarshalAndPatchSignals(map[string]any{
+				"_boardError": "Update saved, but the board is still catching up.",
+				"actor":       actor,
+			})
+			return
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -538,7 +549,12 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveActor(ctx, sigs.Actor)
+	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
+	if err != nil {
+		h.log.ErrorContext(ctx, "commit actor session before rename", slog.Any("error", err))
+		http.Error(w, "failed to save session", http.StatusInternalServerError)
+		return
+	}
 	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
@@ -1061,7 +1077,12 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveActor(ctx, sigs.Actor)
+	actor, err := h.resolveAndCommitActor(w, ctx, sigs.Actor)
+	if err != nil {
+		h.log.ErrorContext(ctx, "commit actor session before mutation", slog.Any("error", err))
+		http.Error(w, "failed to save session", http.StatusInternalServerError)
+		return
+	}
 
 	synced, err := fn(ctx, id, actor)
 	if err != nil {
@@ -1375,32 +1396,53 @@ func (h *Handlers) actorForDisplay(ctx context.Context) string {
 	return "anonymous"
 }
 
-func (h *Handlers) resolveActor(ctx context.Context, requested string) string {
+func (h *Handlers) resolveActor(ctx context.Context, requested string) (string, bool) {
 	if user := auth.UserFromContext(ctx); user != nil {
-		return NormalizeActor(user.DisplayName)
+		return NormalizeActor(user.DisplayName), false
 	}
 	if h.authEnabled.Load() {
-		return "anonymous"
+		return "anonymous", false
 	}
 
 	trimmed := strings.TrimSpace(requested)
 	if h.session == nil {
-		return NormalizeActor(trimmed)
+		return NormalizeActor(trimmed), false
 	}
 
+	existing := h.session.GetString(ctx, sessionActorKey)
 	if trimmed != "" {
 		actor := NormalizeActor(trimmed)
-		h.session.Put(ctx, sessionActorKey, actor)
-		return actor
+		return actor, actor != existing
 	}
 
-	if existing := h.session.GetString(ctx, sessionActorKey); existing != "" {
-		return existing
+	if existing != "" {
+		return existing, false
 	}
 
 	generated := "dev-" + uuid.New().String()[:6]
-	h.session.Put(ctx, sessionActorKey, generated)
-	return generated
+	return generated, true
+}
+
+// resolveAndCommitActor resolves the actor name and, if the anonymous session
+// actor changed, persists it using a detached SCS load context so the request
+// context stays Unmodified and LoadAndSave does not attempt a second commit on
+// response write.
+func (h *Handlers) resolveAndCommitActor(w http.ResponseWriter, ctx context.Context, requested string) (string, error) {
+	actor, changed := h.resolveActor(ctx, requested)
+	if !changed || h.session == nil {
+		return actor, nil
+	}
+	saveCtx, err := h.session.Load(ctx, h.session.Token(ctx))
+	if err != nil {
+		return "", err
+	}
+	h.session.Put(saveCtx, sessionActorKey, actor)
+	token, expiry, err := h.session.Commit(saveCtx)
+	if err != nil {
+		return "", err
+	}
+	h.session.WriteSessionCookie(saveCtx, w, token, expiry)
+	return actor, nil
 }
 
 func validateJSONCompletedField(raw []byte) error {
