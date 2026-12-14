@@ -86,7 +86,8 @@ type Service struct {
 	// completion callbacks from a previous lifecycle (same numeric
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
-	replayGen atomic.Uint64
+	replayGen       atomic.Uint64
+	streamCreatedNS atomic.Int64
 	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
 	// track the marker-clear retry worker: ownership is per-generation
 	// (active distinguishes "no worker" from "worker for generation 0"),
@@ -869,6 +870,7 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 	if targetSeq == 0 {
 		return true
 	}
+	sourceBefore := s.streamCreatedNS.Load()
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for {
@@ -877,10 +879,16 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
 		if !s.waitResetBarrier(waitCtx) {
 			return false
 		}
+		if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
+			return false
+		}
 		if err := s.hub.WaitAtLeast(waitCtx, targetSeq); err != nil {
 			return false
 		}
 		if !s.waitResetBarrier(waitCtx) {
+			return false
+		}
+		if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
 			return false
 		}
 		s.resetMu.Lock()
@@ -1275,7 +1283,7 @@ func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, error) {
 }
 
 func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) error {
-	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		ddl := tx.Prep(streamIdentityTableDDL)
 		defer ddl.Reset()
 		if _, err := ddl.Step(); err != nil {
@@ -1289,6 +1297,10 @@ func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) erro
 		_, err := stmt.Step()
 		return err
 	})
+	if err == nil {
+		s.streamCreatedNS.Store(createdNS)
+	}
+	return err
 }
 
 const rebuildStateTableDDL = `CREATE TABLE IF NOT EXISTS projection_rebuild_state (reactor_name TEXT PRIMARY KEY, incomplete INTEGER NOT NULL)`
