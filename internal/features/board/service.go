@@ -276,6 +276,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
 				}
+				if s.hub.suppressingBroadcast() {
+					s.hub.EndReplay()
+				}
 				s.readyMu.Lock()
 				s.replayTarget.Store(0)
 				s.ready.Store(true)
@@ -290,6 +293,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
+	}
+	if s.hub.suppressingBroadcast() {
+		s.hub.EndReplay()
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
@@ -310,8 +316,10 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.bound.Load() && s.replayTarget.Load() > 0 {
-		return ErrReplayPending
+	if s.bound.Load() && s.replayTarget.Load() > 0 && s.reactor != nil {
+		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
+			return ErrReplayPending
+		}
 	}
 
 	// Preflight JetStream provisioning before draining an incumbent reactor
@@ -378,8 +386,11 @@ func (s *Service) Replay(ctx context.Context) error {
 			// completes in between must not leave a stuck marker. The
 			// marker carries the next generation, claimed atomically
 			// with the target publish below.
-			gen := s.replayGen.Add(1)
-			s.markReplayIncompleteGen(ctx, gen)
+			gen := s.replayGen.Load()
+			if gen == 0 {
+				gen = s.replayGen.Add(1)
+				s.markReplayIncompleteGen(ctx, gen)
+			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
@@ -389,6 +400,9 @@ func (s *Service) Replay(ctx context.Context) error {
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
+				}
+				if s.hub.suppressingBroadcast() {
+					s.hub.EndReplay()
 				}
 				s.readyMu.Lock()
 				s.replayTarget.Store(0)
@@ -404,6 +418,9 @@ func (s *Service) Replay(ctx context.Context) error {
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
+	}
+	if s.hub.suppressingBroadcast() {
+		s.hub.EndReplay()
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
@@ -1069,11 +1086,11 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	if !s.bound.Load() || s.replayTarget.Load() != target || s.replayGen.Load() != gen {
 		return
 	}
-	s.replayTarget.Store(0)
-	s.ready.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	}
+	s.replayTarget.Store(0)
+	s.ready.Store(true)
 }
 
 // retryFinishLateReplayCatchup retries clearing the incomplete marker

@@ -300,7 +300,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	authEnabled := h.authEnabled.Load()
 	access := h.accessForContextWithAuth(ctx, authEnabled)
 	if authEnabled && access == boardAccessGuest {
-		h.serveGuestIndex(w, r, rev, authEnabled)
+		h.serveGuestIndex(w, r, rev, authEnabled, rebuildGenBefore)
 		return
 	}
 
@@ -335,7 +335,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64, authEnabled bool) {
+func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64, authEnabled bool, rebuildGenBefore uint64) {
 	ctx := r.Context()
 	httpencode.Vary(w.Header(), "Cookie")
 	httpencode.VaryAcceptEncoding(w.Header())
@@ -399,6 +399,11 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	if err != nil {
 		h.log.ErrorContext(ctx, "render guest board page", slog.Any("error", err))
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		return
+	}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -1214,7 +1219,9 @@ func (h *Handlers) respondValidationError(
 		return
 	}
 	rev := h.service.Broadcaster().Revision()
-	rendered, err := h.renderBoardForRevision(r.Context(), rev, h.accessForContext(r.Context()))
+	authEnabled := h.authEnabled.Load()
+	access := h.accessForContextWithAuth(r.Context(), authEnabled)
+	rendered, err := h.renderBoardForRevision(r.Context(), rev, access)
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
@@ -1224,11 +1231,14 @@ func (h *Handlers) respondValidationError(
 		return
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered:   &rendered,
-		actor:      actor,
-		formTitle:  strings.ToValidUTF8(title, "\uFFFD"),
-		titleError: msg,
-		status:     http.StatusUnprocessableEntity,
+		rendered:    &rendered,
+		actor:       actor,
+		formTitle:   strings.ToValidUTF8(title, "\uFFFD"),
+		titleError:  msg,
+		status:      http.StatusUnprocessableEntity,
+		hasAuthSnap: true,
+		authEnabled: authEnabled,
+		access:      access,
 	})
 }
 
