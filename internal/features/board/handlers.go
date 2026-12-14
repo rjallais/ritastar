@@ -1097,13 +1097,16 @@ func mergeStreamContext(sd *streamDeadline, reqCtx context.Context, writeGrace t
 	if ctx == nil {
 		return reqCtx, func() {}
 	}
+	var cleanupOnce sync.Once
 	return ctx, func() {
-		for i, stop := range stops {
-			if !stop() {
-				<-dones[i]
+		cleanupOnce.Do(func() {
+			for i, stop := range stops {
+				if !stop() {
+					<-dones[i]
+				}
 			}
-		}
-		cancel()
+			cancel()
+		})
 	}
 }
 

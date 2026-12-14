@@ -555,6 +555,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		id = clientID
 		idempotent = true
 	}
+	sourceBefore := s.streamCreatedNS.Load()
 	seq, synced, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
@@ -572,7 +573,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			}
 			if agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
-				return id, s.waitSynced(ctx, waitSeq), nil
+				return id, s.waitSynced(ctx, waitSeq, sourceBefore), nil
 			}
 			return "", false, ErrItemAlreadyExists
 		}
@@ -866,11 +867,10 @@ func (s *Service) waitResetBarrier(ctx context.Context) bool {
 	}
 }
 
-func (s *Service) waitSynced(ctx context.Context, targetSeq uint64) bool {
+func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore int64) bool {
 	if targetSeq == 0 {
 		return true
 	}
-	sourceBefore := s.streamCreatedNS.Load()
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	for {
@@ -915,6 +915,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 
 	var lastErr error
 	for range maxDecideTries {
+		sourceBefore := s.streamCreatedNS.Load()
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
 		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
 		if err != nil {
@@ -933,7 +934,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 		if err == nil {
 			synced := true
 			if len(emitted) > 0 && seq > 0 {
-				synced = s.waitSynced(ctx, seq)
+				synced = s.waitSynced(ctx, seq, sourceBefore)
 			}
 			return seq, synced, nil
 		}
@@ -941,7 +942,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
-			synced := s.waitSynced(ctx, evolveSeq)
+			synced := s.waitSynced(ctx, evolveSeq, sourceBefore)
 			return evolveSeq, synced, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
