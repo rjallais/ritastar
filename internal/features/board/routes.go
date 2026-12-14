@@ -33,15 +33,22 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 			opt.RequireAuth = func(next http.Handler) http.Handler {
 				guarded := auth.RequireAuth(next)
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					authEnabled := h.authEnabled.Load()
-					r = r.WithContext(withAdmittedAuthMode(r.Context(), authEnabled))
-					if authEnabled {
+					if h.admittedAuthEnabled(r.Context()) {
 						guarded.ServeHTTP(w, r)
 						return
 					}
 					next.ServeHTTP(w, r)
 				})
 			}
+		}
+		baseRequireAuth := opt.RequireAuth
+		opt.RequireAuth = func(next http.Handler) http.Handler {
+			guarded := baseRequireAuth(next)
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				authEnabled := h.authEnabled.Load()
+				r = r.WithContext(withAdmittedAuthMode(r.Context(), authEnabled))
+				guarded.ServeHTTP(w, r)
+			})
 		}
 		if opt.RequireAdmin == nil {
 			opt.RequireAdmin = func(next http.Handler) http.Handler {

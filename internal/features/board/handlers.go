@@ -444,7 +444,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, sigs.ClientID, true)
+	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
 	_, synced, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
@@ -462,6 +462,9 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
 		http.Error(w, "failed to create item", http.StatusInternalServerError)
 		return
+	}
+	if actorChanged {
+		h.saveActorCookie(w, r, actor)
 	}
 
 	if isDatastar {
@@ -509,7 +512,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
+	actor, _ := h.resolveActor(r, sigs.Actor, "")
 
 	var desired *bool
 	if sigs.Completed != "" {
@@ -578,7 +581,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
+	actor, _ := h.resolveActor(r, sigs.Actor, "")
 	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
@@ -1134,7 +1137,7 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
+	actor, _ := h.resolveActor(r, sigs.Actor, "")
 
 	synced, err := fn(ctx, id, actor)
 	if err != nil {
@@ -1547,47 +1550,41 @@ func (h *Handlers) admittedAuthEnabled(ctx context.Context) bool {
 	return h.authEnabled.Load()
 }
 
-// resolveAndSaveActor resolves the actor name and, when auth is disabled,
-// persists anonymous actor changes in a dedicated cookie so they never touch
-// the SCS session store or race with concurrent theme updates.
-func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string, saveCookie bool) string {
+// resolveActor resolves the event actor name and reports whether the
+// anonymous preference cookie should be updated if the command is accepted.
+func (h *Handlers) resolveActor(r *http.Request, requested, clientID string) (string, bool) {
 	if h.admittedAuthEnabled(r.Context()) {
 		if user := auth.UserFromContext(r.Context()); user != nil {
-			return NormalizeActor(user.DisplayName)
+			return NormalizeActor(user.DisplayName), false
 		}
-		return "anonymous"
+		return "anonymous", false
 	}
 
 	trimmed := strings.TrimSpace(requested)
 	existing := h.savedActor(r)
-	var actor string
-	var changed bool
 	switch {
 	case trimmed != "":
-		actor = NormalizeActor(trimmed)
-		changed = actor != existing
+		actor := NormalizeActor(trimmed)
+		return actor, actor != existing
 	case existing != "":
-		actor = existing
+		return existing, false
 	case clientID != "" && IsValidItemID(clientID):
-		actor = "dev-" + clientID[:min(6, len(clientID))]
-		changed = true
+		return "dev-" + clientID[:min(6, len(clientID))], true
 	default:
-		actor = "dev-" + uuid.New().String()[:6]
-		changed = true
+		return "dev-" + uuid.New().String()[:6], true
 	}
+}
 
-	if saveCookie && changed {
-		http.SetCookie(w, &http.Cookie{
-			Name:     actorCookieName,
-			Value:    url.QueryEscape(actor),
-			Path:     "/",
-			MaxAge:   86400 * 30,
-			HttpOnly: true,
-			SameSite: http.SameSiteLaxMode,
-			Secure:   r.TLS != nil,
-		})
-	}
-	return actor
+func (h *Handlers) saveActorCookie(w http.ResponseWriter, r *http.Request, actor string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     actorCookieName,
+		Value:    url.QueryEscape(actor),
+		Path:     "/",
+		MaxAge:   86400 * 30,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+	})
 }
 
 func validateJSONCompletedField(raw []byte) error {

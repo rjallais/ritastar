@@ -368,13 +368,14 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.readyMu.Unlock()
 				if complete {
 					if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
-						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback", slog.Any("error", clearErr))
+						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
+						s.launchReplayRetry(0, s.replayGen.Load())
 					} else {
 						s.verifiedComplete.Store(true)
 						if s.hub.suppressingBroadcast() {
 							s.hub.EndReplay()
 						} else {
-							s.hub.PublishScopes(s.hub.ProjectedSeq(), DefaultScope)
+							s.hub.NotifyScope(DefaultScope)
 						}
 						s.readyMu.Lock()
 						s.replayTarget.Store(0)
@@ -639,11 +640,10 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if incomplete, err := s.replayIncomplete(ctx); err != nil {
 		return 0, false, fmt.Errorf("read replay incomplete marker: %w", err)
 	} else if incomplete {
+		s.verifiedComplete.Store(false)
 		s.hub.BeginReplay()
 		checkpoint = 0
 		bracketReplay = true
-	} else if !forceReplay {
-		s.verifiedComplete.Store(true)
 	}
 
 	// Provision (but do not bind) the reactor durable before any reset so a
@@ -672,6 +672,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			// The JetStream stream/durable was replaced (or no source identity
 			// was persisted) since this SQLite checkpoint was written; rebuild
 			// from scratch instead of seeding an unverified checkpoint.
+			s.verifiedComplete.Store(false)
 			checkpoint = 0
 			bracketReplay = true
 		}
@@ -679,12 +680,14 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 
 	rebuilt := false
 	if forceReplay || checkpoint == 0 {
+		s.verifiedComplete.Store(false)
 		if err := s.resetReactorCursor(ctx, bracketReplay); err != nil {
 			return 0, false, err
 		}
 		checkpoint = 0
 		rebuilt = true
 	} else {
+		s.verifiedComplete.Store(true)
 		s.hub.Seed(checkpoint)
 	}
 

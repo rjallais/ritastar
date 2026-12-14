@@ -444,6 +444,26 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	}
 }
 
+// NotifyScope wakes waiters on scope without advancing the projected sequence
+// or incrementing publish/replay counters (used when reads reopen after a
+// non-destructive fallback).
+func (b *Broadcaster) NotifyScope(scope string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.suppressBroadcast {
+		return
+	}
+	if scope == "" {
+		scope = DefaultScope
+	}
+	s, ok := b.scopes[scope]
+	if !ok {
+		return
+	}
+	b.gen++
+	b.releaseScopeLocked(s, s.seq, b.gen, time.Now())
+}
+
 // Reset notifies waiters after the read model was cleared back to sequence 0.
 func (b *Broadcaster) Reset() {
 	b.mu.Lock()
