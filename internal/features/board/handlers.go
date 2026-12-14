@@ -326,12 +326,13 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 
 	actor := h.actorForDisplay(r, authEnabled)
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered:    &rendered,
-		actor:       actor,
-		status:      http.StatusOK,
-		hasAuthSnap: true,
-		authEnabled: authEnabled,
-		access:      access,
+		rendered:      &rendered,
+		actor:         actor,
+		hasSavedActor: h.savedActor(r) != "",
+		status:        http.StatusOK,
+		hasAuthSnap:   true,
+		authEnabled:   authEnabled,
+		access:        access,
 	})
 }
 
@@ -857,6 +858,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				} else if rebuildingAfter {
 					// A destructive rebuild started while we were rendering; keep
 					// the last complete board until EndReplay releases the scope.
+					rebuilding = true
 				} else if h.service.Broadcaster().Revision() != rev && revRetries < 3 {
 					revRetries++
 					continue
@@ -1245,14 +1247,15 @@ func (h *Handlers) respondValidationError(
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered:    &rendered,
-		actor:       displayActor,
-		formTitle:   strings.ToValidUTF8(title, "\uFFFD"),
-		titleError:  msg,
-		status:      http.StatusUnprocessableEntity,
-		hasAuthSnap: true,
-		authEnabled: authEnabled,
-		access:      access,
+		rendered:      &rendered,
+		actor:         displayActor,
+		hasSavedActor: h.savedActor(r) != "",
+		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		titleError:    msg,
+		status:        http.StatusUnprocessableEntity,
+		hasAuthSnap:   true,
+		authEnabled:   authEnabled,
+		access:        access,
 	})
 }
 
@@ -1306,23 +1309,25 @@ func (h *Handlers) respondRenameValidationError(
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		snap:         snap,
-		actor:        displayActor,
-		renameItemID: itemID,
-		renameTitle:  strings.ToValidUTF8(title, "\uFFFD"),
-		renameError:  msg,
-		status:       http.StatusUnprocessableEntity,
-		hasAuthSnap:  true,
-		authEnabled:  authEnabled,
-		access:       access,
+		snap:          snap,
+		actor:         displayActor,
+		hasSavedActor: h.savedActor(r) != "",
+		renameItemID:  itemID,
+		renameTitle:   strings.ToValidUTF8(title, "\uFFFD"),
+		renameError:   msg,
+		status:        http.StatusUnprocessableEntity,
+		hasAuthSnap:   true,
+		authEnabled:   authEnabled,
+		access:        access,
 	})
 }
 
 type indexRenderOpts struct {
-	snap         Snapshot
-	rendered     *renderedBoard
-	actor        string
-	formTitle    string
+	snap          Snapshot
+	rendered      *renderedBoard
+	actor         string
+	hasSavedActor bool
+	formTitle     string
 	titleError   string
 	renameItemID string
 	renameTitle  string
@@ -1387,9 +1392,10 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		BoardHTML:   boardHTML,
 		BoardDigest: boardDigest,
 		AuthEnabled: authEnabled,
-		CanMutate:   access >= boardAccessMember,
-		Actor:       opts.actor,
-		FormTitle:   opts.formTitle,
+		CanMutate:     access >= boardAccessMember,
+		Actor:         opts.actor,
+		HasSavedActor: opts.hasSavedActor,
+		FormTitle:     opts.formTitle,
 		TitleError:  opts.titleError,
 	}
 }

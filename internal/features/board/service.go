@@ -270,6 +270,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
 				}
+				s.verifiedComplete.Store(true)
 				if s.hub.suppressingBroadcast() {
 					s.hub.EndReplay()
 				}
@@ -285,6 +286,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if err := s.clearReplayIncomplete(ctx); err != nil {
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
+	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	}
@@ -336,6 +338,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.readyMu.Unlock()
 
 	if s.reactor != nil {
+		s.stoppedDuringReplay.Store(true)
+		s.activeReactor.Store(nil)
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.reactor.Unbind(unbindCtx)
 		cancel()
@@ -343,8 +347,6 @@ func (s *Service) Replay(ctx context.Context) error {
 			return fmt.Errorf("unbind reactor for replay: %w", err)
 		}
 		s.reactor = nil
-		s.activeReactor.Store(nil)
-		s.stoppedDuringReplay.Store(true)
 	}
 
 	// Same reopen contract as Start: a Replay after Close must publish again.
@@ -356,7 +358,18 @@ func (s *Service) Replay(ctx context.Context) error {
 			// Pre-clear failure: attempt to restore the incumbent projector
 			// so the board does not remain stopped if SQLite/JetStream is
 			// still healthy.
-			_, _, _ = s.startLocked(ctx, false)
+			if fbPending, _, fbErr := s.startLocked(ctx, false); fbErr == nil {
+				s.readyMu.Lock()
+				s.bound.Store(true)
+				if fbPending == 0 || s.hub.Replayed() >= fbPending {
+					s.verifiedComplete.Store(true)
+					s.replayTarget.Store(0)
+					s.ready.Store(true)
+				} else {
+					s.replayTarget.Store(fbPending)
+				}
+				s.readyMu.Unlock()
+			}
 		}
 		return err
 	}
@@ -386,6 +399,7 @@ func (s *Service) Replay(ctx context.Context) error {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
 				}
+				s.verifiedComplete.Store(true)
 				if s.hub.suppressingBroadcast() {
 					s.hub.EndReplay()
 				}
@@ -401,6 +415,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := s.clearReplayIncomplete(ctx); err != nil {
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
+	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	}
@@ -1116,10 +1131,10 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	if !s.bound.Load() || s.replayTarget.Load() != target || s.replayGen.Load() != gen {
 		return
 	}
+	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	}
-	s.verifiedComplete.Store(true)
 	s.replayTarget.Store(0)
 	s.ready.Store(true)
 }

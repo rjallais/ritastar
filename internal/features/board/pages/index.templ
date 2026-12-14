@@ -36,8 +36,9 @@ type IndexProps struct {
 	BoardDigest string
 	AuthEnabled bool
 	CanMutate   bool
-	Actor       string
-	FormTitle   string
+	Actor         string
+	HasSavedActor bool
+	FormTitle     string
 	TitleError  string
 }
 
@@ -231,7 +232,7 @@ templ Index(props IndexProps) {
 											autocomplete="nickname"
 										/>
 									</span>
-									if props.Actor == "" || props.Actor == "anonymous" {
+									if !props.HasSavedActor {
 										<span class="ui-end-text">Recorded as the event actor on JetStream events; without Datastar, item actions use a generated actor until Append Item saves a name.</span>
 									} else {
 										<span class="ui-end-text">Recorded as the event actor on JetStream events; without Datastar, item actions use the saved actor ({ props.Actor }) until Append Item submits a new name.</span>

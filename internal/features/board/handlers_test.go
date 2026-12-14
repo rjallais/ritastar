@@ -332,9 +332,10 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 
 	var buf bytes.Buffer
 	props := pages.IndexProps{
-		CanMutate:   true,
-		AuthEnabled: false,
-		Actor:       "alice",
+		CanMutate:     true,
+		AuthEnabled:   false,
+		Actor:         "alice",
+		HasSavedActor: true,
 		Board: pages.BoardView{
 			CanMutate: true,
 			Items: []*zz.ItemModel{
