@@ -33,7 +33,9 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 			opt.RequireAuth = func(next http.Handler) http.Handler {
 				guarded := auth.RequireAuth(next)
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if h.authEnabled.Load() {
+					authEnabled := h.authEnabled.Load()
+					r = r.WithContext(withAdmittedAuthMode(r.Context(), authEnabled))
+					if authEnabled {
 						guarded.ServeHTTP(w, r)
 						return
 					}

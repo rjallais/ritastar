@@ -309,7 +309,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if s.bound.Load() && s.replayTarget.Load() > 0 && s.reactor != nil {
+	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
 		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
 			return ErrReplayPending
 		}
@@ -361,14 +361,27 @@ func (s *Service) Replay(ctx context.Context) error {
 			if fbPending, _, fbErr := s.startLocked(ctx, false); fbErr == nil {
 				s.readyMu.Lock()
 				s.bound.Store(true)
-				if fbPending == 0 || s.hub.Replayed() >= fbPending {
-					s.verifiedComplete.Store(true)
-					s.replayTarget.Store(0)
-					s.ready.Store(true)
-				} else {
+				complete := fbPending == 0 || s.hub.Replayed() >= fbPending
+				if !complete {
 					s.replayTarget.Store(fbPending)
 				}
 				s.readyMu.Unlock()
+				if complete {
+					if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback", slog.Any("error", clearErr))
+					} else {
+						s.verifiedComplete.Store(true)
+						if s.hub.suppressingBroadcast() {
+							s.hub.EndReplay()
+						} else {
+							s.hub.PublishScopes(s.hub.ProjectedSeq(), DefaultScope)
+						}
+						s.readyMu.Lock()
+						s.replayTarget.Store(0)
+						s.ready.Store(true)
+						s.readyMu.Unlock()
+					}
+				}
 			}
 		}
 		return err

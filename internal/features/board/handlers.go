@@ -1534,11 +1534,24 @@ func (h *Handlers) actorForDisplay(r *http.Request, authEnabled bool) string {
 	return "anonymous"
 }
 
+type authModeCtxKey struct{}
+
+func withAdmittedAuthMode(ctx context.Context, authEnabled bool) context.Context {
+	return context.WithValue(ctx, authModeCtxKey{}, authEnabled)
+}
+
+func (h *Handlers) admittedAuthEnabled(ctx context.Context) bool {
+	if v, ok := ctx.Value(authModeCtxKey{}).(bool); ok {
+		return v
+	}
+	return h.authEnabled.Load()
+}
+
 // resolveAndSaveActor resolves the actor name and, when auth is disabled,
 // persists anonymous actor changes in a dedicated cookie so they never touch
 // the SCS session store or race with concurrent theme updates.
 func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string, saveCookie bool) string {
-	if h.authEnabled.Load() {
+	if h.admittedAuthEnabled(r.Context()) {
 		if user := auth.UserFromContext(r.Context()); user != nil {
 			return NormalizeActor(user.DisplayName)
 		}
