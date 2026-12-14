@@ -654,7 +654,11 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 	}
 
-	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx)
+	expectedCreatedNS := preflightCreatedNS
+	if rebuilt {
+		expectedCreatedNS = 0
+	}
+	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS)
 	if err != nil {
 		return 0, false, err
 	}
@@ -674,7 +678,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			checkpoint = 0
 			rebuilt = true
 			var finalCreatedNS int64
-			reactor, pending, finalCreatedNS, replayedBeforeBind, err = s.createAndBindReactor(ctx)
+			reactor, pending, finalCreatedNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
 			if err != nil {
 				return 0, false, err
 			}
@@ -731,7 +735,7 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, int64, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
@@ -761,7 +765,8 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			createdNS = info.Created.UnixNano()
 		}
 		replayedBeforeBind := s.hub.Replayed()
-		if createdNS != 0 {
+		matchesExpected := expectedCreatedNS == 0 || createdNS == expectedCreatedNS
+		if createdNS != 0 && matchesExpected {
 			s.streamCreatedNS.Store(createdNS)
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
@@ -769,8 +774,10 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			continue
 		}
 		s.reactor = reactor
-		rCopy := reactor
-		s.activeReactor.Store(&rCopy)
+		if matchesExpected {
+			rCopy := reactor
+			s.activeReactor.Store(&rCopy)
+		}
 		s.stoppedDuringReplay.Store(false)
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {

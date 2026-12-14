@@ -474,7 +474,6 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			"clientId":    "",
 			"_error":      "",
 			"_boardError": "",
-			"actor":       actor,
 		}
 		if !synced {
 			patch["_boardError"] = "Item saved; board update may appear shortly."
@@ -620,7 +619,6 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			"_boardError": "",
-			"actor":       actor,
 		}
 		if !synced {
 			patch["_boardError"] = "Rename saved; board update may appear shortly."
@@ -1275,7 +1273,6 @@ func (h *Handlers) respondRenameValidationError(
 			// active editor nor disturbs another item's stored error.
 			"_renameErrors": map[string]string{itemID: msg},
 			"_renameAcked":  map[string]bool{itemID: true},
-			"actor":         actor,
 		})
 		return
 	}
@@ -1550,11 +1547,11 @@ func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, r
 	case trimmed != "":
 		actor = NormalizeActor(trimmed)
 		changed = actor != existing
-	case clientID != "" && IsValidItemID(clientID):
-		actor = "dev-" + clientID[:min(6, len(clientID))]
-		changed = actor != existing
 	case existing != "":
 		actor = existing
+	case clientID != "" && IsValidItemID(clientID):
+		actor = "dev-" + clientID[:min(6, len(clientID))]
+		changed = true
 	default:
 		actor = "dev-" + uuid.New().String()[:6]
 		changed = true

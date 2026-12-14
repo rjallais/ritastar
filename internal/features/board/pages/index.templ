@@ -42,9 +42,9 @@ type IndexProps struct {
 }
 
 type formSignals struct {
-	Title         string `json:"title"`
-	ClientID      string `json:"clientId"`
-	Actor         string `json:"actor"`
+	Title         *string `json:"title,omitempty"`
+	ClientID      string  `json:"clientId"`
+	Actor         *string `json:"actor,omitempty"`
 	Error         string `json:"_error"`
 	BoardError    string `json:"_boardError"`
 	StatusNotice  string `json:"_statusNotice"`
@@ -68,19 +68,26 @@ func initialSignalsJSON(props IndexProps) string {
 	if props.Board.RenameItemID != "" && props.Board.RenameError != "" {
 		renameErrors[props.Board.RenameItemID] = strings.ToValidUTF8(props.Board.RenameError, "\uFFFD")
 	}
-	raw, err := json.Marshal(formSignals{
-		Title:            strings.ToValidUTF8(props.FormTitle, "\uFFFD"),
-		Actor:            strings.ToValidUTF8(props.Actor, "\uFFFD"),
-		Error:            strings.ToValidUTF8(props.TitleError, "\uFFFD"),
-		EditingID:        props.Board.RenameItemID,
-		RenameErrors:     renameErrors,
-		PendingRenameIDs: []string{},
-		RenameAcked:      map[string]bool{},
+	sigs := formSignals{
+		Error:             strings.ToValidUTF8(props.TitleError, "\uFFFD"),
+		EditingID:         props.Board.RenameItemID,
+		RenameErrors:      renameErrors,
+		PendingRenameIDs:  []string{},
+		RenameAcked:       map[string]bool{},
 		RenameSaved:       map[string]any{},
 		DeleteAcked:       map[string]bool{},
 		AcceptedDeleteIDs: []string{},
 		StreamState:       "connecting",
-	})
+	}
+	if !props.CanMutate {
+		t := strings.ToValidUTF8(props.FormTitle, "\uFFFD")
+		sigs.Title = &t
+	}
+	if !props.CanMutate || props.AuthEnabled {
+		a := strings.ToValidUTF8(props.Actor, "\uFFFD")
+		sigs.Actor = &a
+	}
+	raw, err := json.Marshal(sigs)
 	if err != nil {
 		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_renameSaved":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_deleteAcked":{},"_acceptedDeleteIds":[],"_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false}`
 	}
