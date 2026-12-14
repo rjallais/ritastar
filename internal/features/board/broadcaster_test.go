@@ -13,63 +13,73 @@ import (
 func TestBroadcasterReplayCoalescing(t *testing.T) {
 	t.Parallel()
 
-	b := board.NewBroadcaster(3)
-	_, genBefore := b.State()
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(3)
+		_, genBefore := b.State()
 
-	wokeEarly := make(chan struct{}, 1)
-	waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancelWait()
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancelWait()
 
-	finalCh := make(chan struct {
-		seq uint64
-		gen uint64
-		err error
-	}, 1)
-	go func() {
-		seq, gen, err := b.WaitAfterGen(waitCtx, genBefore)
-		finalCh <- struct {
+		finalCh := make(chan struct {
 			seq uint64
 			gen uint64
 			err error
-		}{seq: seq, gen: gen, err: err}
-	}()
+		}, 1)
+		go func() {
+			seq, gen, err := b.WaitAfterGen(waitCtx, genBefore)
+			finalCh <- struct {
+				seq uint64
+				gen uint64
+				err error
+			}{seq: seq, gen: gen, err: err}
+		}()
 
-	// Give WaitAfterGen a moment to enter select.
-	time.Sleep(15 * time.Millisecond)
+		replayedCh := make(chan error, 1)
+		replayedCtx, cancelReplayed := context.WithTimeout(t.Context(), time.Second)
+		defer cancelReplayed()
+		go func() {
+			replayedCh <- b.WaitReplayed(replayedCtx, 2)
+		}()
 
-	b.BeginReplay()
-	b.Publish(1)
-	b.Publish(2)
+		// Ensure both waiters are blocked before publishing replay progress.
+		synctest.Wait()
 
-	// WaitReplayed must still wake on projected events while SSE broadcasts are muted.
-	replayedCtx, cancelReplayed := context.WithTimeout(t.Context(), time.Second)
-	defer cancelReplayed()
-	if err := b.WaitReplayed(replayedCtx, 2); err != nil {
-		t.Fatalf("WaitReplayed: %v", err)
-	}
+		b.BeginReplay()
+		b.Publish(1)
+		b.Publish(2)
+		synctest.Wait()
 
-	select {
-	case res := <-finalCh:
-		wokeEarly <- struct{}{}
-		t.Fatalf("WaitAfterGen woke prematurely during replay: %+v", res)
-	case <-time.After(30 * time.Millisecond):
-	}
-	_ = wokeEarly
-
-	b.Publish(3)
-	b.EndReplay()
-
-	select {
-	case res := <-finalCh:
-		if res.err != nil {
-			t.Fatalf("WaitAfterGen error after EndReplay: %v", res.err)
+		select {
+		case err := <-replayedCh:
+			if err != nil {
+				t.Fatalf("WaitReplayed: %v", err)
+			}
+		default:
+			t.Fatal("WaitReplayed did not complete after replay progress")
 		}
-		if res.seq != 3 || res.gen != genBefore+1 {
-			t.Fatalf("WaitAfterGen = (seq=%d, gen=%d), want (3, %d)", res.seq, res.gen, genBefore+1)
+
+		select {
+		case res := <-finalCh:
+			t.Fatalf("WaitAfterGen woke prematurely during replay: %+v", res)
+		default:
 		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for WaitAfterGen after EndReplay")
-	}
+
+		b.Publish(3)
+		b.EndReplay()
+		synctest.Wait()
+
+		select {
+		case res := <-finalCh:
+			if res.err != nil {
+				t.Fatalf("WaitAfterGen error after EndReplay: %v", res.err)
+			}
+			if res.seq != 3 || res.gen != genBefore+1 {
+				t.Fatalf("WaitAfterGen = (seq=%d, gen=%d), want (3, %d)", res.seq, res.gen, genBefore+1)
+			}
+		default:
+			t.Fatal("WaitAfterGen did not wake after EndReplay")
+		}
+	})
 }
 
 func TestBroadcasterScopedInvalidation(t *testing.T) {

@@ -200,12 +200,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// bracketed like a forced replay so live streams do not observe the
 	// cleared/partial projection mid-rebuild; EndReplay releases them
 	// once, at catch-up.
-	markerIncomplete, err := s.replayIncomplete(ctx)
-	if err != nil {
-		return fmt.Errorf("read replay incomplete marker: %w", err)
-	}
 	s.hub.Reopen()
-	bracketReplay := forceReplay || markerIncomplete
 	releaseReplay := true
 	defer func() {
 		if releaseReplay && s.hub.suppressingBroadcast() {
@@ -223,7 +218,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, _, err := s.startLocked(ctx, forceReplay, bracketReplay)
+	pending, _, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
 		if s.hub.suppressingBroadcast() {
 			// Clear already committed and wrote the incomplete marker; keep
@@ -343,7 +338,7 @@ func (s *Service) Replay(ctx context.Context) error {
 		}
 	}()
 
-	pending, _, err := s.startLocked(ctx, true, true)
+	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
 		if s.hub.suppressingBroadcast() {
 			// Clear already committed and wrote the incomplete marker; keep
@@ -578,7 +573,8 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error
 // second result reports whether the projection was destructively rebuilt
 // (cursor reset), in which case callers must not apply a preserved
 // absolute replay target from the pre-rebuild counter baseline.
-func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bool) (uint64, bool, error) {
+func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
+	bracketReplay := forceReplay
 	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {

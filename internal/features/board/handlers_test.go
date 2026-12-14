@@ -278,6 +278,25 @@ readyForAuthFlip:
 	if !strings.Contains(rec3.Body.String(), `"_accessMismatch":true`) {
 		t.Fatalf("expected _accessMismatch:true when SSR auth mode changed for same admin user, got:\n%s", rec3.Body.String())
 	}
+
+	// Control request: matching auth=1 for the same admin user must report
+	// _accessMismatch:false and remain open until canceled.
+	req4Ctx, cancelReq4 := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancelReq4()
+	req4, err := http.NewRequestWithContext(req4Ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=admin-1&auth=1", nil)
+	if err != nil {
+		t.Fatalf("NewRequest matching auth-mode control: %v", err)
+	}
+	req4 = req4.WithContext(auth.WithUser(req4.Context(), &auth.User{
+		ID:          "admin-1",
+		DisplayName: "Admin",
+		Role:        auth.RoleAdmin,
+	}))
+	rec4 := httptest.NewRecorder()
+	h.Stream(rec4, req4)
+	if !strings.Contains(rec4.Body.String(), `"_accessMismatch":false`) {
+		t.Fatalf("expected _accessMismatch:false when SSR auth mode matches for same admin user, got:\n%s", rec4.Body.String())
+	}
 }
 
 func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
