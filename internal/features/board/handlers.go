@@ -1224,6 +1224,10 @@ func (h *Handlers) respondValidationError(
 	rev := h.service.Broadcaster().Revision()
 	authEnabled := h.authEnabled.Load()
 	access := h.accessForContextWithAuth(r.Context(), authEnabled)
+	if access == boardAccessGuest {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
 	rendered, err := h.renderBoardForRevision(r.Context(), rev, access)
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
@@ -1272,6 +1276,12 @@ func (h *Handlers) respondRenameValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
+	authEnabled := h.authEnabled.Load()
+	access := h.accessForContextWithAuth(r.Context(), authEnabled)
+	if access == boardAccessGuest {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
 	snap, err := h.service.Snapshot(r.Context())
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
@@ -1292,6 +1302,9 @@ func (h *Handlers) respondRenameValidationError(
 		renameTitle:  strings.ToValidUTF8(title, "\uFFFD"),
 		renameError:  msg,
 		status:       http.StatusUnprocessableEntity,
+		hasAuthSnap:  true,
+		authEnabled:  authEnabled,
+		access:       access,
 	})
 }
 

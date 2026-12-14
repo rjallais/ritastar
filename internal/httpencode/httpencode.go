@@ -252,9 +252,10 @@ type EncoderOptions struct {
 
 // Encoders provides bounded, concurrency-safe Brotli, Zstandard, and Gzip encoding.
 type Encoders struct {
-	br   chan *brotli.Writer
-	zstd *zstd.Encoder
-	gzip chan *gzip.Writer
+	br      chan *brotli.Writer
+	zstd    *zstd.Encoder
+	zstdSem chan struct{}
+	gzip    chan *gzip.Writer
 }
 
 // NewEncoders constructs pooled encoders with bounded concurrency.
@@ -319,9 +320,10 @@ func NewEncoders(opts EncoderOptions) (*Encoders, error) {
 	}
 
 	return &Encoders{
-		br:   writers,
-		zstd: z,
-		gzip: gzWriters,
+		br:      writers,
+		zstd:    z,
+		zstdSem: make(chan struct{}, parallel),
+		gzip:    gzWriters,
 	}, nil
 }
 
@@ -343,6 +345,12 @@ func (e *Encoders) encode(ctx context.Context, coding string, raw []byte) ([]byt
 	case "identity", "":
 		return raw, nil
 	case "zstd":
+		select {
+		case e.zstdSem <- struct{}{}:
+			defer func() { <-e.zstdSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		return e.zstd.EncodeAll(raw, nil), nil
 	case "br":
 		return e.encodeBrotli(ctx, raw, 0)
@@ -355,10 +363,10 @@ func (e *Encoders) encode(ctx context.Context, coding string, raw []byte) ([]byt
 
 // EncodeHTML compresses HTML with an early decodable frame so the browser can parse and paint
 // above-the-fold content (inline CSS + main heading) before the full document finishes arriving.
-// Writer-pool acquisition observes ctx: if ctx expires while every pooled
-// Brotli/gzip writer is in use, EncodeHTML returns ctx.Err() instead of
-// waiting past the caller's deadline (the zstd path allocates per call and
-// never waits on the pool).
+// Pool/permit acquisition observes ctx: if ctx expires while every Brotli,
+// gzip, or Zstandard worker slot is in use, EncodeHTML returns ctx.Err()
+// instead of waiting past the caller's deadline (compression already in
+// progress is not interrupted).
 func (e *Encoders) EncodeHTML(ctx context.Context, coding string, raw, flushMarker []byte, firstFrame int) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -385,6 +393,12 @@ func (e *Encoders) EncodeHTML(ctx context.Context, coding string, raw, flushMark
 			}
 		}
 		if len(raw) > splitAt {
+			select {
+			case e.zstdSem <- struct{}{}:
+				defer func() { <-e.zstdSem }()
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			first := e.zstd.EncodeAll(raw[:splitAt], nil)
 			return e.zstd.EncodeAll(raw[splitAt:], first), nil
 		}

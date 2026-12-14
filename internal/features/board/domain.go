@@ -115,6 +115,9 @@ func IsValidItemID(id string) bool {
 	if id == "" || len(id) > 64 {
 		return false
 	}
+	if id == "__proto__" || id == "constructor" || id == "prototype" {
+		return false
+	}
 	for i := range len(id) {
 		c := id[i]
 		if c == '-' || c == '_' ||
