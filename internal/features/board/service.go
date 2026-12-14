@@ -76,8 +76,9 @@ type Service struct {
 	log          *slog.Logger
 	hub          *Broadcaster
 	readyMu      sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
-	ready        atomic.Bool
-	bound        atomic.Bool
+	ready               atomic.Bool
+	bound               atomic.Bool
+	stoppedDuringReplay atomic.Bool
 	replayTarget atomic.Uint64
 	// replayGen identifies the current rebuild lifecycle: every
 	// destructive rebuild claims a fresh generation in
@@ -209,12 +210,6 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// cleared/partial projection mid-rebuild; EndReplay releases them
 	// once, at catch-up.
 	s.hub.Reopen()
-	releaseReplay := true
-	defer func() {
-		if releaseReplay && s.hub.suppressingBroadcast() {
-			s.hub.EndReplay()
-		}
-	}()
 	// waitTarget is an absolute replayed-counter value (sampled pre-bind
 	// inside startLocked plus the consumer backlog), so a normal restart
 	// waits for its backlog to be applied before reporting ready. The
@@ -228,11 +223,6 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// does not apply there.
 	pending, _, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
-		if s.hub.suppressingBroadcast() {
-			// Clear already committed and wrote the incomplete marker; keep
-			// live patches suppressed until a later replay completes.
-			releaseReplay = false
-		}
 		return err
 	}
 	waitTarget := pending
@@ -285,9 +275,6 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.ready.Store(true)
 				s.readyMu.Unlock()
 				return nil
-			}
-			if s.hub.suppressingBroadcast() {
-				releaseReplay = false
 			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
@@ -353,27 +340,14 @@ func (s *Service) Replay(ctx context.Context) error {
 			return fmt.Errorf("unbind reactor for replay: %w", err)
 		}
 		s.reactor = nil
+		s.stoppedDuringReplay.Store(true)
 	}
 
 	// Same reopen contract as Start: a Replay after Close must publish again.
-	// Defer EndReplay only if the SQLite clear actually commits and enters
-	// BeginReplay; a pre-clear failure keeps the existing checkpoint and
-	// broadcaster sequence intact.
 	s.hub.Reopen()
-	releaseReplay := true
-	defer func() {
-		if releaseReplay && s.hub.suppressingBroadcast() {
-			s.hub.EndReplay()
-		}
-	}()
 
 	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
-		if s.hub.suppressingBroadcast() {
-			// Clear already committed and wrote the incomplete marker; keep
-			// live patches suppressed until a later replay completes.
-			releaseReplay = false
-		}
 		return err
 	}
 	if pending > 0 {
@@ -410,9 +384,6 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.ready.Store(true)
 				s.readyMu.Unlock()
 				return nil
-			}
-			if s.hub.suppressingBroadcast() {
-				releaseReplay = false
 			}
 			return fmt.Errorf("%w (%d events): %w", ErrReplayPending, pending, err)
 		}
@@ -788,11 +759,15 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			createdNS = info.Created.UnixNano()
 		}
 		replayedBeforeBind := s.hub.Replayed()
+		if createdNS != 0 {
+			s.streamCreatedNS.Store(createdNS)
+		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
 			continue
 		}
 		s.reactor = reactor
+		s.stoppedDuringReplay.Store(false)
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -827,7 +802,7 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 	if ch != nil {
 		return true, ch
 	}
-	return s.hub.suppressingBroadcast(), nil
+	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load(), nil
 }
 
 func (s *Service) rebuildGeneration() uint64 {

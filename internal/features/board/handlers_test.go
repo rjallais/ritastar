@@ -159,7 +159,9 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	srv := httptest.NewServer(r)
 	defer srv.Close()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=&auth=0", nil)
+	reqCtx, cancelReq := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=&auth=0", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
