@@ -290,6 +290,7 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 // Index renders the initial SSR board page from the SQLite read model.
 func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
@@ -311,12 +312,10 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
 		return
 	}
-	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
-		if rebuilding {
-			w.Header().Set("Retry-After", "2")
-			http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
-			return
-		}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
+		return
 	}
 
 	cacheDesc := "miss"
@@ -368,11 +367,13 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 			return renderedGuestPage{}, err
 		}
 		props := h.buildIndexProps(readCtx, indexRenderOpts{
-			rendered: &rendered,
-			actor:    "anonymous",
-			status:   http.StatusOK,
+			rendered:    &rendered,
+			actor:       "anonymous",
+			status:      http.StatusOK,
+			hasAuthSnap: true,
+			authEnabled: key.authEnabled,
+			access:      boardAccessGuest,
 		})
-		props.AuthEnabled = key.authEnabled
 		props.Meta.Theme = key.theme
 
 		buf := httpencode.AcquireBuffer()
@@ -477,7 +478,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !synced {
+	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 		respondFormPending(w, "Item saved, but the board is still updating.")
 		return
 	}
@@ -548,7 +549,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if !synced {
+	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 		respondFormPending(w, "Update saved, but the board is still updating.")
 		return
 	}
@@ -623,7 +624,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !synced {
+	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 		respondFormPending(w, "Rename saved, but the board is still updating.")
 		return
 	}
@@ -1155,7 +1156,7 @@ func (h *Handlers) mutateItem(
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
-	if !synced {
+	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 		respondFormPending(w, "Delete saved, but the board is still updating.")
 		return
 	}
@@ -1509,11 +1510,11 @@ func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, r
 	case trimmed != "":
 		actor = NormalizeActor(trimmed)
 		changed = actor != existing
-	case existing != "":
-		actor = existing
 	case clientID != "" && IsValidItemID(clientID):
 		actor = "dev-" + clientID[:min(6, len(clientID))]
-		changed = true
+		changed = actor != existing
+	case existing != "":
+		actor = existing
 	default:
 		actor = "dev-" + uuid.New().String()[:6]
 		changed = true

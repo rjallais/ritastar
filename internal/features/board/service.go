@@ -387,6 +387,9 @@ func (s *Service) Replay(ctx context.Context) error {
 				s.readyMu.Unlock()
 				return nil
 			}
+			if s.hub.suppressingBroadcast() {
+				releaseReplay = false
+			}
 			return fmt.Errorf("%w (%d events): %w", ErrReplayPending, pending, err)
 		}
 	}
@@ -774,6 +777,9 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			if err != nil {
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
 			} else {
+				if resetErr := s.resetReactorCursor(ctx, true); resetErr != nil {
+					return nil, 0, 0, 0, resetErr
+				}
 				lastErr = fmt.Errorf("reactor %q replaced during bind", ReactorName)
 			}
 			continue
@@ -1056,6 +1062,9 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	}
 	s.replayTarget.Store(0)
 	s.ready.Store(true)
+	if s.hub.suppressingBroadcast() {
+		s.hub.EndReplay()
+	}
 }
 
 // retryFinishLateReplayCatchup retries clearing the incomplete marker
@@ -1076,9 +1085,6 @@ func (s *Service) cancelReplayRetry(disableAdmission bool) {
 	s.replayRetryMu.Unlock()
 	if cancel != nil {
 		cancel()
-	}
-	if s.hub.suppressingBroadcast() {
-		s.hub.EndReplay()
 	}
 }
 
