@@ -62,6 +62,11 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log)
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("svc.Start: %v", err)
 	}
@@ -178,6 +183,11 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log)
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("initial svc.Start: %v", err)
 	}
@@ -325,6 +335,11 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log)
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("svc.Start: %v", err)
 	}
@@ -422,6 +437,11 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log)
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("svc.Start: %v", err)
 	}

@@ -281,7 +281,7 @@ readyForAuthFlip:
 
 	// Control request: matching auth=1 for the same admin user must report
 	// _accessMismatch:false and remain open until canceled.
-	req4Ctx, cancelReq4 := context.WithTimeout(ctx, 200*time.Millisecond)
+	req4Ctx, cancelReq4 := context.WithCancel(ctx)
 	defer cancelReq4()
 	req4, err := http.NewRequestWithContext(req4Ctx, http.MethodGet, srv.URL+"/board/stream?a=admin&u=admin-1&auth=1", nil)
 	if err != nil {
@@ -292,8 +292,34 @@ readyForAuthFlip:
 		DisplayName: "Admin",
 		Role:        auth.RoleAdmin,
 	}))
+	enteredWait4 := make(chan struct{})
+	var waitOnce4 sync.Once
+	onWait4 := func() { waitOnce4.Do(func() { close(enteredWait4) }) }
+	h.onStreamWait.Store(&onWait4)
+	defer h.onStreamWait.Store(nil)
+
 	rec4 := httptest.NewRecorder()
-	h.Stream(rec4, req4)
+	done4 := make(chan struct{})
+	go func() {
+		defer close(done4)
+		h.Stream(rec4, req4)
+	}()
+	select {
+	case <-enteredWait4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for matching-auth stream to enter subscription wait")
+	}
+	select {
+	case <-done4:
+		t.Fatal("matching-auth stream returned prematurely instead of staying open")
+	default:
+	}
+	cancelReq4()
+	select {
+	case <-done4:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for matching-auth stream to return after cancel")
+	}
 	if !strings.Contains(rec4.Body.String(), `"_accessMismatch":false`) {
 		t.Fatalf("expected _accessMismatch:false when SSR auth mode matches for same admin user, got:\n%s", rec4.Body.String())
 	}

@@ -160,8 +160,12 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// so a transient provisioning failure leaves the running projector and
 	// SQLite snapshot intact.
 	if s.reactor != nil {
-		if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+		preflight, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+		if err != nil {
 			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+		}
+		if _, err := preflight.Info(ctx); err != nil {
+			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
 		}
 	}
 
@@ -275,6 +279,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.readyMu.Unlock()
 				return nil
 			}
+			if s.hub.suppressingBroadcast() {
+				releaseReplay = false
+			}
 			return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 		}
 	}
@@ -305,8 +312,12 @@ func (s *Service) Replay(ctx context.Context) error {
 	// so a transient provisioning failure leaves the running projector and
 	// SQLite snapshot intact.
 	if s.reactor != nil {
-		if _, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig()); err != nil {
+		preflight, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+		if err != nil {
 			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+		}
+		if _, err := preflight.Info(ctx); err != nil {
+			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
 		}
 	}
 
@@ -1066,6 +1077,9 @@ func (s *Service) cancelReplayRetry(disableAdmission bool) {
 	if cancel != nil {
 		cancel()
 	}
+	if s.hub.suppressingBroadcast() {
+		s.hub.EndReplay()
+	}
 }
 
 func (s *Service) launchReplayRetry(target, gen uint64) {
@@ -1393,10 +1407,10 @@ func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) er
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
 
-	gen := s.replayGen.Add(1)
 	resetCh := make(chan struct{})
 	s.resetMu.Lock()
 	s.resetDone = resetCh
+	gen := s.replayGen.Add(1)
 	s.resetMu.Unlock()
 	defer func() {
 		s.resetMu.Lock()
