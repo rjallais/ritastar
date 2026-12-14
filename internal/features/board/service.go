@@ -167,6 +167,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		if _, err := preflight.Info(ctx); err != nil {
 			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 
 	// Preserve an outstanding replay target from a timed-out Replay: a
@@ -307,6 +310,9 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if s.bound.Load() && s.replayTarget.Load() > 0 {
+		return ErrReplayPending
+	}
 
 	// Preflight JetStream provisioning before draining an incumbent reactor
 	// so a transient provisioning failure leaves the running projector and
@@ -318,6 +324,9 @@ func (s *Service) Replay(ctx context.Context) error {
 		}
 		if _, err := preflight.Info(ctx); err != nil {
 			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 
@@ -378,7 +387,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			completed := s.hub.Replayed() >= pending
 			s.readyMu.Unlock()
 			if completed {
-				if clearErr := s.clearReplayIncompleteGen(ctx, gen); clearErr != nil {
+				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
 				}
 				s.readyMu.Lock()

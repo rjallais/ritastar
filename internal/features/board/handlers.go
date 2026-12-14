@@ -1208,6 +1208,7 @@ func (h *Handlers) respondValidationError(
 		return
 	}
 
+	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
@@ -1218,7 +1219,7 @@ func (h *Handlers) respondValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1253,17 +1254,17 @@ func (h *Handlers) respondRenameValidationError(
 		return
 	}
 
+	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	rev := h.service.Broadcaster().Revision()
 	snap, err := h.service.Snapshot(r.Context())
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1479,10 +1480,10 @@ func (h *Handlers) savedActor(r *http.Request) string {
 }
 
 func (h *Handlers) actorForDisplay(r *http.Request) string {
-	if user := auth.UserFromContext(r.Context()); user != nil {
-		return NormalizeActor(user.DisplayName)
-	}
 	if h.authEnabled.Load() {
+		if user := auth.UserFromContext(r.Context()); user != nil {
+			return NormalizeActor(user.DisplayName)
+		}
 		return "anonymous"
 	}
 	if existing := h.savedActor(r); existing != "" {
@@ -1495,10 +1496,10 @@ func (h *Handlers) actorForDisplay(r *http.Request) string {
 // persists anonymous actor changes in a dedicated cookie so they never touch
 // the SCS session store or race with concurrent theme updates.
 func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string) string {
-	if user := auth.UserFromContext(r.Context()); user != nil {
-		return NormalizeActor(user.DisplayName)
-	}
 	if h.authEnabled.Load() {
+		if user := auth.UserFromContext(r.Context()); user != nil {
+			return NormalizeActor(user.DisplayName)
+		}
 		return "anonymous"
 	}
 
