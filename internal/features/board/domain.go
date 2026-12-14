@@ -112,7 +112,7 @@ func ParseEntityID(entity string) (string, bool) {
 // being silently mangled by downstream subject/filter encoders, which
 // would look up a different item than the caller asked for.
 func IsValidItemID(id string) bool {
-	if id == "" {
+	if id == "" || len(id) > 64 {
 		return false
 	}
 	for i := range len(id) {

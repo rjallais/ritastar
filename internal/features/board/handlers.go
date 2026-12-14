@@ -437,11 +437,15 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, sigs.ClientID)
 	_, synced, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
+			return
+		}
+		if errors.Is(err, ErrInvalidItemID) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if errors.Is(err, ErrItemAlreadyExists) {
@@ -499,7 +503,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
 
 	var desired *bool
 	if sigs.Completed != "" {
@@ -568,7 +572,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
 	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
@@ -802,6 +806,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, scopeGenBefore := sub.State()
+		rebuildGenBefore := h.service.rebuildGeneration()
 		rebuilding, resetCh := h.service.rebuildState()
 		if resetCh != nil {
 			select {
@@ -843,7 +848,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				rebuildingAfter, resetChAfter := h.service.rebuildState()
-				if resetChAfter != nil {
+				if resetChAfter != nil || h.service.rebuildGeneration() != rebuildGenBefore {
 					continue
 				} else if rebuildingAfter {
 					// A destructive rebuild started while we were rendering; keep
@@ -1115,7 +1120,7 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor)
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
 
 	synced, err := fn(ctx, id, actor)
 	if err != nil {
@@ -1343,7 +1348,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		Board:       view,
 		BoardHTML:   boardHTML,
 		BoardDigest: boardDigest,
-		AuthEnabled: h.authEnabled.Load(),
+		AuthEnabled: authEnabled,
 		CanMutate:   access >= boardAccessMember,
 		Actor:       opts.actor,
 		FormTitle:   opts.formTitle,
@@ -1488,7 +1493,7 @@ func (h *Handlers) actorForDisplay(r *http.Request) string {
 // resolveAndSaveActor resolves the actor name and, when auth is disabled,
 // persists anonymous actor changes in a dedicated cookie so they never touch
 // the SCS session store or race with concurrent theme updates.
-func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested string) string {
+func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string) string {
 	if user := auth.UserFromContext(r.Context()); user != nil {
 		return NormalizeActor(user.DisplayName)
 	}
@@ -1506,6 +1511,9 @@ func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, r
 		changed = actor != existing
 	case existing != "":
 		actor = existing
+	case clientID != "" && IsValidItemID(clientID):
+		actor = "dev-" + clientID[:min(6, len(clientID))]
+		changed = true
 	default:
 		actor = "dev-" + uuid.New().String()[:6]
 		changed = true

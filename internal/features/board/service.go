@@ -512,7 +512,10 @@ func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, 
 func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string) (string, bool, error) {
 	id := uuid.New().String()
 	idempotent := false
-	if clientID != "" && IsValidItemID(clientID) {
+	if clientID != "" {
+		if !IsValidItemID(clientID) {
+			return "", false, ErrInvalidItemID
+		}
 		id = clientID
 		idempotent = true
 	}
@@ -784,6 +787,10 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 		return true, ch
 	}
 	return s.hub.suppressingBroadcast(), nil
+}
+
+func (s *Service) rebuildGeneration() uint64 {
+	return s.replayGen.Load()
 }
 
 func (s *Service) resetBarrierCh() <-chan struct{} {
