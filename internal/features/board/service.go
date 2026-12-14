@@ -194,6 +194,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.readyMu.Unlock()
 
 	if s.reactor != nil {
+		s.stoppedDuringReplay.Store(true)
+		s.activeReactor.Store(nil)
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.reactor.Unbind(unbindCtx)
 		cancel()
