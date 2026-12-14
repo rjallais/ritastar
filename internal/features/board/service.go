@@ -522,7 +522,19 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 	})
 	if err != nil {
 		if idempotent && errors.Is(err, ErrItemAlreadyExists) {
-			return id, s.waitSynced(ctx, seq), nil
+			normTitle, normErr := NormalizeTitle(title)
+			if normErr != nil {
+				return "", false, normErr
+			}
+			normActor := NormalizeActor(actor)
+			agg := &ItemAggregate{ID: id}
+			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
+				return "", false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
+			}
+			if agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
+				return id, s.waitSynced(ctx, seq), nil
+			}
+			return "", false, ErrItemAlreadyExists
 		}
 		return "", false, err
 	}
@@ -627,11 +639,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 		}
 	}
 
-	// Sampled before binding: no deliveries can increment the counter
-	// until createAndBindReactor binds, so this plus the measured backlog
-	// is the exact counter value at which the backlog is applied.
-	replayedBeforeBind := s.hub.Replayed()
-	reactor, pending, createdNS, err := s.createAndBindReactor(ctx)
+	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx)
 	if err != nil {
 		return 0, false, err
 	}
@@ -650,9 +658,8 @@ func (s *Service) startLocked(ctx context.Context, forceReplay, bracketReplay bo
 			}
 			checkpoint = 0
 			rebuilt = true
-			replayedBeforeBind = s.hub.Replayed()
 			var finalCreatedNS int64
-			reactor, pending, finalCreatedNS, err = s.createAndBindReactor(ctx)
+			reactor, pending, finalCreatedNS, replayedBeforeBind, err = s.createAndBindReactor(ctx)
 			if err != nil {
 				return 0, false, err
 			}
@@ -709,13 +716,13 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, int64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return nil, 0, 0, ctx.Err()
+				return nil, 0, 0, 0, ctx.Err()
 			case <-time.After(time.Duration(attempt) * 100 * time.Millisecond):
 			}
 		}
@@ -738,6 +745,7 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			pending = info.NumPending + uint64(max(0, info.NumAckPending))
 			createdNS = info.Created.UnixNano()
 		}
+		replayedBeforeBind := s.hub.Replayed()
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
 			continue
@@ -745,11 +753,11 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 		s.reactor = reactor
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
-			unbindCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			unbindErr := reactor.Unbind(unbindCtx)
 			cancel()
 			if unbindErr != nil {
-				return nil, 0, 0, fmt.Errorf("unbind replaced reactor %q: %w", ReactorName, unbindErr)
+				return nil, 0, 0, 0, fmt.Errorf("unbind replaced reactor %q: %w", ReactorName, unbindErr)
 			}
 			s.reactor = nil
 			if err != nil {
@@ -759,9 +767,9 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			}
 			continue
 		}
-		return reactor, pending, createdNS, nil
+		return reactor, pending, createdNS, replayedBeforeBind, nil
 	}
-	return nil, 0, 0, lastErr
+	return nil, 0, 0, 0, lastErr
 }
 
 // rebuildState atomically reports whether a destructive SQLite clear or replay

@@ -188,7 +188,6 @@ func (b *Broadcaster) Reopen() {
 				delete(b.scopes, scope)
 			}
 		}
-		b.suppressBroadcast = false
 	}
 	b.rev++
 	close(b.projected)

@@ -154,11 +154,13 @@ func NormalizeActor(raw string) string {
 
 // ItemAggregate folds Item events and enforces write-side invariants via Rita.
 type ItemAggregate struct {
-	ID        string
-	Title     string
-	Completed bool
-	Exists    bool
-	Deleted   bool
+	ID           string
+	Title        string
+	CreatedTitle string
+	CreatedBy    string
+	Completed    bool
+	Exists       bool
+	Deleted      bool
 }
 
 // Evolve projects a single domain event into in-memory aggregate state.
@@ -175,6 +177,8 @@ func (a *ItemAggregate) Evolve(_ context.Context, e *rita.Event) error {
 		}
 		a.ID = id
 		a.Title = ev.Title
+		a.CreatedTitle = ev.Title
+		a.CreatedBy = ev.CreatedBy
 		a.Completed = false
 		a.Exists = true
 		a.Deleted = false

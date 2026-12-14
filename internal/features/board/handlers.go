@@ -91,10 +91,11 @@ type renderCacheKey struct {
 }
 
 type guestPageCacheKey struct {
-	rev        uint64
-	theme      string
-	encoding   string
-	cssVersion string
+	rev         uint64
+	theme       string
+	encoding    string
+	cssVersion  string
+	authEnabled bool
 }
 
 // Handlers exposes HTTP and Datastar SSE endpoints for the board feature.
@@ -297,8 +298,9 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	rev := h.service.Broadcaster().Revision()
 	access := h.accessForContext(ctx)
 
-	if h.authEnabled.Load() && access == boardAccessGuest {
-		h.serveGuestIndex(w, r, rev)
+	authEnabled := h.authEnabled.Load()
+	if authEnabled && access == boardAccessGuest {
+		h.serveGuestIndex(w, r, rev, authEnabled)
 		return
 	}
 
@@ -332,7 +334,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64) {
+func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev uint64, authEnabled bool) {
 	ctx := r.Context()
 	httpencode.Vary(w.Header(), "Cookie")
 	httpencode.VaryAcceptEncoding(w.Header())
@@ -350,10 +352,11 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	}
 
 	key := guestPageCacheKey{
-		rev:        rev,
-		theme:      common.ThemeFromSession(ctx, h.session),
-		encoding:   coding,
-		cssVersion: static.AssetVersion("css/app.css"),
+		rev:         rev,
+		theme:       common.ThemeFromSession(ctx, h.session),
+		encoding:    coding,
+		cssVersion:  static.AssetVersion("css/app.css"),
+		authEnabled: authEnabled,
 	}
 
 	started := time.Now()
@@ -367,6 +370,7 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 			actor:    "anonymous",
 			status:   http.StatusOK,
 		})
+		props.AuthEnabled = key.authEnabled
 		props.Meta.Theme = key.theme
 
 		buf := httpencode.AcquireBuffer()
@@ -436,6 +440,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
+			return
+		}
+		if errors.Is(err, ErrItemAlreadyExists) {
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
@@ -1192,9 +1200,17 @@ func (h *Handlers) respondValidationError(
 		return
 	}
 
+	if rebuilding, _ := h.service.rebuildState(); rebuilding {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
 	rev := h.service.Broadcaster().Revision()
 	rendered, err := h.renderBoardForRevision(r.Context(), rev, h.accessForContext(r.Context()))
 	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1229,8 +1245,17 @@ func (h *Handlers) respondRenameValidationError(
 		return
 	}
 
+	if rebuilding, _ := h.service.rebuildState(); rebuilding {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	rev := h.service.Broadcaster().Revision()
 	snap, err := h.service.Snapshot(r.Context())
 	if err != nil {
+		http.Error(w, msg, http.StatusUnprocessableEntity)
+		return
+	}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.Broadcaster().Revision() != rev {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
