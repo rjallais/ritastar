@@ -87,8 +87,9 @@ type Service struct {
 	// completion callbacks from a previous lifecycle (same numeric
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
-	replayGen       atomic.Uint64
-	streamCreatedNS atomic.Int64
+	replayGen           atomic.Uint64
+	streamCreatedNS     atomic.Int64
+	activeReactor       atomic.Pointer[rita.Reactor]
 	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
 	// track the marker-clear retry worker: ownership is per-generation
 	// (active distinguishes "no worker" from "worker for generation 0"),
@@ -542,7 +543,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
 				return "", false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
-			if agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
+			if !agg.Deleted && agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
 				return id, s.waitSynced(ctx, waitSeq, sourceBefore), nil
 			}
@@ -767,6 +768,8 @@ func (s *Service) createAndBindReactor(ctx context.Context) (rita.Reactor, uint6
 			continue
 		}
 		s.reactor = reactor
+		rCopy := reactor
+		s.activeReactor.Store(&rCopy)
 		s.stoppedDuringReplay.Store(false)
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
@@ -875,6 +878,17 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore
 			return false
 		}
 		if !resetting && seq >= targetSeq {
+			if sourceBefore == 0 {
+				return false
+			}
+			rp := s.activeReactor.Load()
+			if rp == nil || *rp == nil {
+				return false
+			}
+			info, err := (*rp).Info(waitCtx)
+			if err != nil || info == nil || info.Created.UnixNano() != sourceBefore {
+				return false
+			}
 			return true
 		}
 	}
