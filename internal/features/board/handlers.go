@@ -443,7 +443,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, sigs.ClientID)
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, sigs.ClientID, true)
 	_, synced, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
@@ -509,7 +509,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
 
 	var desired *bool
 	if sigs.Completed != "" {
@@ -578,7 +578,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
 	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
@@ -895,6 +895,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			}
 			// Idle boards must still notice a destroyed session instead of
 			// heartbeating a revoked connection indefinitely.
+			if rebuilding {
+				if stillRebuilding, _ := h.service.rebuildState(); !stillRebuilding {
+					break
+				}
+			}
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 				return
@@ -1129,7 +1134,7 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "")
+	actor := h.resolveAndSaveActor(w, r, sigs.Actor, "", false)
 
 	synced, err := fn(ctx, id, actor)
 	if err != nil {
@@ -1237,9 +1242,13 @@ func (h *Handlers) respondValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
+	displayActor := actor
+	if authEnabled {
+		displayActor = h.actorForDisplay(r, authEnabled)
+	}
 	h.renderIndex(w, r, indexRenderOpts{
 		rendered:    &rendered,
-		actor:       actor,
+		actor:       displayActor,
 		formTitle:   strings.ToValidUTF8(title, "\uFFFD"),
 		titleError:  msg,
 		status:      http.StatusUnprocessableEntity,
@@ -1295,9 +1304,13 @@ func (h *Handlers) respondRenameValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
+	displayActor := actor
+	if authEnabled {
+		displayActor = h.actorForDisplay(r, authEnabled)
+	}
 	h.renderIndex(w, r, indexRenderOpts{
 		snap:         snap,
-		actor:        actor,
+		actor:        displayActor,
 		renameItemID: itemID,
 		renameTitle:  strings.ToValidUTF8(title, "\uFFFD"),
 		renameError:  msg,
@@ -1521,7 +1534,7 @@ func (h *Handlers) actorForDisplay(r *http.Request, authEnabled bool) string {
 // resolveAndSaveActor resolves the actor name and, when auth is disabled,
 // persists anonymous actor changes in a dedicated cookie so they never touch
 // the SCS session store or race with concurrent theme updates.
-func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string) string {
+func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, requested, clientID string, saveCookie bool) string {
 	if h.authEnabled.Load() {
 		if user := auth.UserFromContext(r.Context()); user != nil {
 			return NormalizeActor(user.DisplayName)
@@ -1547,7 +1560,7 @@ func (h *Handlers) resolveAndSaveActor(w http.ResponseWriter, r *http.Request, r
 		changed = true
 	}
 
-	if changed {
+	if saveCookie && changed {
 		http.SetCookie(w, &http.Cookie{
 			Name:     actorCookieName,
 			Value:    url.QueryEscape(actor),

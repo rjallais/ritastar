@@ -601,6 +601,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if incomplete, err := s.replayIncomplete(ctx); err != nil {
 		return 0, false, fmt.Errorf("read replay incomplete marker: %w", err)
 	} else if incomplete {
+		s.hub.BeginReplay()
 		checkpoint = 0
 		bracketReplay = true
 	}

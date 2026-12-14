@@ -239,7 +239,9 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	}
 
 	b.Close()
-	if _, _, err := sub.WaitAfterGen(t.Context(), genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
+	closeWaitCtx, cancelCloseWait := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelCloseWait()
+	if _, _, err := sub.WaitAfterGen(closeWaitCtx, genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
 		t.Fatalf("WaitAfterGen after Close = %v, want ErrBroadcasterClosed", err)
 	}
 
@@ -372,7 +374,9 @@ func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
 		t.Fatalf("State after Seed(5) = (%d, %d), want (5, %d)", seq, gen, genBefore+1)
 	}
 	// The seeded release satisfies a waiter on the previous generation.
-	if seq, gen, err := sub.WaitAfterGen(t.Context(), genBefore); err != nil || seq != 5 || gen != genBefore+1 {
+	seedWaitCtx, cancelSeedWait := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelSeedWait()
+	if seq, gen, err := sub.WaitAfterGen(seedWaitCtx, genBefore); err != nil || seq != 5 || gen != genBefore+1 {
 		t.Fatalf("WaitAfterGen after Seed = (%d, %d, %v), want (5, %d, nil)", seq, gen, err, genBefore+1)
 	}
 
