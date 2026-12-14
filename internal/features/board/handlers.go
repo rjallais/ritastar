@@ -296,9 +296,8 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rev := h.service.Broadcaster().Revision()
-	access := h.accessForContext(ctx)
-
 	authEnabled := h.authEnabled.Load()
+	access := h.accessForContextWithAuth(ctx, authEnabled)
 	if authEnabled && access == boardAccessGuest {
 		h.serveGuestIndex(w, r, rev, authEnabled)
 		return
@@ -328,9 +327,12 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 
 	actor := h.actorForDisplay(r)
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered: &rendered,
-		actor:    actor,
-		status:   http.StatusOK,
+		rendered:    &rendered,
+		actor:       actor,
+		status:      http.StatusOK,
+		hasAuthSnap: true,
+		authEnabled: authEnabled,
+		access:      access,
 	})
 }
 
@@ -1283,10 +1285,33 @@ type indexRenderOpts struct {
 	renameTitle  string
 	renameError  string
 	status       int
+	hasAuthSnap  bool
+	authEnabled  bool
+	access       boardAccess
+}
+
+func (h *Handlers) accessForContextWithAuth(ctx context.Context, authEnabled bool) boardAccess {
+	if !authEnabled {
+		return boardAccessAdmin
+	}
+	u := auth.UserFromContext(ctx)
+	switch {
+	case CanReplay(u):
+		return boardAccessAdmin
+	case CanMutate(u):
+		return boardAccessMember
+	default:
+		return boardAccessGuest
+	}
 }
 
 func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pages.IndexProps {
-	access := h.accessForContext(ctx)
+	authEnabled := h.authEnabled.Load()
+	access := h.accessForContextWithAuth(ctx, authEnabled)
+	if opts.hasAuthSnap {
+		authEnabled = opts.authEnabled
+		access = opts.access
+	}
 	view := toBoardView(opts.snap, access)
 	view.RenameItemID = opts.renameItemID
 	view.RenameTitle = opts.renameTitle
@@ -1312,7 +1337,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 			Theme:       common.ThemeFromSession(ctx, h.session),
 			BootID:      h.bootID,
 			IsDev:       h.isDev,
-			AuthEnabled: h.authEnabled.Load(),
+			AuthEnabled: authEnabled,
 			User:        navUserFromContext(ctx),
 		},
 		Board:       view,

@@ -158,6 +158,7 @@ type ItemAggregate struct {
 	Title        string
 	CreatedTitle string
 	CreatedBy    string
+	CreatedSeq   uint64
 	Completed    bool
 	Exists       bool
 	Deleted      bool
@@ -179,6 +180,7 @@ func (a *ItemAggregate) Evolve(_ context.Context, e *rita.Event) error {
 		a.Title = ev.Title
 		a.CreatedTitle = ev.Title
 		a.CreatedBy = ev.CreatedBy
+		a.CreatedSeq = e.Sequence()
 		a.Completed = false
 		a.Exists = true
 		a.Deleted = false

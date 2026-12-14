@@ -532,7 +532,8 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 				return "", false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
 			if agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
-				return id, s.waitSynced(ctx, seq), nil
+				waitSeq := cmp.Or(agg.CreatedSeq, seq)
+				return id, s.waitSynced(ctx, waitSeq), nil
 			}
 			return "", false, ErrItemAlreadyExists
 		}

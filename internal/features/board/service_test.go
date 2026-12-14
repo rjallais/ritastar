@@ -31,6 +31,7 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	t.Cleanup(func() { _ = store.Close() })
 
 	natsSrv, err := embeddednats.Start(embeddednats.Config{
 		Host:         "127.0.0.1",
@@ -145,6 +146,7 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 	t.Cleanup(func() { _ = store.Close() })
 
 	natsSrv, err := embeddednats.Start(embeddednats.Config{
@@ -292,6 +294,7 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 		t.Fatalf("db.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	t.Cleanup(func() { _ = store.Close() })
 
 	natsSrv, err := embeddednats.Start(embeddednats.Config{
 		Host:         "127.0.0.1",
@@ -388,6 +391,7 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)
 	}
+	t.Cleanup(func() { _ = store.Close() })
 
 	natsSrv, err := embeddednats.Start(embeddednats.Config{
 		Host:         "127.0.0.1",
@@ -443,7 +447,6 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cc()
 		_ = svc.Close(cctx)
-		_ = store.Close()
 	})
 
 	svc.readyMu.Lock()
