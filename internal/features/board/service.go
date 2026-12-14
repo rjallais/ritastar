@@ -894,7 +894,11 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore
 		s.resetMu.Lock()
 		resetting := s.resetDone != nil
 		seq := s.hub.ProjectedSeq()
+		sourceChanged := sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore
 		s.resetMu.Unlock()
+		if sourceChanged {
+			return false
+		}
 		if !resetting && seq >= targetSeq {
 			return true
 		}

@@ -324,7 +324,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Server-Timing", fmt.Sprintf("board-render;dur=%.2f;desc=%q", float64(dur.Microseconds())/1000.0, cacheDesc))
 
-	actor := h.actorForDisplay(r)
+	actor := h.actorForDisplay(r, authEnabled)
 	h.renderIndex(w, r, indexRenderOpts{
 		rendered:    &rendered,
 		actor:       actor,
@@ -477,7 +477,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			"actor":       actor,
 		}
 		if !synced {
-			patch["_boardError"] = "Item saved, but the board is still catching up."
+			patch["_boardError"] = "Item saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -547,7 +547,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 			}
 			defer h.closeSSE(ctx, sse)
 			_ = sse.MarshalAndPatchSignals(map[string]any{
-				"_boardError": "Update saved, but the board is still catching up.",
+				"_boardError": "Update saved; board update may appear shortly.",
 			})
 			return
 		}
@@ -623,7 +623,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			"actor":       actor,
 		}
 		if !synced {
-			patch["_boardError"] = "Rename saved, but the board is still catching up."
+			patch["_boardError"] = "Rename saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -664,7 +664,7 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 				}
 				defer h.closeSSE(ctx, sse)
 				_ = sse.MarshalAndPatchSignals(map[string]any{
-					"_boardError": "Replay started, but the board is still catching up.",
+					"_boardError": "Replay started; board update may appear shortly.",
 				})
 				return
 			}
@@ -1159,7 +1159,7 @@ func (h *Handlers) mutateItem(
 			"_deleteAcked": map[string]bool{id: true},
 		}
 		if !synced {
-			patch["_boardError"] = "Delete saved, but the board is still catching up."
+			patch["_boardError"] = "Delete saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -1492,8 +1492,8 @@ func (h *Handlers) savedActor(r *http.Request) string {
 	return ""
 }
 
-func (h *Handlers) actorForDisplay(r *http.Request) string {
-	if h.authEnabled.Load() {
+func (h *Handlers) actorForDisplay(r *http.Request, authEnabled bool) string {
+	if authEnabled {
 		if user := auth.UserFromContext(r.Context()); user != nil {
 			return NormalizeActor(user.DisplayName)
 		}

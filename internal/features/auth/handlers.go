@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"ritastar/internal/features/auth/pages"
 	"ritastar/internal/features/common"
@@ -196,7 +197,10 @@ func (h *Handlers) RegisterSubmit(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) Logout(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if h.sessions != nil {
-		if err := h.sessions.Destroy(ctx); err != nil {
+		destroyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := h.sessions.Destroy(destroyCtx)
+		cancel()
+		if err != nil {
 			h.log.ErrorContext(ctx, "destroy session on logout", slog.Any("error", err))
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
