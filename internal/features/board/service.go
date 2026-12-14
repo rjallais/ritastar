@@ -78,6 +78,8 @@ type Service struct {
 	readyMu      sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
 	ready               atomic.Bool
 	bound               atomic.Bool
+	startAttempted      atomic.Bool
+	verifiedComplete    atomic.Bool
 	stoppedDuringReplay atomic.Bool
 	replayTarget atomic.Uint64
 	// replayGen identifies the current rebuild lifecycle: every
@@ -341,6 +343,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			return fmt.Errorf("unbind reactor for replay: %w", err)
 		}
 		s.reactor = nil
+		s.activeReactor.Store(nil)
 		s.stoppedDuringReplay.Store(true)
 	}
 
@@ -349,6 +352,12 @@ func (s *Service) Replay(ctx context.Context) error {
 
 	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
+		if !s.hub.suppressingBroadcast() && ctx.Err() == nil {
+			// Pre-clear failure: attempt to restore the incumbent projector
+			// so the board does not remain stopped if SQLite/JetStream is
+			// still healthy.
+			_, _, _ = s.startLocked(ctx, false)
+		}
 		return err
 	}
 	if pending > 0 {
@@ -588,6 +597,7 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error
 // (cursor reset), in which case callers must not apply a preserved
 // absolute replay target from the pre-rebuild counter baseline.
 func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
+	s.startAttempted.Store(true)
 	bracketReplay := forceReplay
 	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
@@ -604,6 +614,8 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.hub.BeginReplay()
 		checkpoint = 0
 		bracketReplay = true
+	} else if !forceReplay {
+		s.verifiedComplete.Store(true)
 	}
 
 	// Provision (but do not bind) the reactor durable before any reset so a
@@ -813,7 +825,7 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 	if ch != nil {
 		return true, ch
 	}
-	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load(), nil
+	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load() || (s.startAttempted.Load() && !s.verifiedComplete.Load()), nil
 }
 
 func (s *Service) rebuildGeneration() uint64 {
@@ -895,6 +907,14 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore
 			}
 			info, err := (*rp).Info(waitCtx)
 			if err != nil || info == nil || info.Created.UnixNano() != sourceBefore {
+				return false
+			}
+			s.resetMu.Lock()
+			resettingAfter := s.resetDone != nil
+			seqAfter := s.hub.ProjectedSeq()
+			sourceChangedAfter := s.streamCreatedNS.Load() != sourceBefore
+			s.resetMu.Unlock()
+			if resettingAfter || sourceChangedAfter || seqAfter < targetSeq {
 				return false
 			}
 			return true
@@ -1099,6 +1119,7 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	}
+	s.verifiedComplete.Store(true)
 	s.replayTarget.Store(0)
 	s.ready.Store(true)
 }

@@ -85,77 +85,98 @@ func TestBroadcasterReplayCoalescing(t *testing.T) {
 func TestBroadcasterScopedInvalidation(t *testing.T) {
 	t.Parallel()
 
-	b := board.NewBroadcaster(0)
-	defer b.Close()
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
 
-	subAlpha := b.Subscribe("item.alpha")
-	defer subAlpha.Close()
-	subBeta := b.Subscribe("item.beta")
-	defer subBeta.Close()
+		subAlpha := b.Subscribe("item.alpha")
+		defer subAlpha.Close()
+		subBeta := b.Subscribe("item.beta")
+		defer subBeta.Close()
 
-	if got := b.Stats().ActiveScopes; got != 3 {
-		t.Fatalf("ActiveScopes = %d, want 3 (default + alpha + beta)", got)
-	}
+		if got := b.Stats().ActiveScopes; got != 3 {
+			t.Fatalf("ActiveScopes = %d, want 3 (default + alpha + beta)", got)
+		}
 
-	_, defGen := b.State()
-	_, alphaGen := subAlpha.State()
-	_, betaGen := subBeta.State()
+		_, defGen := b.State()
+		_, alphaGen := subAlpha.State()
+		_, betaGen := subBeta.State()
 
-	type waitRes struct {
-		seq uint64
-		gen uint64
-		err error
-	}
-	alphaCh := make(chan waitRes, 1)
-	defCh := make(chan waitRes, 1)
-	betaCh := make(chan waitRes, 1)
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		alphaCh := make(chan waitRes, 1)
+		defCh := make(chan waitRes, 1)
+		betaCh := make(chan waitRes, 1)
 
-	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
-	defer cancelWait()
-	go func() {
-		seq, gen, err := subAlpha.WaitAfterGen(waitCtx, alphaGen)
-		alphaCh <- waitRes{seq: seq, gen: gen, err: err}
-	}()
-	go func() {
-		seq, gen, err := b.WaitAfterGen(waitCtx, defGen)
-		defCh <- waitRes{seq: seq, gen: gen, err: err}
-	}()
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWait()
+		go func() {
+			seq, gen, err := subAlpha.WaitAfterGen(waitCtx, alphaGen)
+			alphaCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+		go func() {
+			seq, gen, err := b.WaitAfterGen(waitCtx, defGen)
+			defCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
 
-	betaCtx, cancelBeta := context.WithTimeout(t.Context(), 45*time.Millisecond)
-	defer cancelBeta()
-	go func() {
-		seq, gen, err := subBeta.WaitAfterGen(betaCtx, betaGen)
-		betaCh <- waitRes{seq: seq, gen: gen, err: err}
-	}()
+		betaCtx, cancelBeta := context.WithTimeout(t.Context(), 45*time.Millisecond)
+		defer cancelBeta()
+		go func() {
+			seq, gen, err := subBeta.WaitAfterGen(betaCtx, betaGen)
+			betaCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
 
-	time.Sleep(10 * time.Millisecond)
-	b.PublishScopes(1, board.DefaultScope, "item.alpha", "item.unwatched")
+		synctest.Wait()
+		b.PublishScopes(1, board.DefaultScope, "item.alpha", "item.unwatched")
+		synctest.Wait()
 
-	// Unwatched scopes must not allocate scope tracking state.
-	if got := b.Stats().ActiveScopes; got != 3 {
-		t.Fatalf("ActiveScopes after unwatched publish = %d, want 3", got)
-	}
-	if seq, gen := b.ScopeState("item.unwatched"); seq != 0 || gen != 0 {
-		t.Fatalf("unwatched scope state = (%d, %d), want (0, 0)", seq, gen)
-	}
+		// Unwatched scopes must not allocate scope tracking state.
+		if got := b.Stats().ActiveScopes; got != 3 {
+			t.Fatalf("ActiveScopes after unwatched publish = %d, want 3", got)
+		}
+		if seq, gen := b.ScopeState("item.unwatched"); seq != 0 || gen != 0 {
+			t.Fatalf("unwatched scope state = (%d, %d), want (0, 0)", seq, gen)
+		}
 
-	if res := <-alphaCh; res.err != nil || res.seq != 1 || res.gen != alphaGen+1 {
-		t.Fatalf("alpha waiter = %+v, want seq=1 gen=%d err=nil", res, alphaGen+1)
-	}
-	if res := <-defCh; res.err != nil || res.seq != 1 || res.gen != defGen+1 {
-		t.Fatalf("default waiter = %+v, want seq=1 gen=%d err=nil", res, defGen+1)
-	}
-	if res := <-betaCh; !errors.Is(res.err, context.DeadlineExceeded) || res.gen != betaGen {
-		t.Fatalf("beta waiter = %+v, want DeadlineExceeded with unchanged gen %d", res, betaGen)
-	}
+		select {
+		case res := <-alphaCh:
+			if res.err != nil || res.seq != 1 || res.gen != alphaGen+1 {
+				t.Fatalf("alpha waiter = %+v, want seq=1 gen=%d err=nil", res, alphaGen+1)
+			}
+		default:
+			t.Fatal("alpha waiter did not wake after PublishScopes")
+		}
+		select {
+		case res := <-defCh:
+			if res.err != nil || res.seq != 1 || res.gen != defGen+1 {
+				t.Fatalf("default waiter = %+v, want seq=1 gen=%d err=nil", res, defGen+1)
+			}
+		default:
+			t.Fatal("default waiter did not wake after PublishScopes")
+		}
+		select {
+		case res := <-betaCh:
+			t.Fatalf("beta waiter woke prematurely: %+v", res)
+		default:
+		}
 
-	// Closing subscriptions removes dynamic scopes (idempotent Close).
-	subAlpha.Close()
-	subAlpha.Close()
-	subBeta.Close()
-	if got := b.Stats().ActiveScopes; got != 1 {
-		t.Fatalf("ActiveScopes after Close = %d, want 1 (default only)", got)
-	}
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		if res := <-betaCh; !errors.Is(res.err, context.DeadlineExceeded) || res.gen != betaGen {
+			t.Fatalf("beta waiter = %+v, want DeadlineExceeded with unchanged gen %d", res, betaGen)
+		}
+
+		// Closing subscriptions removes dynamic scopes (idempotent Close).
+		subAlpha.Close()
+		subAlpha.Close()
+		subBeta.Close()
+		if got := b.Stats().ActiveScopes; got != 1 {
+			t.Fatalf("ActiveScopes after Close = %d, want 1 (default only)", got)
+		}
+	})
 }
 
 func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
