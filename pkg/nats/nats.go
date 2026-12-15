@@ -246,6 +246,19 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		return nil, fmt.Errorf("embedded NATS server did not become ready within %s", timeout)
 	}
 
+	if storeDir != "" {
+		// NATS initialization creates entries directly in storeDir (its
+		// jetstream subdirectory, via a plain MkdirAll on the default-limit
+		// path) whose parent sync our pre-start chain cannot cover: the
+		// synced creation path is then skipped because the directory
+		// already exists. Sync storeDir again, uncached, before callers
+		// can publish acknowledged events.
+		if err := syncDir(storeDir); err != nil {
+			ns.Shutdown()
+			return nil, fmt.Errorf("sync store dir after NATS initialization: %w", err)
+		}
+	}
+
 	nc, err := nats.Connect(ns.ClientURL(),
 		nats.Name("ritastar-app"),
 		nats.MaxReconnects(-1),
