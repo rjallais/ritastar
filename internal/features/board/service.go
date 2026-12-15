@@ -368,6 +368,15 @@ func (s *Service) Replay(ctx context.Context) error {
 	var cancelRebuild context.CancelFunc
 	ctx, cancelRebuild = detachForRebuild(ctx)
 	defer cancelRebuild()
+	// Nothing destructive has happened yet (admission above only locks,
+	// inspects, and preflights idempotent provisioning), so an already
+	// expired deadline aborts cleanly here with the incumbent projector
+	// and SQLite snapshot intact; the caller retries Replay with a fresh
+	// context. Checking before the ready/bound transition avoids
+	// stranding the service unready on an expired budget.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
