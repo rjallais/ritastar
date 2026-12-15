@@ -185,16 +185,14 @@ func NewHandlers(service *Service, session *scs.SessionManager, log *slog.Logger
 // reconnect and derive access under the new mode.
 func (h *Handlers) SetAuthEnabled(enabled bool) {
 	h.authEpochMu.Lock()
-	prev := h.authEnabled.Swap(enabled)
-	var cancel context.CancelFunc
-	if prev != enabled {
-		cancel = h.authEpochCancel
+	if h.authEnabled.Load() != enabled {
+		if h.authEpochCancel != nil {
+			h.authEpochCancel()
+		}
+		h.authEnabled.Store(enabled)
 		h.authEpochCtx, h.authEpochCancel = context.WithCancel(context.Background())
 	}
 	h.authEpochMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
 }
 
 func (h *Handlers) streamAccessAndAuthCtx(ctx context.Context) (boardAccess, bool, context.Context) {

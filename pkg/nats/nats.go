@@ -183,6 +183,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				if d == "/proc" || strings.HasPrefix(d, "/proc/") {
 					return nil
 				}
+				if resolved, err := filepath.EvalSymlinks(d); err == nil && (resolved == "/proc" || strings.HasPrefix(resolved, "/proc/")) {
+					if parent := filepath.Dir(d); parent == d {
+						break
+					}
+					continue
+				}
 				if _, ok := synced[d]; !ok {
 					if err := syncDir(d); err != nil {
 						return err
