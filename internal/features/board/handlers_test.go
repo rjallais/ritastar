@@ -534,6 +534,9 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422", rec.Code)
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("Cache-Control = %q, want %q (signed-in index responses must not be stored)", got, "private, no-store")
+	}
 	body := rec.Body.String()
 	wantTitle := strings.Repeat("a", MaxTitleRunes) + "\uFFFD"
 	if !strings.Contains(body, ErrTitleTooLong.Error()) {

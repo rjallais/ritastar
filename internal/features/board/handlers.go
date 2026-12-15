@@ -1451,6 +1451,11 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Signed-in index responses carry account-specific navigation and actor
+	// state: never store them in a browser or shared cache, and do not rely
+	// on mount-level middleware being installed. The guest path separately
+	// uses private, no-cache with ETag revalidation.
+	w.Header().Set("Cache-Control", "private, no-store")
 	// Negotiate only among encodings this handler can actually serve:
 	// without live encoders that is identity alone (406 unless the client
 	// accepts it), never a silent identity body under a negotiated label.
