@@ -99,6 +99,7 @@ type Service struct {
 	// before returning.
 	replayRetryMu          sync.Mutex
 	replayRetryGen         uint64
+	replayRetryToken       uint64
 	replayRetryActive      bool
 	replayRetryClosed      bool
 	replayRetryCancel      context.CancelFunc
@@ -291,6 +292,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
+	} else {
+		s.hub.NotifyScope(DefaultScope)
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
@@ -313,7 +316,12 @@ func (s *Service) Replay(ctx context.Context) error {
 	}
 	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
 		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
-			return ErrReplayPending
+			s.readyMu.Lock()
+			stillPending := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast()
+			s.readyMu.Unlock()
+			if stillPending {
+				return ErrReplayPending
+			}
 		}
 	}
 
@@ -434,6 +442,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
+	} else {
+		s.hub.NotifyScope(DefaultScope)
 	}
 	s.readyMu.Lock()
 	s.replayTarget.Store(0)
@@ -1152,6 +1162,8 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
+	} else {
+		s.hub.NotifyScope(DefaultScope)
 	}
 	s.replayTarget.Store(0)
 	s.ready.Store(true)
@@ -1186,6 +1198,8 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 	}
 	prevCancel := s.replayRetryCancel
 	retryCtx, cancel := context.WithCancel(context.Background())
+	s.replayRetryToken++
+	token := s.replayRetryToken
 	s.replayRetryGen = gen
 	s.replayRetryActive = true
 	s.replayRetryCancel = cancel
@@ -1196,7 +1210,7 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 				(*hook)()
 			}
 			s.replayRetryMu.Lock()
-			if s.replayRetryGen == gen {
+			if s.replayRetryToken == token {
 				s.replayRetryActive = false
 				s.replayRetryCancel = nil
 			}

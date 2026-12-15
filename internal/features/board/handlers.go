@@ -479,7 +479,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			"_error":      "",
 			"_boardError": "",
 		}
-		if !synced {
+		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Item saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
@@ -543,7 +543,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isDatastar {
-		if !synced {
+		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			sse := h.newOneShotSSE(w, r)
 			if sse == nil {
 				return
@@ -624,7 +624,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			},
 			"_boardError": "",
 		}
-		if !synced {
+		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Rename saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
@@ -1166,7 +1166,7 @@ func (h *Handlers) mutateItem(
 		patch := map[string]any{
 			"_deleteAcked": map[string]bool{id: true},
 		}
-		if !synced {
+		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Delete saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)

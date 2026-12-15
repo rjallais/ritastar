@@ -370,7 +370,7 @@ func (b *Broadcaster) BeginReplay() {
 func (b *Broadcaster) EndReplay() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.closed {
+	if b.closed || !b.suppressBroadcast {
 		return
 	}
 	b.suppressBroadcast = false

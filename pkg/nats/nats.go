@@ -180,6 +180,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		synced := make(map[string]struct{})
 		syncChain := func(dir string) error {
 			for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+				if d == "/proc" || strings.HasPrefix(d, "/proc/") {
+					return nil
+				}
 				if _, ok := synced[d]; !ok {
 					if err := syncDir(d); err != nil {
 						return err
