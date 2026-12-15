@@ -436,6 +436,27 @@ func TestStreamDeadlineSetCancelDoesNotExtendEarlierFrameDeadline(t *testing.T) 
 	}
 }
 
+func TestStreamDeadlineSetCancelShortensLaterFrameDeadline(t *testing.T) {
+	t.Parallel()
+
+	rec := &deadlineRecordingWriter{
+		ResponseWriter: httptest.NewRecorder(),
+	}
+	sd := &streamDeadline{w: rec}
+
+	sd.setFrame(500 * time.Millisecond)
+	sd.setCancel(50 * time.Millisecond)
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if got := len(rec.deadlines); got != 2 {
+		t.Fatalf("SetWriteDeadline call count = %d, want 2 (frame deadline plus shortened shutdown deadline)", got)
+	}
+	if !rec.deadlines[1].Before(rec.deadlines[0]) {
+		t.Fatalf("shutdown deadline %v is not earlier than frame deadline %v", rec.deadlines[1], rec.deadlines[0])
+	}
+}
+
 func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	t.Parallel()
 
