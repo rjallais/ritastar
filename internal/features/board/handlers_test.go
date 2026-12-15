@@ -417,6 +417,25 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 	}
 }
 
+func TestStreamDeadlineSetCancelDoesNotExtendEarlierFrameDeadline(t *testing.T) {
+	t.Parallel()
+
+	rec := &deadlineRecordingWriter{
+		ResponseWriter: httptest.NewRecorder(),
+	}
+	sd := &streamDeadline{w: rec}
+
+	sd.setFrame(50 * time.Millisecond)
+	sd.setCancel(500 * time.Millisecond)
+
+	rec.mu.Lock()
+	got := len(rec.deadlines)
+	rec.mu.Unlock()
+	if got != 1 {
+		t.Fatalf("SetWriteDeadline call count = %d, want 1 (setCancel must not extend an earlier frame deadline)", got)
+	}
+}
+
 func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	t.Parallel()
 
