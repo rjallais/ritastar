@@ -490,7 +490,11 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 }
 
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
-// The wait is bound to the broadcaster epoch current when it starts: a
+// A raw wait (no ScopeSubscription) keeps its scope registration after it
+// returns, so a later wait resumed with the returned generation observes
+// publishes made in between instead of blocking on a recreated scope at
+// generation 0. Retained scopes are dropped when Close is followed by
+// Reopen (new epoch). The wait is bound to the broadcaster epoch current when it starts: a
 // replacement epoch (Close followed by Reopen) terminates blocked waits
 // with ErrBroadcasterClosed instead of leaving them watching a scope
 // whose references were reset, so callers should retry against the
@@ -524,7 +528,15 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
-	defer b.releaseSubscription(scope, epoch)
+	// Subscription-bound waits release this extra reference on return (the
+	// subscription itself keeps the scope registered until Close). Raw
+	// waits on non-default scopes intentionally keep the reference: the
+	// scope stays registered between calls so a resumed wait observes
+	// publishes made while no wait was active. The default scope is never
+	// deleted, so its raw waits release as before.
+	if sub != nil || scope == DefaultScope {
+		defer b.releaseSubscription(scope, epoch)
+	}
 
 	var subClosedCh <-chan struct{}
 	if sub != nil {

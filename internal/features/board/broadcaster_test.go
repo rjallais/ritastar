@@ -377,6 +377,45 @@ func TestBroadcasterReopenWithoutCloseKeepsRawScopeWait(t *testing.T) {
 	})
 }
 
+func TestBroadcasterRawScopeWaitResumesAfterInterveningPublish(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		firstCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
+			firstCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+		synctest.Wait()
+		b.PublishScopes(1, "item.alpha")
+		first := <-firstCh
+		if first.err != nil || first.seq != 1 || first.gen != 1 {
+			t.Fatalf("first raw scope wait = (%d, %d, %v), want (1, 1, nil)", first.seq, first.gen, first.err)
+		}
+
+		// Publish while no wait is active, then resume with the generation
+		// the first wait returned: the resumed wait must observe the
+		// intervening publish instead of blocking on a recreated scope.
+		b.PublishScopes(2, "item.alpha")
+		secondCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", first.gen)
+			secondCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+		synctest.Wait()
+		second := <-secondCh
+		if second.err != nil || second.seq != 2 || second.gen != 2 {
+			t.Fatalf("resumed raw scope wait = (%d, %d, %v), want (2, 2, nil)", second.seq, second.gen, second.err)
+		}
+	})
+}
+
 func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
 	t.Parallel()
 

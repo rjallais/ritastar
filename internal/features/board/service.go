@@ -295,6 +295,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 				s.verifiedComplete.Store(true)
 				if s.hub.suppressingBroadcast() {
 					s.hub.EndReplay()
+				} else {
+					s.hub.NotifyScope(DefaultScope)
 				}
 				s.readyMu.Lock()
 				s.replayTarget.Store(0)
