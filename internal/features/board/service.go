@@ -1518,6 +1518,17 @@ func (s *Service) advanceReplayMarkerGen(ctx context.Context, gen uint64) {
 // CAS predicate guarantees a newer lifecycle's marker (rewritten by its
 // atomic reset transaction, or any other value) is never adopted,
 // deleted, or otherwise disturbed by a stale completion worker.
+//
+// A newer lifecycle also cannot proceed with an unfinished destructive
+// rebuild while the marker still carries this older generation: its
+// reset transaction clears the projection and rewrites the marker
+// atomically before any rebuild work, and a failed reset transaction
+// aborts that lifecycle with the projection untouched (still complete
+// as of this generation's catch-up). A newer ordinary lifecycle either
+// observes the marker at startup and resets as above, or observes no
+// marker only after this completion proved the checkpoint trustworthy.
+// So adopting and clearing the older marker can never remove recovery
+// state a live lifecycle depends on.
 func (s *Service) adoptReplayMarkerGen(ctx context.Context, expected, gen uint64) (bool, error) {
 	adopted := false
 	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
