@@ -84,11 +84,19 @@ func TestSessionStillAuthenticated(t *testing.T) {
 	}
 
 	// Destroying the stored session (as logout does) revokes the stream:
-	// revalidation must observe the deletion, not a cached snapshot.
+	// revalidation must observe the deletion, not a cached snapshot. Pass
+	// the stream's original session-loaded context: if runSessionLookup
+	// regressed to passing the initiating context to SCS Load, it would
+	// reuse the session snapshot in that context instead of checking the
+	// store, and this assertion would fail.
+	loadedCtx, err := mgr.Load(context.Background(), token)
+	if err != nil {
+		t.Fatalf("Load stored session: %v", err)
+	}
 	if err := ss.Delete(token); err != nil {
 		t.Fatalf("Delete session: %v", err)
 	}
-	if h.sessionStillAuthenticated(ctx, token) {
+	if h.sessionStillAuthenticated(loadedCtx, token) {
 		t.Fatal("destroyed session must not authenticate")
 	}
 }
@@ -439,10 +447,15 @@ func TestStreamDeadlineSetCancelDoesNotExtendEarlierFrameDeadline(t *testing.T) 
 func TestStreamDeadlineSetCancelShortensLaterFrameDeadline(t *testing.T) {
 	t.Parallel()
 
+	// Controlled clock: with wall-clock durations a scheduler pause of
+	// more than 450ms between setFrame and setCancel would make the
+	// cancel deadline later than the frame deadline and skip the
+	// shortening branch this test exercises.
+	fixed := time.Unix(1_700_000_000, 0)
 	rec := &deadlineRecordingWriter{
 		ResponseWriter: httptest.NewRecorder(),
 	}
-	sd := &streamDeadline{w: rec}
+	sd := &streamDeadline{w: rec, now: func() time.Time { return fixed }}
 
 	sd.setFrame(500 * time.Millisecond)
 	sd.setCancel(50 * time.Millisecond)
@@ -452,8 +465,11 @@ func TestStreamDeadlineSetCancelShortensLaterFrameDeadline(t *testing.T) {
 	if got := len(rec.deadlines); got != 2 {
 		t.Fatalf("SetWriteDeadline call count = %d, want 2 (frame deadline plus shortened shutdown deadline)", got)
 	}
-	if !rec.deadlines[1].Before(rec.deadlines[0]) {
-		t.Fatalf("shutdown deadline %v is not earlier than frame deadline %v", rec.deadlines[1], rec.deadlines[0])
+	if want := fixed.Add(500 * time.Millisecond); !rec.deadlines[0].Equal(want) {
+		t.Fatalf("frame deadline = %v, want %v", rec.deadlines[0], want)
+	}
+	if want := fixed.Add(50 * time.Millisecond); !rec.deadlines[1].Equal(want) {
+		t.Fatalf("shutdown deadline = %v, want %v (earlier than frame deadline)", rec.deadlines[1], want)
 	}
 }
 

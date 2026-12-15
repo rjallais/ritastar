@@ -1062,6 +1062,14 @@ type streamDeadline struct {
 	w             http.ResponseWriter
 	cancelled     bool
 	frameDeadline time.Time
+	now           func() time.Time
+}
+
+func (d *streamDeadline) nowTime() time.Time {
+	if d.now != nil {
+		return d.now()
+	}
+	return time.Now()
 }
 
 func (d *streamDeadline) setFrame(timeout time.Duration) {
@@ -1071,7 +1079,7 @@ func (d *streamDeadline) setFrame(timeout time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if !d.cancelled {
-		deadline := time.Now().Add(timeout)
+		deadline := d.nowTime().Add(timeout)
 		d.frameDeadline = deadline
 		_ = http.NewResponseController(d.w).SetWriteDeadline(deadline)
 	}
@@ -1097,7 +1105,7 @@ func (d *streamDeadline) setCancel(grace time.Duration) {
 	defer d.mu.Unlock()
 	if !d.cancelled {
 		d.cancelled = true
-		cancelAt := time.Now().Add(max(0, grace))
+		cancelAt := d.nowTime().Add(max(0, grace))
 		if !d.frameDeadline.IsZero() && d.frameDeadline.Before(cancelAt) {
 			return
 		}
