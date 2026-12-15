@@ -667,7 +667,10 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
-	replayCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	// Keep admission cancelable by disconnect: service.Replay waits on
+	// the lifecycle lock with this context and only detaches (within the
+	// same budget) once the rebuild is admitted.
+	replayCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := h.service.Replay(replayCtx); err != nil {
 		if errors.Is(err, ErrReplayPending) {

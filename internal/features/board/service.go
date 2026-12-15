@@ -34,6 +34,11 @@ const (
 // progressing in the background.
 var ErrReplayPending = errors.New("board replay is still catching up")
 
+// errReactorIdentityMismatch marks a bind attempt whose stream identity
+// does not match the identity validated by startLocked's preflight. It is
+// returned before Bind, so no consumer was ever bound.
+var errReactorIdentityMismatch = errors.New("reactor identity mismatch")
+
 // ServiceOption configures optional board Service settings.
 type ServiceOption func(*serviceOptions)
 
@@ -149,6 +154,19 @@ func (s *Service) lockLifecycle(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// detachForRebuild derives the bounded context for the destructive part of
+// an admitted replay: it survives request disconnect, but keeps the
+// original request budget when ctx carries a deadline.
+func detachForRebuild(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := 30 * time.Second
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining > 0 {
+			timeout = remaining
+		}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
 }
 
 // Start initializes the projection checkpoint and binds the durable Rita reactor into SQLite.
@@ -340,6 +358,15 @@ func (s *Service) Replay(ctx context.Context) error {
 			return err
 		}
 	}
+
+	// Admission (lifecycle lock, pending guard, preflight) ran on the
+	// request context, so a disconnect before this point prevented the
+	// rebuild. The rebuild itself is destructive: continue on a bounded
+	// context that survives disconnect so it cannot be interrupted
+	// half-reset.
+	var cancelRebuild context.CancelFunc
+	ctx, cancelRebuild = detachForRebuild(ctx)
+	defer cancelRebuild()
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
@@ -727,41 +754,28 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		expectedCreatedNS = 0
 	}
 	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS)
-	if err != nil {
+	if errors.Is(err, errReactorIdentityMismatch) {
+		if rebuilt {
+			return 0, false, err
+		}
+		// createAndBindReactor returned before Bind, so no events from
+		// the unvalidated stream reached the retained projection and
+		// there is no consumer to unbind. Reset under the reset barrier,
+		// then bind a fresh consumer accepted with expected identity 0.
+		if err := s.resetReactorCursor(ctx, true); err != nil {
+			return 0, false, err
+		}
+		checkpoint = 0
+		rebuilt = true
+		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
+		if err != nil {
+			return 0, false, err
+		}
+	} else if err != nil {
 		return 0, false, err
 	}
 	if createdNS != 0 && createdNS != preflightCreatedNS {
-		if !rebuilt {
-			s.reactor = reactor
-			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			unbindErr := reactor.Unbind(unbindCtx)
-			cancel()
-			if unbindErr != nil {
-				return 0, false, fmt.Errorf("unbind mismatched reactor %q: %w", ReactorName, unbindErr)
-			}
-			s.reactor = nil
-			if err := s.resetReactorCursor(ctx, true); err != nil {
-				return 0, false, err
-			}
-			checkpoint = 0
-			rebuilt = true
-			var finalCreatedNS int64
-			reactor, pending, finalCreatedNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
-			if err != nil {
-				return 0, false, err
-			}
-			if finalCreatedNS != 0 {
-				if err := s.saveStreamCreatedNS(ctx, finalCreatedNS); err != nil {
-					s.reactor = reactor
-					unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-					if unbindErr := reactor.Unbind(unbindCtx); unbindErr == nil {
-						s.reactor = nil
-					}
-					cancel()
-					return 0, false, fmt.Errorf("save stream identity: %w", err)
-				}
-			}
-		} else if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
+		if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
 			s.reactor = reactor
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			if unbindErr := reactor.Unbind(unbindCtx); unbindErr == nil {
@@ -834,6 +848,11 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		}
 		replayedBeforeBind := s.hub.Replayed()
 		matchesExpected := expectedCreatedNS == 0 || createdNS == expectedCreatedNS
+		if !matchesExpected {
+			// Return before Bind: events from this unvalidated stream
+			// must never reach the retained projection.
+			return nil, 0, 0, 0, fmt.Errorf("reactor %q identity mismatch: %w", ReactorName, errReactorIdentityMismatch)
+		}
 		if createdNS != 0 && matchesExpected {
 			s.streamCreatedNS.Store(createdNS)
 		}
