@@ -1256,6 +1256,38 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 		if !active {
 			return
 		}
+		// Adopt a surviving older-generation marker (from a failed
+		// earlier advance/mark) up to this generation via CAS, so the
+		// equality-scoped delete below can clear it without ever
+		// touching a newer lifecycle's marker: if a newer destructive
+		// rebuild intervened, its atomic reset either already rewrote
+		// the marker (CAS matches nothing, delete no-ops, verify below
+		// yields) or commits its own marker afterwards.
+		readCtx, readCancel := context.WithTimeout(ctx, 5*time.Second)
+		remaining, exists, readErr := s.replayMarkerGen(readCtx)
+		readCancel()
+		if readErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.WarnContext(ctx, "retry read replay incomplete marker", slog.Any("error", readErr))
+			continue
+		}
+		if exists && remaining < gen {
+			adoptCtx, adoptCancel := context.WithTimeout(ctx, 5*time.Second)
+			adopted, adoptErr := s.adoptReplayMarkerGen(adoptCtx, remaining, gen)
+			adoptCancel()
+			if adoptErr != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.log.WarnContext(ctx, "retry adopt replay incomplete marker", slog.Any("error", adoptErr))
+				continue
+			}
+			if !adopted {
+				continue
+			}
+		}
 		opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.clearReplayIncompleteGen(opCtx, gen)
 		opCancel()
@@ -1271,7 +1303,7 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 		// raced a rewrite, so retry; a newer generation belongs to a
 		// newer lifecycle, which owns completion.
 		verifyCtx, verifyCancel := context.WithTimeout(ctx, 5*time.Second)
-		remaining, exists, err := s.replayMarkerGen(verifyCtx)
+		remaining, exists, err = s.replayMarkerGen(verifyCtx)
 		verifyCancel()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1477,18 +1509,44 @@ func (s *Service) advanceReplayMarkerGen(ctx context.Context, gen uint64) {
 	}
 }
 
-// clearReplayIncompleteGen deletes the marker only if it carries gen or
-// an older generation: a stale completion worker from a previous
-// lifecycle must not delete a newer lifecycle's marker (incomplete > gen),
-// but an older marker is safe to clear once this generation has caught
-// up — including when advancing/marking the marker to gen failed earlier
-// (log-only paths), which would otherwise strand readiness forever.
+// adoptReplayMarkerGen rewrites the marker from expected to gen with a
+// compare-and-swap on the exact observed value, reporting whether it
+// adopted the row. A marker survives at an older generation when
+// advancing/marking it to the completing generation failed earlier
+// (log-only paths); adopting it to gen makes the equality-scoped delete
+// below safe to clear it once this generation has caught up, while the
+// CAS predicate guarantees a newer lifecycle's marker (rewritten by its
+// atomic reset transaction, or any other value) is never adopted,
+// deleted, or otherwise disturbed by a stale completion worker.
+func (s *Service) adoptReplayMarkerGen(ctx context.Context, expected, gen uint64) (bool, error) {
+	adopted := false
+	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		if err := execRebuildStateDDL(tx); err != nil {
+			return err
+		}
+		stmt := tx.Prep(`UPDATE projection_rebuild_state SET incomplete = ? WHERE reactor_name = ? AND incomplete = ?`)
+		defer stmt.Reset()
+		stmt.BindInt64(1, int64(gen))
+		stmt.BindText(2, ReactorName)
+		stmt.BindInt64(3, int64(expected))
+		if _, err := stmt.Step(); err != nil {
+			return err
+		}
+		adopted = tx.Changes() > 0
+		return nil
+	})
+	return adopted, err
+}
+
+// clearReplayIncompleteGen deletes the marker only if it still carries
+// gen: a stale completion worker from a previous lifecycle must not
+// delete a newer lifecycle's marker.
 func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) error {
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
 			return err
 		}
-		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ? AND incomplete <= ?`)
+		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ? AND incomplete = ?`)
 		defer stmt.Reset()
 		stmt.BindText(1, ReactorName)
 		stmt.BindInt64(2, int64(gen))
