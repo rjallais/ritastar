@@ -201,15 +201,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 			return nil
 		}
-		if !strings.HasPrefix(filepath.Clean(storeDir), "/proc/") {
-			if err := syncChain(storeDir); err != nil {
-				return nil, err
-			}
-			// Walk symlinks hop-by-hop so intermediate symlink parent directories
-			// (e.g. a/link1 -> ../mid/link2 -> ../real) are also synced.
-			if err := syncIntermediateSymlinkParents(storeDir, syncChain); err != nil {
-				return nil, err
-			}
+		if err := syncChain(storeDir); err != nil {
+			return nil, err
+		}
+		// Walk symlinks hop-by-hop so intermediate symlink parent directories
+		// (e.g. a/link1 -> ../mid/link2 -> ../real) are also synced.
+		if err := syncIntermediateSymlinkParents(storeDir, syncChain); err != nil {
+			return nil, err
 		}
 		resolvedDir, err := filepath.EvalSymlinks(storeDir)
 		if err != nil {

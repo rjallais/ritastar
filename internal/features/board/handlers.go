@@ -472,10 +472,9 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		patch := map[string]any{
-			"title":       "",
-			"clientId":    "",
-			"_error":      "",
-			"_boardError": "",
+			"title":    "",
+			"clientId": "",
+			"_error":   "",
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Item saved; board update may appear shortly."
@@ -620,7 +619,6 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 					"seq":   seq,
 				},
 			},
-			"_boardError": "",
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Rename saved; board update may appear shortly."

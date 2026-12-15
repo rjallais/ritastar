@@ -517,6 +517,17 @@ func (s *Service) Ready(ctx context.Context) error {
 	if !s.ready.Load() {
 		return errors.New("board projector reactor is not ready")
 	}
+	rPtr := s.activeReactor.Load()
+	if rPtr == nil || *rPtr == nil {
+		return errors.New("board projector reactor is not bound")
+	}
+	info, err := (*rPtr).Info(ctx)
+	if err != nil {
+		return fmt.Errorf("board projector reactor info: %w", err)
+	}
+	if expected := s.streamCreatedNS.Load(); expected != 0 && info != nil && info.Created.UnixNano() != expected {
+		return errors.New("board projector reactor consumer was replaced")
+	}
 	if s.db == nil {
 		return errors.New("board read store is not initialized")
 	}
@@ -675,8 +686,10 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if preflightInfo != nil {
 		preflightCreatedNS = preflightInfo.Created.UnixNano()
 	}
+	var savedCreatedNS int64
 	if !forceReplay && checkpoint > 0 {
-		savedCreatedNS, err := s.readStreamCreatedNS(ctx)
+		var err error
+		savedCreatedNS, err = s.readStreamCreatedNS(ctx)
 		if err != nil {
 			return 0, false, fmt.Errorf("read stream identity: %w", err)
 		}
@@ -703,7 +716,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.hub.Seed(checkpoint)
 	}
 
-	if preflightCreatedNS != 0 {
+	if preflightCreatedNS != 0 && (rebuilt || savedCreatedNS != preflightCreatedNS) {
 		if err := s.saveStreamCreatedNS(ctx, preflightCreatedNS); err != nil {
 			return 0, false, fmt.Errorf("save stream identity: %w", err)
 		}
