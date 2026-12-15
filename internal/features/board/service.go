@@ -160,13 +160,14 @@ func (s *Service) lockLifecycle(ctx context.Context) (func(), error) {
 // an admitted replay: it survives request disconnect, but keeps the
 // original request budget when ctx carries a deadline.
 func detachForRebuild(ctx context.Context) (context.Context, context.CancelFunc) {
-	timeout := 30 * time.Second
+	// Preserve an existing deadline exactly — including one that has
+	// already expired, which must fail fast instead of being renewed to
+	// a fresh timeout. The 30-second fallback applies only when the
+	// caller carries no deadline at all.
 	if deadline, ok := ctx.Deadline(); ok {
-		if remaining := time.Until(deadline); remaining > 0 {
-			timeout = remaining
-		}
+		return context.WithDeadline(context.WithoutCancel(ctx), deadline)
 	}
-	return context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	return context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 }
 
 // Start initializes the projection checkpoint and binds the durable Rita reactor into SQLite.
