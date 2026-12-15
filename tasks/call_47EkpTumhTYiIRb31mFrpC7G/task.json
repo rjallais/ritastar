@@ -1,0 +1,9 @@
+{
+  "tool_use_id": "call_47EkpTumhTYiIRb31mFrpC7G",
+  "agent_id": "370c7fff-6aa5-4bf5-9b2a-3cd134070d56",
+  "subagent_type": "code-review",
+  "task_description": "Review PR 6 changes",
+  "started_at": "2026-12-12T19:10:38.74452778-03:00",
+  "completed_at": "2026-12-12T19:10:38.74549058-03:00",
+  "transcript_unavailable_reason": "transcript path unresolvable"
+}

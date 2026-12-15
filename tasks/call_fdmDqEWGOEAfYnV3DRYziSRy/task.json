@@ -1,0 +1,9 @@
+{
+  "tool_use_id": "call_fdmDqEWGOEAfYnV3DRYziSRy",
+  "agent_id": "1b543143-d412-411b-94b5-4aa825c546cc",
+  "subagent_type": "code-review",
+  "task_description": "Review PR branch diff",
+  "started_at": "2026-12-12T19:12:29.625003796-03:00",
+  "completed_at": "2026-12-12T19:12:29.626303379-03:00",
+  "transcript_unavailable_reason": "transcript path unresolvable"
+}
