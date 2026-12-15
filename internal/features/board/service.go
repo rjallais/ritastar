@@ -1142,9 +1142,11 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		return
 	}
 	// Verify the conditional delete actually removed our marker: a row
-	// still carrying gen means the delete was a no-op (retry it); a row
-	// carrying a newer generation belongs to a newer lifecycle that owns
-	// completion (do not publish readiness underneath it).
+	// still carrying gen or an older generation (e.g. advancing/marking
+	// the marker to gen failed earlier and left the previous generation
+	// behind) is retried by the recovery worker; a row carrying a newer
+	// generation belongs to a newer lifecycle that owns completion (do
+	// not publish readiness underneath it).
 	remaining, exists, err := s.replayMarkerGen(ctx)
 	if err != nil {
 		s.log.WarnContext(ctx, "verify replay incomplete marker; scheduling retry", slog.Any("error", err))
@@ -1152,7 +1154,7 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		return
 	}
 	if exists {
-		if remaining == gen {
+		if remaining <= gen {
 			s.launchReplayRetry(target, gen)
 		}
 		return
@@ -1262,6 +1264,26 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 				return
 			}
 			s.log.WarnContext(ctx, "retry clear replay incomplete marker", slog.Any("error", err))
+			continue
+		}
+		// Verify the delete actually removed the marker before
+		// publishing: a surviving row at or below gen means the delete
+		// raced a rewrite, so retry; a newer generation belongs to a
+		// newer lifecycle, which owns completion.
+		verifyCtx, verifyCancel := context.WithTimeout(ctx, 5*time.Second)
+		remaining, exists, err := s.replayMarkerGen(verifyCtx)
+		verifyCancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.WarnContext(ctx, "retry verify replay incomplete marker", slog.Any("error", err))
+			continue
+		}
+		if exists {
+			if remaining > gen {
+				return
+			}
 			continue
 		}
 		s.publishReplayComplete(target, gen)
@@ -1455,15 +1477,18 @@ func (s *Service) advanceReplayMarkerGen(ctx context.Context, gen uint64) {
 	}
 }
 
-// clearReplayIncompleteGen deletes the marker only if it still carries
-// gen: a stale completion worker from a previous lifecycle must not
-// delete a newer lifecycle's marker.
+// clearReplayIncompleteGen deletes the marker only if it carries gen or
+// an older generation: a stale completion worker from a previous
+// lifecycle must not delete a newer lifecycle's marker (incomplete > gen),
+// but an older marker is safe to clear once this generation has caught
+// up — including when advancing/marking the marker to gen failed earlier
+// (log-only paths), which would otherwise strand readiness forever.
 func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) error {
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
 			return err
 		}
-		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ? AND incomplete = ?`)
+		stmt := tx.Prep(`DELETE FROM projection_rebuild_state WHERE reactor_name = ? AND incomplete <= ?`)
 		defer stmt.Reset()
 		stmt.BindText(1, ReactorName)
 		stmt.BindInt64(2, int64(gen))
