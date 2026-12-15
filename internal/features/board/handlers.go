@@ -490,6 +490,14 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+func itemIDParam(r *http.Request) (string, error) {
+	id, err := url.PathUnescape(chi.URLParam(r, "id"))
+	if err != nil {
+		return "", ErrInvalidItemID
+	}
+	return id, nil
+}
+
 // ToggleItem sets completion for an item through Rita. The desired state
 // arrives as the form's hidden "completed" field (absolute, so a control
 // rendered from a stale view cannot flip the item the wrong way); absent
@@ -497,7 +505,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
-	id := chi.URLParam(r, "id")
+	id, err := itemIDParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
@@ -565,7 +577,11 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
-	id := chi.URLParam(r, "id")
+	id, err := itemIDParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
@@ -1121,7 +1137,11 @@ func (h *Handlers) mutateItem(
 ) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
-	id := chi.URLParam(r, "id")
+	id, err := itemIDParam(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	sigs, err := h.readCommandInput(w, r, isDatastar)
 	if err != nil {
@@ -1215,7 +1235,6 @@ func (h *Handlers) respondValidationError(
 		defer h.closeSSE(r.Context(), sse)
 		_ = sse.MarshalAndPatchSignals(map[string]any{
 			"_error": msg,
-			"actor":  actor,
 		})
 		return
 	}
