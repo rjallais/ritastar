@@ -416,6 +416,27 @@ func TestBroadcasterRawScopeWaitResumesAfterInterveningPublish(t *testing.T) {
 	})
 }
 
+func TestBroadcasterCanceledRawScopeWaitDoesNotRetainScope(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	if got := b.Stats().ActiveScopes; got != 1 {
+		t.Fatalf("initial ActiveScopes = %d, want 1 (default scope only)", got)
+	}
+	for _, scope := range []string{"item.never1", "item.never2", "item.never3"} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, _, err := b.WaitAfterScopeGen(ctx, scope, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled raw wait on %q err = %v, want context.Canceled", scope, err)
+		}
+	}
+	if got := b.Stats().ActiveScopes; got != 1 {
+		t.Fatalf("ActiveScopes after canceled raw waits = %d, want 1 (default scope only)", got)
+	}
+}
+
 func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
 	t.Parallel()
 

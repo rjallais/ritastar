@@ -490,10 +490,19 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// itemIDParam returns the item ID route parameter decoded exactly once.
+// Chi captures the segment from URL.RawPath when it is present (the escaped
+// form, which needs one unescape) and from URL.Path otherwise (already
+// decoded by net/http, used as-is). Unescaping unconditionally would
+// double-decode %2541 into A instead of rejecting the invalid ID %41.
 func itemIDParam(r *http.Request) (string, error) {
-	id, err := url.PathUnescape(chi.URLParam(r, "id"))
-	if err != nil {
-		return "", ErrInvalidItemID
+	id := chi.URLParam(r, "id")
+	if r.URL.RawPath != "" {
+		decoded, err := url.PathUnescape(id)
+		if err != nil {
+			return "", ErrInvalidItemID
+		}
+		id = decoded
 	}
 	return id, nil
 }

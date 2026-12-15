@@ -772,8 +772,11 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 		// createAndBindReactor returned before Bind, so no events from
 		// the unvalidated stream reached the retained projection and
-		// there is no consumer to unbind. Reset under the reset barrier,
-		// then bind a fresh consumer accepted with expected identity 0.
+		// there is no consumer to unbind. Close the read gate first so a
+		// failed reset cannot leave the retained checkpoint readable as
+		// current, then reset under the reset barrier and bind a fresh
+		// consumer accepted with expected identity 0.
+		s.verifiedComplete.Store(false)
 		if err := s.resetReactorCursor(ctx, true); err != nil {
 			return 0, false, err
 		}

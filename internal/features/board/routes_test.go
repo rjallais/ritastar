@@ -11,6 +11,40 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func TestItemIDParamDecodesExactlyOnce(t *testing.T) {
+	t.Parallel()
+
+	r := chi.NewRouter()
+	r.Post("/board/items/{id}/toggle", func(w http.ResponseWriter, req *http.Request) {
+		id, err := itemIDParam(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		_, _ = w.Write([]byte(id))
+	})
+
+	cases := []struct {
+		name string
+		path string
+		want string
+	}{
+		{name: "literal", path: "/board/items/A/toggle", want: "A"},
+		{name: "escaped once", path: "/board/items/%41/toggle", want: "A"},
+		{name: "escaped percent stays encoded", path: "/board/items/%2541/toggle", want: "%41"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+				t.Fatalf("POST %s = %d %q, want 200 %q", tc.path, rec.Code, rec.Body.String(), tc.want)
+			}
+		})
+	}
+}
+
 func TestRegisterRoutesPanicsOnMultipleOptions(t *testing.T) {
 	t.Parallel()
 

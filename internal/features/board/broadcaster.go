@@ -47,6 +47,7 @@ type scopeState struct {
 	timer       *time.Timer
 	timerEpoch  uint64
 	refs        int
+	pinned      bool
 }
 
 // ScopeSubscription keeps a scoped invalidation channel registered while an SSE
@@ -490,11 +491,12 @@ func (b *Broadcaster) WaitAfterGen(ctx context.Context, afterGen uint64) (seq, g
 }
 
 // WaitAfterScopeGen blocks until the given scope's generation exceeds afterGen or ctx ends.
-// A raw wait (no ScopeSubscription) keeps its scope registration after it
-// returns, so a later wait resumed with the returned generation observes
-// publishes made in between instead of blocking on a recreated scope at
-// generation 0. Retained scopes are dropped when Close is followed by
-// Reopen (new epoch). The wait is bound to the broadcaster epoch current when it starts: a
+// A successful raw wait (no ScopeSubscription) leaves a single cursor pin
+// retaining its scope registration, so a later wait resumed with the
+// returned generation observes publishes made in between instead of blocking
+// on a recreated scope at generation 0. Canceled or failed raw waits retain
+// nothing. Pinned scopes are dropped when Close is followed by Reopen (new
+// epoch). The wait is bound to the broadcaster epoch current when it starts: a
 // replacement epoch (Close followed by Reopen) terminates blocked waits
 // with ErrBroadcasterClosed instead of leaving them watching a scope
 // whose references were reset, so callers should retry against the
@@ -525,18 +527,38 @@ func (b *Broadcaster) waitAfterScopeGen(ctx context.Context, scope string, after
 		}
 		return 0, 0, ErrBroadcasterClosed
 	}
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return 0, 0, err
+	}
 	s := b.ensureScopeLocked(scope)
 	s.refs++
 	b.mu.Unlock()
-	// Subscription-bound waits release this extra reference on return (the
-	// subscription itself keeps the scope registered until Close). Raw
-	// waits on non-default scopes intentionally keep the reference: the
-	// scope stays registered between calls so a resumed wait observes
-	// publishes made while no wait was active. The default scope is never
-	// deleted, so its raw waits release as before.
-	if sub != nil || scope == DefaultScope {
-		defer b.releaseSubscription(scope, epoch)
-	}
+	// Every wait holds a temporary reference while blocked. Subscription
+	// waits release it on return (the subscription itself keeps the scope
+	// registered until Close). A successful raw wait on a non-default
+	// scope converts its temporary reference into the scope's single
+	// cursor pin, keeping the scope registered between calls so a resumed
+	// wait observes publishes made while no wait was active; canceled or
+	// failed raw waits release without retaining anything. The default
+	// scope is never deleted, so its raw waits release as before.
+	defer func() {
+		if sub == nil && scope != DefaultScope && err == nil {
+			b.mu.Lock()
+			if cur, ok := b.scopes[scope]; ok && cur == s {
+				if cur.pinned {
+					if cur.refs > 0 {
+						cur.refs--
+					}
+				} else {
+					cur.pinned = true
+				}
+			}
+			b.mu.Unlock()
+			return
+		}
+		b.releaseSubscription(scope, epoch)
+	}()
 
 	var subClosedCh <-chan struct{}
 	if sub != nil {
@@ -683,7 +705,7 @@ func (b *Broadcaster) releaseSubscriptionLocked(scope string, epoch uint64) {
 	if s.refs > 0 {
 		s.refs--
 	}
-	if scope != DefaultScope && s.refs == 0 {
+	if scope != DefaultScope && s.refs == 0 && !s.pinned {
 		stopScopeTimerLocked(s)
 		s.dirty = false
 		delete(b.scopes, scope)
