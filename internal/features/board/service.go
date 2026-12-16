@@ -1035,7 +1035,26 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			s.streamCreatedNS.Store(createdNS)
 			s.bindMu.Unlock()
 		}
-		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
+		// Bind starts delivery before its post-bind identity check. Hold
+		// callbacks at the service boundary until Info verifies that this
+		// consumer is still the one inspected above; rejected attempts must
+		// not write rows/checkpoints that a later source could inherit.
+		bindingReady := make(chan struct{})
+		var bindingAccepted atomic.Bool
+		releaseBinding := sync.OnceFunc(func() { close(bindingReady) })
+		verifiedProject := func(projectCtx context.Context, event *rita.Event) error {
+			select {
+			case <-bindingReady:
+			case <-projectCtx.Done():
+				return projectCtx.Err()
+			}
+			if !bindingAccepted.Load() {
+				return errors.New("reactor binding failed post-bind verification")
+			}
+			return s.projectEvent(projectCtx, event)
+		}
+		if err := reactor.Bind(ctx, verifiedProject); err != nil {
+			releaseBinding()
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
 			continue
 		}
@@ -1051,6 +1070,10 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		// unavailable until a consumer passes verification).
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
+			// Open the callback gate as rejected before Unbind so any
+			// delivery already waiting on it returns an error without
+			// mutating the projection.
+			releaseBinding()
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			unbindErr := reactor.Unbind(unbindCtx)
 			cancel()
@@ -1074,6 +1097,8 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			}
 			continue
 		}
+		bindingAccepted.Store(true)
+		releaseBinding()
 		s.stoppedDuringReplay.Store(false)
 		return reactor, pending, createdNS, replayedBeforeBind, nil
 	}
