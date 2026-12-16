@@ -946,7 +946,11 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			rCopy := reactor
 			s.activeReactor.Store(&rCopy)
 		}
-		s.stoppedDuringReplay.Store(false)
+		// Keep stoppedDuringReplay set until the post-bind verification
+		// below passes and this consumer is accepted: clearing it here
+		// would reopen the read gate for a consumer that verification
+		// may still reject (and a failed fallback bind must remain
+		// unavailable until a consumer passes verification).
 		postInfo, err := reactor.Info(ctx)
 		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
 			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -972,6 +976,7 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			}
 			continue
 		}
+		s.stoppedDuringReplay.Store(false)
 		return reactor, pending, createdNS, replayedBeforeBind, nil
 	}
 	return nil, 0, 0, 0, lastErr
