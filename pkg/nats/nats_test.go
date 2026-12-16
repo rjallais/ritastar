@@ -142,3 +142,14 @@ func TestStartEmptyStoreDirClearDataUsesDefaultBase(t *testing.T) {
 		t.Fatalf("jetstream dir under default base: info=%v err=%v, want existing directory", info, err)
 	}
 }
+
+func TestSyncDirSucceedsOnTempDir(t *testing.T) {
+	t.Parallel()
+
+	// On Windows syncDir skips the fsync that would fail on a read-only
+	// directory handle; on POSIX platforms it performs a real sync.
+	// Either way a first start with a new StoreDir must proceed.
+	if err := syncDir(t.TempDir()); err != nil {
+		t.Fatalf("syncDir(tempdir): %v", err)
+	}
+}

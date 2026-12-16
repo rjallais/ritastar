@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -23,6 +24,14 @@ func isPathSeparator(r rune) bool {
 
 // syncDir fsyncs one directory so its entries are durable.
 func syncDir(path string) error {
+	if runtime.GOOS == "windows" {
+		// Syncing a read-only directory handle fails on Windows, which
+		// would abort a first start with a new StoreDir before the
+		// listener opens. Skip the parent sync there (file-level
+		// SyncAlways still applies); POSIX platforms keep the sync and
+		// its error return.
+		return nil
+	}
 	dir, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("open dir %q for sync (parent must be readable for directory-entry sync): %w", path, err)
