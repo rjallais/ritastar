@@ -1107,8 +1107,17 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			err = rita.ErrNoEvents
 		}
 		if err == nil {
-			emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
-			seq, err = s.es.Append(ctx, emitted)
+			// Stream-identity precondition: if the stream was replaced
+			// since Evolve supplied this decision, the sequence
+			// precondition alone could coincidentally pass against the
+			// new stream's subject history. Fail as a conflict so the
+			// retry reloads the aggregate and decides again.
+			if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
+				err = rita.ErrSequenceConflict
+			} else {
+				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
+				seq, err = s.es.Append(ctx, emitted)
+			}
 		}
 		if err == nil {
 			synced := true
