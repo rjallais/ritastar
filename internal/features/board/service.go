@@ -1735,10 +1735,6 @@ func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
 }
 
 func (s *Service) resetReactorCursor(ctx context.Context) error {
-	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
-		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
-	}
-
 	resetCh := make(chan struct{})
 	s.resetMu.Lock()
 	s.resetDone = resetCh
@@ -1774,6 +1770,14 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 		return markReplayIncompleteTx(tx, int64(gen))
 	}); err != nil {
 		return err
+	}
+	// Delete the durable only after the SQLite clear commits: if the
+	// clear fails, both the checkpoint and the consumer identity remain
+	// intact, so fallback/startup recovery takes the retained path
+	// instead of interpreting a recreated consumer as a source change
+	// and clearing the surviving projection a second time.
+	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
+		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
 	// Apply the new zero baseline only after the SQLite clear commits:
 	// pre-clear failures keep the existing checkpoint and broadcaster

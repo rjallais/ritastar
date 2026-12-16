@@ -563,6 +563,19 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if !strings.Contains(body, `value="`+wantTitle+`"`) {
 		t.Fatalf("expected sanitized draft %q in input value", wantTitle)
 	}
+
+	// A signed-in Index 200 response must carry the private cache policy
+	// as well (the assertion above only covers the auth-disabled render).
+	h.SetAuthEnabled(true)
+	idxReq := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(auth.WithUser(ctx, &auth.User{ID: "user-1", Role: auth.RoleMember}))
+	idxRec := httptest.NewRecorder()
+	h.Index(idxRec, idxReq)
+	if idxRec.Code != http.StatusOK {
+		t.Fatalf("signed-in Index status = %d, want 200", idxRec.Code)
+	}
+	if got := idxRec.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("signed-in Index Cache-Control = %q, want %q", got, "private, no-store")
+	}
 }
 
 func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {

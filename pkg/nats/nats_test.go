@@ -70,11 +70,46 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 }
 
 func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
-	t.Parallel()
+	// Not parallel: t.Chdir changes the process-wide working directory.
+	// Run inside a disposable fixture tree with sentinel files so a guard
+	// regression (refusal bypassed, RemoveAll executed) is observed as
+	// missing sentinels instead of deleting real files.
+	tmp := t.TempDir()
+	fixture := filepath.Join(tmp, "fixture")
+	work := filepath.Join(fixture, "work")
+	xDir := filepath.Join(work, "x")
+	fixtureX := filepath.Join(fixture, "x")
+	for _, dir := range []string{work, xDir, fixtureX} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %q: %v", dir, err)
+		}
+	}
+	sentinels := map[string]string{
+		filepath.Join(tmp, "sentinel.txt"):      "tmp",
+		filepath.Join(fixture, "sentinel.txt"):  "fixture",
+		filepath.Join(work, "sentinel.txt"):     "work",
+		filepath.Join(xDir, "sentinel.txt"):     "x",
+		filepath.Join(fixtureX, "sentinel.txt"): "fixture-x",
+	}
+	for path, content := range sentinels {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile %q: %v", path, err)
+		}
+	}
+	t.Chdir(work)
 
 	for _, dir := range []string{".", "./", "x/.", "x/..", "x/../y", "../x"} {
 		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
 			t.Fatalf("Start(StoreDir=%q, ClearData) succeeded, want refusal", dir)
+		}
+		for path, want := range sentinels {
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("after Start(%q): sentinel %s unreadable: %v", dir, path, err)
+			}
+			if string(got) != want {
+				t.Fatalf("after Start(%q): sentinel %s = %q, want %q", dir, path, got, want)
+			}
 		}
 	}
 }

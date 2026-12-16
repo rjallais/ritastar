@@ -63,7 +63,21 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 		t.Fatal("blocked acquire did not return after ctx deadline")
 	}
 
-	// Drain the queued writer and the abandoned reader's cleanup path.
+	// Drain the queued writer, then verify the canceled reader's cleanup
+	// release: a fresh writer must acquire promptly. Without the cleanup
+	// release this blocks (the leaked read lock is never granted), so the
+	// deadline distinguishes a leak from a completed drain.
 	releaseHolder()
 	<-writerDone
+	acquired := make(chan struct{})
+	go func() {
+		defer close(acquired)
+		store.closeMu.Lock()
+		store.closeMu.Unlock()
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled reader leaked its read lock")
+	}
 }

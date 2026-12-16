@@ -143,36 +143,45 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	timeout := cmp.Or(cfg.ReadyTimeout, 10*time.Second)
 
 	storeDir := ""
-	if cfg.StoreDir != "" {
+	rawStoreDir := cfg.StoreDir
+	if rawStoreDir == "" && !cfg.ClearData {
+		// Resolve the empty value to NATS' existing default base
+		// (TMPDIR/nats, jetstream child below it) so the same synced
+		// setup runs before the listener opens, preserving the default
+		// location across restarts. ClearData with no explicit dir
+		// keeps the previous no-op resolution.
+		rawStoreDir = filepath.Join(os.TempDir(), "nats")
+	}
+	if rawStoreDir != "" {
 		if cfg.ClearData {
-			parts := strings.FieldsFunc(cfg.StoreDir, isPathSeparator)
+			parts := strings.FieldsFunc(rawStoreDir, isPathSeparator)
 			if len(parts) > 0 && parts[len(parts)-1] == "." {
-				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", cfg.StoreDir)
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", rawStoreDir)
 			}
 			for _, part := range parts {
 				if part == ".." {
-					return nil, fmt.Errorf("clear NATS store dir %q: refusing ambiguous '..' reset path", cfg.StoreDir)
+					return nil, fmt.Errorf("clear NATS store dir %q: refusing ambiguous '..' reset path", rawStoreDir)
 				}
 			}
 		}
 		// Resolve to an absolute path first so ClearData, the ancestor walk,
 		// and the server all operate on the exact same directory even if
 		// StoreDir contains ".." or the process later changes cwd.
-		absStoreDir, err := filepath.Abs(filepath.Clean(cfg.StoreDir))
+		absStoreDir, err := filepath.Abs(filepath.Clean(rawStoreDir))
 		if err != nil {
-			return nil, fmt.Errorf("resolve NATS store dir %q: %w", cfg.StoreDir, err)
+			return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
 		}
 		storeDir = absStoreDir
 		if cfg.ClearData {
 			if filepath.Dir(storeDir) == storeDir {
-				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", cfg.StoreDir)
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", rawStoreDir)
 			}
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
 		}
 		if err := os.MkdirAll(storeDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create NATS store dir %q: %w", cfg.StoreDir, err)
+			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
 		}
 		// Sync storeDir and every ancestor on each startup (not only
 		// newly created components, so a failed first attempt that left
@@ -237,6 +246,19 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if err := syncDir(storeDir); err != nil {
 			return nil, err
 		}
+		// If the jetstream child is (or contains) a symlink, sync the
+		// resolved ancestor chain too: the entry that must be durable
+		// may live in the redirect target's parent, not in storeDir.
+		if err := syncIntermediateSymlinkParents(jetstreamDir, syncChain); err != nil {
+			return nil, err
+		}
+		resolvedJetstreamDir, err := filepath.EvalSymlinks(jetstreamDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve jetstream store dir %q: %w", jetstreamDir, err)
+		}
+		if err := syncChain(resolvedJetstreamDir); err != nil {
+			return nil, err
+		}
 	}
 
 	// SyncAlways makes every JetStream write fsync before it is visible as
@@ -292,7 +314,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 
 	log.Info("embedded NATS JetStream ready",
 		slog.String("url", ns.ClientURL()),
-		slog.String("store_dir", cfg.StoreDir),
+		slog.String("store_dir", storeDir),
 	)
 
 	return &EmbeddedServer{
