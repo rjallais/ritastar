@@ -1221,7 +1221,7 @@ func mergeStreamContext(sd *streamDeadline, reqCtx context.Context, writeGrace t
 func (h *Handlers) mutateItem(
 	w http.ResponseWriter,
 	r *http.Request,
-	fn func(ctx context.Context, id, actor string) (bool, error),
+	fn func(ctx context.Context, id, actor string) (bool, uint64, error),
 ) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
@@ -1250,7 +1250,7 @@ func (h *Handlers) mutateItem(
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
 
-	synced, err := fn(ctx, id, actor)
+	synced, epoch, err := fn(ctx, id, actor)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidItemID):
@@ -1276,7 +1276,7 @@ func (h *Handlers) mutateItem(
 		}
 		defer h.closeSSE(ctx, sse)
 		patch := map[string]any{
-			"_deleteAcked": map[string]bool{id: true},
+			"_deleteAcked": map[string]uint64{id: epoch},
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Delete saved; board update may appear shortly."

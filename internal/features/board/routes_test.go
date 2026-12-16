@@ -55,16 +55,19 @@ func TestRegisterRoutesRejectsCrossOriginPosts(t *testing.T) {
 
 	cases := []struct {
 		name   string
+		path   string
 		origin string
 		want   int
 	}{
-		{name: "cross-origin rejected", origin: "https://evil.example", want: http.StatusForbidden},
-		{name: "same-origin reaches auth guard", origin: "http://example.com", want: http.StatusUnauthorized},
-		{name: "no origin reaches auth guard", origin: "", want: http.StatusUnauthorized},
+		{name: "cross-origin rejected", path: "/board/items", origin: "https://evil.example", want: http.StatusForbidden},
+		{name: "same-origin reaches auth guard", path: "/board/items", origin: "http://example.com", want: http.StatusUnauthorized},
+		{name: "no origin reaches auth guard", path: "/board/items", origin: "", want: http.StatusUnauthorized},
+		{name: "replay cross-origin rejected", path: "/board/replay", origin: "https://evil.example", want: http.StatusForbidden},
+		{name: "replay same-origin reaches auth guard", path: "/board/replay", origin: "http://example.com", want: http.StatusUnauthorized},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+			req := httptest.NewRequest(http.MethodPost, tc.path, nil)
 			req.Header.Set("Datastar-Request", "true")
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
@@ -72,7 +75,7 @@ func TestRegisterRoutesRejectsCrossOriginPosts(t *testing.T) {
 			rec := httptest.NewRecorder()
 			r.ServeHTTP(rec, req)
 			if rec.Code != tc.want {
-				t.Fatalf("POST /board/items Origin=%q = %d, want %d", tc.origin, rec.Code, tc.want)
+				t.Fatalf("POST %s Origin=%q = %d, want %d", tc.path, tc.origin, rec.Code, tc.want)
 			}
 		})
 	}

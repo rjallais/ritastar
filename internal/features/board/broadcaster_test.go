@@ -619,39 +619,40 @@ func TestBroadcasterClosePreventsTrailingRelease(t *testing.T) {
 }
 
 func TestBroadcasterRevisionAdvancesDuringCoalescing(t *testing.T) {
-	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
 
-	b := board.NewBroadcaster(0, board.WithCoalesceWindow(150*time.Millisecond))
-	defer b.Close()
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(150*time.Millisecond))
+		defer b.Close()
 
-	rev0 := b.Revision()
-	b.Publish(1)
-	_, genAfterFirst := b.State()
-	rev1 := b.Revision()
-	if rev1 <= rev0 {
-		t.Fatalf("Revision after first publish = %d, want > %d", rev1, rev0)
-	}
+		rev0 := b.Revision()
+		b.Publish(1)
+		_, genAfterFirst := b.State()
+		rev1 := b.Revision()
+		if rev1 <= rev0 {
+			t.Fatalf("Revision after first publish = %d, want > %d", rev1, rev0)
+		}
 
-	// Subsequent burst publishes keep DefaultScope.gen unchanged while advancing Revision immediately.
-	b.Publish(2)
-	b.Publish(3)
-	if _, genDuringBurst := b.State(); genDuringBurst != genAfterFirst {
-		t.Fatalf("DefaultScope gen changed inside coalesce window: got %d, want %d", genDuringBurst, genAfterFirst)
-	}
-	revBurst := b.Revision()
-	if revBurst != rev1+2 {
-		t.Fatalf("Revision during burst = %d, want %d", revBurst, rev1+2)
-	}
+		// Subsequent burst publishes keep DefaultScope.gen unchanged while advancing Revision immediately.
+		b.Publish(2)
+		b.Publish(3)
+		if _, genDuringBurst := b.State(); genDuringBurst != genAfterFirst {
+			t.Fatalf("DefaultScope gen changed inside coalesce window: got %d, want %d", genDuringBurst, genAfterFirst)
+		}
+		revBurst := b.Revision()
+		if revBurst != rev1+2 {
+			t.Fatalf("Revision during burst = %d, want %d", revBurst, rev1+2)
+		}
 
-	b.BeginReplay()
-	revReplayStart := b.Revision()
-	b.EndReplay()
-	revReplayEnd := b.Revision()
-	b.Reset()
-	revReset := b.Revision()
-	if !(revBurst < revReplayStart && revReplayStart < revReplayEnd && revReplayEnd < revReset) {
-		t.Fatalf("expected strictly monotonic revisions across replay/reset: %d < %d < %d < %d", revBurst, revReplayStart, revReplayEnd, revReset)
-	}
+		b.BeginReplay()
+		revReplayStart := b.Revision()
+		b.EndReplay()
+		revReplayEnd := b.Revision()
+		b.Reset()
+		revReset := b.Revision()
+		if !(revBurst < revReplayStart && revReplayStart < revReplayEnd && revReplayEnd < revReset) {
+			t.Fatalf("expected strictly monotonic revisions across replay/reset: %d < %d < %d < %d", revBurst, revReplayStart, revReplayEnd, revReset)
+		}
+	})
 }
 
 func TestBroadcasterSubscribeDuringReplayUsesReleasedBaseline(t *testing.T) {

@@ -748,7 +748,6 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		id = clientID
 		idempotent = true
 	}
-	sourceEpoch := s.streamEpoch.Load()
 	seq, synced, _, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
@@ -761,12 +760,17 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			}
 			normActor := NormalizeActor(actor)
 			agg := &ItemAggregate{ID: id}
+			// Capture epoch+sequence together during verification (the
+			// decide gate is already released here): a replacement
+			// before this capture is reflected in both loads, and the
+			// epoch check in waitSynced fences any later replacement.
+			dupEpoch := s.streamEpoch.Load()
 			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
 				return "", false, false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
-				return id, s.waitSynced(ctx, waitSeq, sourceEpoch), false, nil
+				return id, s.waitSynced(ctx, waitSeq, dupEpoch), false, nil
 			}
 			return "", false, false, ErrItemAlreadyExists
 		}
@@ -796,9 +800,9 @@ func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint
 
 // DeleteItem removes an existing item through Rita, returning whether the
 // SQLite projection caught up within the bounded wait.
-func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error) {
-	_, synced, _, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
-	return synced, err
+func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, uint64, error) {
+	_, synced, epoch, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+	return synced, epoch, err
 }
 
 // startLocked provisions and binds the reactor and returns the absolute
@@ -1197,7 +1201,14 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 	if err != nil {
 		return 0, false, 0, err
 	}
-	defer release()
+	released := false
+	releaseGate := func() {
+		if !released {
+			released = true
+			release()
+		}
+	}
+	defer releaseGate()
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
 	cmd := &rita.Command{
@@ -1235,6 +1246,12 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			}
 		}
 		if err == nil {
+			// Append is fenced by the gate + epoch precondition above:
+			// release before the projection wait so other commands and
+			// Close are not blocked for the wait's duration. waitSynced
+			// retains its epoch/reset checks against a concurrent
+			// rebuild confirming this sequence.
+			releaseGate()
 			synced := true
 			if len(emitted) > 0 && seq > 0 {
 				synced = s.waitSynced(ctx, seq, sourceEpoch)
@@ -1252,6 +1269,8 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
+			// Release the gate before that wait (see append path).
+			releaseGate()
 			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
 			return evolveSeq, synced, sourceEpoch, nil
 		}
