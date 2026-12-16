@@ -12,6 +12,13 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 	t.Parallel()
 
 	store := &Store{}
+	readerAcquired := make(chan struct{}, 1)
+	store.readerCleanupAcquired = func() {
+		select {
+		case readerAcquired <- struct{}{}:
+		default:
+		}
+	}
 
 	// Uncontended admission succeeds and releases cleanly.
 	release, err := store.acquireOpenRLock(context.Background())
@@ -63,12 +70,18 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 		t.Fatal("blocked acquire did not return after ctx deadline")
 	}
 
-	// Drain the queued writer, then verify the canceled reader's cleanup
-	// release: a fresh writer must acquire promptly. Without the cleanup
-	// release this blocks (the leaked read lock is never granted), so the
+	// Drain the queued writer, confirm the canceled reader actually
+	// reached acquisition (its cleanup signal), then verify its release:
+	// a fresh writer must acquire promptly. Without the cleanup release
+	// this blocks (the leaked read lock is never granted), so the
 	// deadline distinguishes a leak from a completed drain.
 	releaseHolder()
 	<-writerDone
+	select {
+	case <-readerAcquired:
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled reader never acquired the read lock")
+	}
 	acquired := make(chan struct{})
 	go func() {
 		defer close(acquired)

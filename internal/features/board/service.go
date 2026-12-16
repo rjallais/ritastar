@@ -478,7 +478,7 @@ func (s *Service) Replay(ctx context.Context) error {
 						if s.hub.suppressingBroadcast() {
 							s.hub.EndReplay()
 						} else {
-							s.hub.NotifyScope(DefaultScope)
+							s.hub.NotifyAllScopes()
 						}
 						s.readyMu.Lock()
 						s.replayTarget.Store(0)
@@ -906,7 +906,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if rebuilt {
 		expectedCreatedNS = 0
 	}
-	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS)
+	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS, preflightCreatedNS)
 	if errors.Is(err, errReactorIdentityMismatch) {
 		if rebuilt {
 			return 0, false, err
@@ -924,7 +924,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 		checkpoint = 0
 		rebuilt = true
-		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
+		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0, 0)
 		if err != nil {
 			return 0, false, err
 		}
@@ -943,15 +943,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 	}
 
-	// A consumer identity different from the preflight one means the
-	// source changed between preflight and bind (replacement stream, or
-	// the durable was recreated externally): advance the stream epoch
-	// so in-flight waits from the predecessor cannot be confirmed by
-	// this stream's sequences. Same-stream consumer recreation that
-	// matches preflight identity does not advance it.
-	if preflightCreatedNS != 0 && createdNS != 0 && createdNS != preflightCreatedNS {
-		s.streamEpoch.Add(1)
-	}
 	s.reactor = reactor
 	if !rebuilt {
 		s.verifiedComplete.Store(true)
@@ -963,9 +954,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	// Wake streams waiting in WaitAfterGen: reopening reads without a
 	// rebuild (fallback/retained bind) changes no scope generation, and
 	// Seed does not release when the checkpoint matches the already
-	// released sequence. NotifyScope is a no-op while a destructive
+	// released sequence. NotifyAllScopes is a no-op while a destructive
 	// rebuild suppresses broadcast (EndReplay owns that release).
-	s.hub.NotifyScope(DefaultScope)
+	s.hub.NotifyAllScopes()
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
 		slog.Uint64("checkpoint_seq", checkpoint),
@@ -996,7 +987,7 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, preflightCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
@@ -1036,6 +1027,14 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			s.bindMu.Lock()
 			s.streamCreatedNS.Store(createdNS)
 			s.bindMu.Unlock()
+		}
+		// Source fence before Bind on the rebuilt path (expected==0 is
+		// accepted unconditionally): if the provisioned consumer's
+		// identity differs from preflight's, the source changed between
+		// preflight and bind. Advance the epoch before successor
+		// callbacks or handles can satisfy predecessor waits.
+		if preflightCreatedNS != 0 && createdNS != 0 && createdNS != preflightCreatedNS {
+			s.streamEpoch.Add(1)
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
@@ -1243,6 +1242,13 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			return seq, synced, nil
 		}
 		if errors.Is(err, rita.ErrNoEvents) {
+			// Revalidate the stream epoch before acknowledging a no-op:
+			// if the source changed since Evolve, reload and decide
+			// again instead of reporting the old decision as saved.
+			if s.streamEpoch.Load() != sourceEpoch {
+				lastErr = rita.ErrSequenceConflict
+				continue
+			}
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
@@ -1414,7 +1420,7 @@ func (s *Service) publishReplayComplete(target, gen uint64) {
 	if s.hub.suppressingBroadcast() {
 		s.hub.EndReplay()
 	} else {
-		s.hub.NotifyScope(DefaultScope)
+		s.hub.NotifyAllScopes()
 	}
 	s.replayTarget.Store(0)
 	s.ready.Store(true)

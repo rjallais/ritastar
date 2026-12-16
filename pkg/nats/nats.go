@@ -165,7 +165,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	}
 	if rawStoreDir != "" {
 		if cfg.ClearData && explicitStoreDir {
-			parts := strings.FieldsFunc(rawStoreDir, isPathSeparator)
+			volume := filepath.VolumeName(rawStoreDir)
+			parts := strings.FieldsFunc(rawStoreDir[len(volume):], isPathSeparator)
+			if volume != "" && len(parts) == 0 {
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing volume-only reset target", rawStoreDir)
+			}
 			if len(parts) > 0 && parts[len(parts)-1] == "." {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", rawStoreDir)
 			}

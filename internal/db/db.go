@@ -21,6 +21,10 @@ type Store struct {
 	*toolbeltdb.Database
 	closeMu sync.RWMutex
 	closed  atomic.Bool
+	// readerCleanupAcquired, when set, is invoked by the cancellation
+	// cleanup goroutine once it acquires the read lock (before
+	// releasing it), making cleanup progress observable to tests.
+	readerCleanupAcquired func()
 }
 
 // Open opens (and migrates) the SQLite read-model database at path.
@@ -84,6 +88,9 @@ func (s *Store) acquireOpenRLock(ctx context.Context) (func(), error) {
 	case <-ctx.Done():
 		go func() {
 			<-acquired
+			if hook := s.readerCleanupAcquired; hook != nil {
+				hook()
+			}
 			s.closeMu.RUnlock()
 		}()
 		return nil, ctx.Err()

@@ -118,6 +118,7 @@ type Handlers struct {
 	patchesSent        atomic.Uint64
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
+	streams            atomic.Int64
 	// sessionLookups tracks in-flight background session revalidations
 	// keyed by token (see sessionStillAuthenticated): streams sharing a
 	// token share one lookup, streams with different tokens run their own
@@ -280,7 +281,9 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 		if err != nil {
 			return renderedBoard{}, err
 		}
-		return renderBoardRegion(readCtx, toBoardView(snap, access))
+		view := toBoardView(snap, access)
+		view.StreamEpoch = h.service.streamEpoch.Load()
+		return renderBoardRegion(readCtx, view)
 	})
 }
 
@@ -566,6 +569,10 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			sse := h.newOneShotSSE(w, r)
 			if sse == nil {
+				// The update committed but the pending notice cannot be
+				// sent: respond explicitly instead of an empty success
+				// that would leave the row showing its previous state.
+				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 				return
 			}
 			defer h.closeSSE(ctx, sse)
@@ -644,6 +651,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 				id: {
 					"title": normTitle,
 					"seq":   seq,
+					"epoch": h.service.streamEpoch.Load(),
 				},
 			},
 		}
@@ -715,6 +723,11 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// maxBoardStreams bounds simultaneously admitted SSE streams (each can
+// pin a distinct item scope) independently of write permissions, so
+// unauthenticated readers cannot claim unbounded long-lived capacity.
+const maxBoardStreams = 512
+
 // Stream pushes live SQLite read-model updates over Datastar SSE whenever the Rita reactor commits.
 func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	reqCtx := r.Context()
@@ -730,6 +743,13 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	if h.streams.Add(1) > maxBoardStreams {
+		h.streams.Add(-1)
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	defer h.streams.Add(-1)
 
 	// A stopped projector (Close with no verified replacement binding)
 	// must not admit live streams: report unavailable instead of
@@ -855,7 +875,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
 			return
 		}
-		_, scopeGenBefore := sub.State()
+		_, scopeGenBefore, subClosed := sub.StateWithStatus()
+		if subClosed {
+			return
+		}
 		rebuildGenBefore := h.service.rebuildGeneration()
 		rebuilding, resetCh := h.service.rebuildState()
 		if resetCh != nil {
@@ -918,6 +941,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					continue
 				} else {
 					revRetries = 0
+					if _, _, subClosed := sub.StateWithStatus(); subClosed {
+						return
+					}
 					sd.setFrame(defaultSSEWriteTimeout)
 					if err := sse.PatchElements(rendered.HTML); err != nil {
 						return
@@ -1442,6 +1468,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		access = opts.access
 	}
 	view := toBoardView(opts.snap, access)
+	view.StreamEpoch = h.service.streamEpoch.Load()
 	view.RenameItemID = opts.renameItemID
 	view.RenameTitle = opts.renameTitle
 	view.RenameError = opts.renameError
@@ -1719,6 +1746,9 @@ func (h *Handlers) newOneShotSSE(w http.ResponseWriter, r *http.Request) *datast
 func responseWriterSupportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
 		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		if _, ok := w.(interface{ FlushError() error }); ok {
 			return true
 		}
 		if _, ok := w.(interface{ FlushError() error }); ok {

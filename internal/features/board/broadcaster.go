@@ -67,18 +67,26 @@ type ScopeSubscription struct {
 
 // State returns the scope's latest released sequence and generation.
 func (s *ScopeSubscription) State() (seq, gen uint64) {
+	seq, gen, _ = s.StateWithStatus()
+	return seq, gen
+}
+
+// StateWithStatus is State plus an explicit terminal flag: a closed or
+// epoch-replaced subscription reports closed=true, distinct from a valid
+// (0, 0) cursor on a live subscription.
+func (s *ScopeSubscription) StateWithStatus() (seq, gen uint64, closed bool) {
 	if s == nil || s.b == nil {
-		return 0, 0
+		return 0, 0, true
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
 	if s.closed || s.epoch != s.b.epoch {
-		return 0, 0
+		return 0, 0, true
 	}
 	if st, ok := s.b.scopes[s.scope]; ok {
-		return st.seq, st.gen
+		return st.seq, st.gen, false
 	}
-	return 0, 0
+	return 0, 0, false
 }
 
 // WaitAfterGen blocks until this scope's generation exceeds afterGen or ctx ends.
@@ -459,6 +467,24 @@ func (b *Broadcaster) NotifyScope(scope string) {
 	stopScopeTimerLocked(s)
 	b.gen++
 	b.releaseScopeLocked(s, s.seq, b.gen, time.Now())
+}
+
+// NotifyAllScopes wakes waiters on every tracked scope once, used when
+// the board-wide read gate reopens (e.g. a fallback bind) so item streams
+// waiting through the gate recheck reads immediately instead of at their
+// next keepalive. Normal item publications remain scoped.
+func (b *Broadcaster) NotifyAllScopes() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.suppressBroadcast {
+		return
+	}
+	b.gen++
+	now := time.Now()
+	for _, s := range b.scopes {
+		stopScopeTimerLocked(s)
+		b.releaseScopeLocked(s, s.seq, b.gen, now)
+	}
 }
 
 // Reset notifies waiters after the read model was cleared back to sequence 0.

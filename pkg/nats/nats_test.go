@@ -1,10 +1,13 @@
 package nats
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 )
 
@@ -26,6 +29,9 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 
 	if err := os.Symlink("../x/deep", filepath.Join(aDir, "sub")); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
 		t.Fatalf("Symlink a/sub: %v", err)
 	}
 	if err := os.Symlink("sub/../z", filepath.Join(aDir, "link")); err != nil {

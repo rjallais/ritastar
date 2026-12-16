@@ -101,10 +101,28 @@ func TestSessionStillAuthenticated(t *testing.T) {
 	}
 }
 
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (n int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
+}
+
 func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
-	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+	logBuf := &syncBuffer{}
+	log := logger.New(logger.Options{Level: "debug", Output: logBuf})
 
 	store, err := db.Open(ctx, filepath.Join(tmpDir, "stream-auth.sqlite"), false)
 	if err != nil {
@@ -245,6 +263,11 @@ readyForAuthFlip:
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for open SSE stream to close after SetAuthEnabled(true)")
+	}
+	// The handler itself must have exited (its deferred telemetry log),
+	// not merely the client scanner seeing EOF for another reason.
+	if !strings.Contains(logBuf.String(), "board sse telemetry") {
+		t.Fatalf("expected handler telemetry log on auth-cancel exit, got:\n%s", logBuf.String())
 	}
 
 	// Reconnecting as an unauthenticated viewer with the stale ?a=admin

@@ -3,6 +3,7 @@ package board_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -180,45 +181,67 @@ func TestBroadcasterScopedInvalidation(t *testing.T) {
 }
 
 func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
-	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0, board.WithCoalesceWindow(60*time.Millisecond))
+		defer b.Close()
 
-	b := board.NewBroadcaster(0, board.WithCoalesceWindow(60*time.Millisecond))
-	defer b.Close()
+		_, gen0 := b.State()
 
-	_, gen0 := b.State()
+		// First update after idle must release immediately.
+		b.Publish(1)
+		if seq, gen := b.State(); seq != 1 || gen != gen0+1 {
+			t.Fatalf("after first publish State() = (%d, %d), want (1, %d)", seq, gen, gen0+1)
+		}
 
-	// First update after idle must release immediately.
-	b.Publish(1)
-	if seq, gen := b.State(); seq != 1 || gen != gen0+1 {
-		t.Fatalf("after first publish State() = (%d, %d), want (1, %d)", seq, gen, gen0+1)
-	}
+		// Block a WaitAtLeast waiter BEFORE the burst, then assert it
+		// returns on sequence alone (yielding only, without advancing
+		// the fake clock to the coalesce timer's trailing edge) while
+		// SSE WaitAfterGen wakeups still collapse into one release.
+		waitErr := make(chan error, 1)
+		go func() { waitErr <- b.WaitAtLeast(context.Background(), 4) }()
+		synctest.Wait()
 
-	// Burst updates inside the coalesce window must still unblock WaitAtLeast immediately
-	// while collapsing SSE WaitAfterGen wakeups into a single trailing-edge release.
-	b.Publish(2)
-	b.Publish(3)
-	b.Publish(4)
+		b.Publish(2)
+		b.Publish(3)
+		b.Publish(4)
 
-	syncCtx, cancelSync := context.WithTimeout(t.Context(), 10*time.Millisecond)
-	defer cancelSync()
-	if err := b.WaitAtLeast(syncCtx, 4); err != nil {
-		t.Fatalf("WaitAtLeast should not be delayed by coalesce window: %v", err)
-	}
+		returned := false
+		for range 1000 {
+			select {
+			case err := <-waitErr:
+				if err != nil {
+					t.Fatalf("WaitAtLeast should not be delayed by coalesce window: %v", err)
+				}
+				returned = true
+			default:
+				runtime.Gosched()
+			}
+			if returned {
+				break
+			}
+		}
+		if !returned {
+			t.Fatal("WaitAtLeast waiter did not return before trailing-edge timer")
+		}
+		if stats := b.Stats(); stats.Releases != 1 {
+			t.Fatalf("Releases before trailing edge = %d, want 1", stats.Releases)
+		}
 
-	waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
-	defer cancelWait()
-	seq, gen, err := b.WaitAfterGen(waitCtx, gen0+1)
-	if err != nil {
-		t.Fatalf("WaitAfterGen trailing edge failed: %v", err)
-	}
-	if seq != 4 || gen != gen0+2 {
-		t.Fatalf("trailing WaitAfterGen = (seq=%d, gen=%d), want (4, %d)", seq, gen, gen0+2)
-	}
+		waitCtx, cancelWait := context.WithTimeout(context.Background(), time.Second)
+		defer cancelWait()
+		seq, gen, err := b.WaitAfterGen(waitCtx, gen0+1)
+		if err != nil {
+			t.Fatalf("WaitAfterGen trailing edge failed: %v", err)
+		}
+		if seq != 4 || gen != gen0+2 {
+			t.Fatalf("trailing WaitAfterGen = (seq=%d, gen=%d), want (4, %d)", seq, gen, gen0+2)
+		}
 
-	stats := b.Stats()
-	if stats.Publishes != 4 || stats.Releases != 2 || stats.Coalesced != 2 {
-		t.Fatalf("Stats() = %+v, want Publishes=4 Releases=2 Coalesced=2", stats)
-	}
+		stats := b.Stats()
+		if stats.Publishes != 4 || stats.Releases != 2 || stats.Coalesced != 2 {
+			t.Fatalf("Stats() = %+v, want Publishes=4 Releases=2 Coalesced=2", stats)
+		}
+	})
 }
 
 func TestBroadcasterAdvanceRevisionDoesNotChangeScopeState(t *testing.T) {
