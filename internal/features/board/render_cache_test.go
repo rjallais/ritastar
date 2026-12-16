@@ -23,6 +23,11 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 	t.Cleanup(releaseWorkers)
 	var calls atomic.Int32
 
+	// Deadline-bearing context for all callers so a blocked follower or
+	// leader cannot hang the test past the bounded completion waits.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
 	var wg sync.WaitGroup
 	results := make([]string, callers)
 	errs := make([]error, callers)
@@ -31,7 +36,7 @@ func TestFlightCacheCoalescesConcurrentCallers(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = cache.get(t.Context(), 42, func(context.Context) (string, error) {
+			results[idx], errs[idx] = cache.get(ctx, 42, func(context.Context) (string, error) {
 				if calls.Add(1) == 1 {
 					close(started)
 				}
