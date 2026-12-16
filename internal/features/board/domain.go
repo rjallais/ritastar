@@ -26,6 +26,7 @@ const (
 var (
 	ErrTitleEmpty        = errors.New("title is required")
 	ErrTitleTooLong      = errors.New("title must be 120 characters or fewer")
+	ErrStaleTitle        = errors.New("item title changed since the editor was opened")
 	ErrItemNotFound      = errors.New("item not found")
 	ErrItemAlreadyExists = errors.New("item already exists")
 	ErrInvalidItemID     = errors.New("invalid item ID")
@@ -70,10 +71,13 @@ type CmdToggleItem struct {
 	Actor     string
 }
 
-// CmdRenameItem requests renaming an existing item.
+// CmdRenameItem requests renaming an existing item. BaseTitle, when
+// non-empty, is the title the editor was opened with: the rename is
+// rejected with ErrStaleTitle if the current title no longer matches it.
 type CmdRenameItem struct {
-	Title string
-	Actor string
+	Title     string
+	Actor     string
+	BaseTitle string
 }
 
 // CmdDeleteItem requests deleting an existing item.
@@ -257,6 +261,9 @@ func (a *ItemAggregate) Decide(_ context.Context, cmd *rita.Command) ([]*rita.Ev
 		title, err := NormalizeTitle(c.Title)
 		if err != nil {
 			return nil, err
+		}
+		if c.BaseTitle != "" && c.BaseTitle != a.Title {
+			return nil, ErrStaleTitle
 		}
 		if title == a.Title {
 			return nil, nil

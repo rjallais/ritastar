@@ -106,6 +106,50 @@ func TestItemAggregateLifecycle(t *testing.T) {
 	}
 }
 
+func TestItemAggregateRenameRejectsStaleBaseline(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	agg := &ItemAggregate{ID: "item-1"}
+	createEvts, err := agg.Decide(ctx, &rita.Command{Data: &CmdCreateItem{Title: "Alpha", Actor: "alice"}})
+	if err != nil {
+		t.Fatalf("CmdCreateItem: %v", err)
+	}
+	if len(createEvts) == 0 {
+		t.Fatal("expected create event")
+	}
+	if err := agg.Evolve(ctx, createEvts[0]); err != nil {
+		t.Fatalf("Evolve create: %v", err)
+	}
+
+	if _, err := agg.Decide(ctx, &rita.Command{Data: &CmdRenameItem{Title: "Beta", Actor: "bob", BaseTitle: "Other"}}); !errors.Is(err, ErrStaleTitle) {
+		t.Fatalf("rename with stale baseline err = %v, want ErrStaleTitle", err)
+	}
+
+	renameEvts, err := agg.Decide(ctx, &rita.Command{Data: &CmdRenameItem{Title: "Beta", Actor: "bob", BaseTitle: "Alpha"}})
+	if err != nil || len(renameEvts) != 1 {
+		t.Fatalf("rename with matching baseline = %d events, err=%v; want 1, nil", len(renameEvts), err)
+	}
+	if err := agg.Evolve(ctx, renameEvts[0]); err != nil {
+		t.Fatalf("Evolve rename: %v", err)
+	}
+
+	// Empty baseline (legacy clients) still applies.
+	legacyEvts, err := agg.Decide(ctx, &rita.Command{Data: &CmdRenameItem{Title: "Gamma", Actor: "bob"}})
+	if err != nil || len(legacyEvts) != 1 {
+		t.Fatalf("rename with empty baseline = %d events, err=%v; want 1, nil", len(legacyEvts), err)
+	}
+	if err := agg.Evolve(ctx, legacyEvts[0]); err != nil {
+		t.Fatalf("Evolve legacy rename: %v", err)
+	}
+
+	// Stale baseline rejects even when the requested title equals the
+	// current title (would otherwise be a no-op success).
+	if _, err := agg.Decide(ctx, &rita.Command{Data: &CmdRenameItem{Title: "Gamma", Actor: "bob", BaseTitle: "Alpha"}}); !errors.Is(err, ErrStaleTitle) {
+		t.Fatalf("no-op rename with stale baseline err = %v, want ErrStaleTitle", err)
+	}
+}
+
 func TestIsValidItemID(t *testing.T) {
 	t.Parallel()
 

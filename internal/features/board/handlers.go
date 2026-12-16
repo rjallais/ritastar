@@ -64,6 +64,7 @@ type commandSignals struct {
 	Actor     string `json:"actor"`
 	Completed string `json:"completed"`
 	ClientID  string `json:"clientId"`
+	BaseTitle string `json:"baseTitle"`
 }
 
 // TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
@@ -614,9 +615,11 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
-	seq, synced, epoch, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
+	seq, synced, epoch, err := h.service.RenameItem(ctx, id, sigs.Title, actor, sigs.BaseTitle)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrStaleTitle):
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, "That item was renamed elsewhere. Reload to see the current title.")
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
 			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, err.Error())
 		case errors.Is(err, ErrInvalidItemID):
@@ -1633,6 +1636,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	sigs.Actor = r.PostFormValue("actor")
 	sigs.Completed = r.PostFormValue("completed")
 	sigs.ClientID = r.PostFormValue("clientId")
+	sigs.BaseTitle = r.PostFormValue("baseTitle")
 	return sigs, nil
 }
 

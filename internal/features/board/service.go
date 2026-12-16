@@ -794,8 +794,8 @@ func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, ac
 // within the bounded wait (including no-op renames against a lagging
 // projection), so the handler can surface pending state and keep the client
 // rename editor seeded with the acknowledged title.
-func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint64, bool, uint64, error) {
-	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
+func (s *Service) RenameItem(ctx context.Context, id, title, actor, baseTitle string) (uint64, bool, uint64, error) {
+	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor, BaseTitle: baseTitle})
 }
 
 // DeleteItem removes an existing item through Rita, returning whether the
