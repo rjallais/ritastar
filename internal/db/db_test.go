@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -23,14 +24,25 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 	// RWMutex a new reader then blocks in RLock until the writer has run,
 	// which is where a plain RLock would ignore ctx cancellation.
 	store.closeMu.RLock()
+	releaseHolder := sync.OnceFunc(store.closeMu.RUnlock)
+	defer releaseHolder()
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		store.closeMu.Lock()
 		store.closeMu.Unlock()
 	}()
-	// Give the writer goroutine time to queue on the lock.
-	time.Sleep(100 * time.Millisecond)
+	// Confirm the writer is actually queued before testing cancellation:
+	// while it is merely scheduled, TryRLock still succeeds (shared with
+	// the holder); once queued, TryRLock fails. Release every probe.
+	deadline := time.Now().Add(2 * time.Second)
+	for store.closeMu.TryRLock() {
+		store.closeMu.RUnlock()
+		if time.Now().After(deadline) {
+			t.Fatal("writer did not queue on closeMu")
+		}
+		time.Sleep(time.Millisecond)
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -52,6 +64,6 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 	}
 
 	// Drain the queued writer and the abandoned reader's cleanup path.
-	store.closeMu.RUnlock()
+	releaseHolder()
 	<-writerDone
 }

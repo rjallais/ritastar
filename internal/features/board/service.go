@@ -945,6 +945,12 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			s.reactor = nil
 			if err != nil {
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
+			} else if expectedCreatedNS != 0 {
+				// Retained startup: the caller owns the single reset and
+				// retries with expected identity 0. Resetting here would
+				// clear the projection, then the retry against the old
+				// expected identity would mismatch and clear it again.
+				return nil, 0, 0, 0, fmt.Errorf("reactor %q replaced during bind: %w", ReactorName, errReactorIdentityMismatch)
 			} else {
 				if resetErr := s.resetReactorCursor(ctx); resetErr != nil {
 					return nil, 0, 0, 0, resetErr

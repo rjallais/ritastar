@@ -68,3 +68,13 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 		t.Fatalf("expected traversed parent %q to be synced before .., got %v", xDeep, synced)
 	}
 }
+
+func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
+	t.Parallel()
+
+	for _, dir := range []string{".", "./", "x/.", "x/..", "x/../y", "../x"} {
+		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData) succeeded, want refusal", dir)
+		}
+	}
+}

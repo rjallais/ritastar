@@ -68,7 +68,12 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 	r.Route("/board", func(r chi.Router) {
 		r.Get("/stream", h.Stream)
 
+		// Origin protection runs before the role guards on both POST
+		// groups, so cross-site browser requests carrying a session
+		// cookie cannot reach mutations regardless of mount wiring.
+		crossOrigin := http.NewCrossOriginProtection()
 		r.Group(func(r chi.Router) {
+			r.Use(crossOrigin.Handler)
 			if opt.RequireAuth != nil {
 				r.Use(opt.RequireAuth)
 			}
@@ -79,6 +84,7 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 		})
 
 		r.Group(func(r chi.Router) {
+			r.Use(crossOrigin.Handler)
 			if opt.RequireAdmin != nil {
 				r.Use(opt.RequireAdmin)
 			}

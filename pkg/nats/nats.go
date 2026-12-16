@@ -14,6 +14,13 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+// isPathSeparator reports whether r separates path components on this OS.
+// Windows accepts both '/' and '\'. Other systems accept only '/', so
+// POSIX names containing '\' are unchanged.
+func isPathSeparator(r rune) bool {
+	return r == '/' || r == rune(filepath.Separator)
+}
+
 // syncDir fsyncs one directory so its entries are durable.
 func syncDir(path string) error {
 	dir, err := os.Open(path)
@@ -138,11 +145,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	storeDir := ""
 	if cfg.StoreDir != "" {
 		if cfg.ClearData {
-			rawTrimmed := strings.TrimRight(cfg.StoreDir, string(filepath.Separator))
-			if rawTrimmed == "." || strings.HasSuffix(rawTrimmed, string(filepath.Separator)+".") {
+			parts := strings.FieldsFunc(cfg.StoreDir, isPathSeparator)
+			if len(parts) > 0 && parts[len(parts)-1] == "." {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", cfg.StoreDir)
 			}
-			for part := range strings.SplitSeq(cfg.StoreDir, string(filepath.Separator)) {
+			for _, part := range parts {
 				if part == ".." {
 					return nil, fmt.Errorf("clear NATS store dir %q: refusing ambiguous '..' reset path", cfg.StoreDir)
 				}
@@ -214,6 +221,20 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			return nil, fmt.Errorf("resolve nats store dir %q: %w", storeDir, err)
 		}
 		if err := syncChain(resolvedDir); err != nil {
+			return nil, err
+		}
+		// Create the jetstream child NATS will use and sync its parent
+		// entry before the listener opens: NATS otherwise creates it via
+		// an unsynced plain MkdirAll on its default-limit path and then
+		// skips its synced creation path because the directory already
+		// exists, leaving acknowledged file-backed events unreachable
+		// after power loss. The parent sync runs even if the child
+		// already exists.
+		jetstreamDir := filepath.Join(storeDir, "jetstream")
+		if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
+		}
+		if err := syncDir(storeDir); err != nil {
 			return nil, err
 		}
 	}

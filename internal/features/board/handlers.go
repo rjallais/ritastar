@@ -688,6 +688,10 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 			if isDatastarRequest(r) {
 				sse := h.newOneShotSSE(w, r)
 				if sse == nil {
+					// No SSE channel to signal the pending state on:
+					// respond explicitly so the client's terminal
+					// event cannot be mistaken for rebuild completion.
+					http.Error(w, "Replay started; board update may appear shortly.", http.StatusServiceUnavailable)
 					return
 				}
 				defer h.closeSSE(ctx, sse)
@@ -1564,6 +1568,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	sigs.Title = r.PostFormValue("title")
 	sigs.Actor = r.PostFormValue("actor")
 	sigs.Completed = r.PostFormValue("completed")
+	sigs.ClientID = r.PostFormValue("clientId")
 	return sigs, nil
 }
 

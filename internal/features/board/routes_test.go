@@ -45,6 +45,39 @@ func TestItemIDParamDecodesExactlyOnce(t *testing.T) {
 	}
 }
 
+func TestRegisterRoutesRejectsCrossOriginPosts(t *testing.T) {
+	t.Parallel()
+
+	r := chi.NewRouter()
+	h := &Handlers{}
+	RegisterRoutes(r, h)
+	h.SetAuthEnabled(true)
+
+	cases := []struct {
+		name   string
+		origin string
+		want   int
+	}{
+		{name: "cross-origin rejected", origin: "https://evil.example", want: http.StatusForbidden},
+		{name: "same-origin reaches auth guard", origin: "http://example.com", want: http.StatusUnauthorized},
+		{name: "no origin reaches auth guard", origin: "", want: http.StatusUnauthorized},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+			req.Header.Set("Datastar-Request", "true")
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("POST /board/items Origin=%q = %d, want %d", tc.origin, rec.Code, tc.want)
+			}
+		})
+	}
+}
+
 func TestRegisterRoutesPanicsOnMultipleOptions(t *testing.T) {
 	t.Parallel()
 
