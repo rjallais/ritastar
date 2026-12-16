@@ -21,6 +21,12 @@ const (
 
 	EventSchemaVersion = "1"
 	MaxTitleRunes      = 120
+
+	// maxItemIDLength bounds item IDs so the item subject
+	// ("<prefix>.item.<id>") plus publish framing stays well within
+	// the transport control-line limit, while keeping 36-byte UUIDs
+	// (and other <=64-byte client IDs already in stores) valid.
+	maxItemIDLength = 64
 )
 
 var (
@@ -116,7 +122,7 @@ func ParseEntityID(entity string) (string, bool) {
 // being silently mangled by downstream subject/filter encoders, which
 // would look up a different item than the caller asked for.
 func IsValidItemID(id string) bool {
-	if id == "" || len(id) > 64 {
+	if id == "" || len(id) > maxItemIDLength {
 		return false
 	}
 	if id == "__proto__" || id == "constructor" || id == "prototype" {

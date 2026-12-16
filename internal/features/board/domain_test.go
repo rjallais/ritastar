@@ -168,6 +168,24 @@ func TestIsValidItemID(t *testing.T) {
 	}
 }
 
+func TestIsValidItemIDLengthBound(t *testing.T) {
+	t.Parallel()
+
+	const uuid36 = "550e8400-e29b-41d4-a716-446655440000"
+	if len(uuid36) != 36 {
+		t.Fatalf("test setup: uuid literal len = %d, want 36", len(uuid36))
+	}
+	if !IsValidItemID(uuid36) {
+		t.Fatalf("36-byte UUID %q rejected, want valid", uuid36)
+	}
+	if !IsValidItemID(strings.Repeat("a", maxItemIDLength)) {
+		t.Fatalf("id at maxItemIDLength (%d) rejected, want valid", maxItemIDLength)
+	}
+	if IsValidItemID(strings.Repeat("a", maxItemIDLength+1)) {
+		t.Fatalf("id over maxItemIDLength (%d) accepted, want invalid", maxItemIDLength+1)
+	}
+}
+
 func TestItemAggregateEvolveUsesEntityID(t *testing.T) {
 	t.Parallel()
 
