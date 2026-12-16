@@ -793,6 +793,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	primedPending := strings.TrimSpace(r.URL.Query().Get("d")) != ""
 	var lastDigest string
+	var lastSentSeq uint64
+	var lastSentGen uint64
+	var hasSent bool
 
 	// The stream URL carries the access tier the page was rendered with.
 	// If it no longer matches this connection's tier (e.g. the session was
@@ -881,7 +884,15 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			// still suppressed by digest.
 			firstRender := primedPending
 			primedPending = false
-			if firstRender || rendered.Digest != lastDigest {
+			if hasSent && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
+				// Older frame within the same rebuild generation (a
+				// delayed render racing a newer cached frame): skip it
+				// so frames never move backward. The baseline resets
+				// when the rebuild generation advances.
+				revRetries = 0
+				connSkips++
+				h.digestSkips.Add(1)
+			} else if firstRender || rendered.Digest != lastDigest {
 				// Revalidate after the render wait as well: a logout or auth-mode
 				// change that completed while this render was waiting on a cache
 				// fill must not produce one last member/admin patch.
@@ -913,6 +924,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					}
 					sd.clearFrame()
 					lastDigest = rendered.Digest
+					lastSentSeq = rendered.Seq
+					lastSentGen = rebuildGenBefore
+					hasSent = true
 					connPatches++
 					h.patchesSent.Add(1)
 				}
@@ -1189,6 +1203,13 @@ func (h *Handlers) mutateItem(
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		// The delete ack is delivered over SSE after dispatch: without
+		// flush support up the writer chain it could commit with no
+		// acknowledgment (empty 200). Reject before changing the board.
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
 
 	synced, err := fn(ctx, id, actor)
@@ -1212,6 +1233,7 @@ func (h *Handlers) mutateItem(
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
 		defer h.closeSSE(ctx, sse)
@@ -1690,6 +1712,22 @@ func isDatastarRequest(r *http.Request) bool {
 func (h *Handlers) newOneShotSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(defaultSSEWriteTimeout))
 	return h.newSSE(w, r)
+}
+
+// responseWriterSupportsFlush reports whether flushing is available
+// anywhere up the writer chain, following Unwrap, without flushing.
+func responseWriterSupportsFlush(w http.ResponseWriter) bool {
+	for w != nil {
+		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		uw, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return false
+		}
+		w = uw.Unwrap()
+	}
+	return false
 }
 
 func (h *Handlers) newSSE(w http.ResponseWriter, r *http.Request) *datastarstream.Stream {

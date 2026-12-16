@@ -211,19 +211,54 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if filepath.Dir(storeDir) == storeDir {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", rawStoreDir)
 			}
-			// Verify the sync prerequisites (ancestors openable and
-			// syncable) before removal: discovering a permission
-			// failure after deleting the store would lose history
-			// that no permission fix can restore.
-			if err := syncChain(filepath.Dir(storeDir)); err != nil {
+			// Verify the sync prerequisites on the existing ancestor
+			// chain before removal: discovering a permission failure
+			// after deleting the store would lose history that no
+			// permission fix can restore. Walk symlink parents and the
+			// resolved chain too, so a search-only directory anywhere
+			// startup would need to sync is caught before removal;
+			// missing intermediates are created by MkdirAll below and
+			// synced then.
+			existing := filepath.Dir(storeDir)
+			for {
+				if _, err := os.Stat(existing); err == nil {
+					break
+				}
+				up := filepath.Dir(existing)
+				if up == existing {
+					break
+				}
+				existing = up
+			}
+			if err := syncChain(existing); err != nil {
 				return nil, err
+			}
+			if err := syncIntermediateSymlinkParents(existing, syncChain); err != nil {
+				return nil, err
+			}
+			if resolvedExisting, err := filepath.EvalSymlinks(existing); err == nil {
+				if err := syncChain(resolvedExisting); err != nil {
+					return nil, err
+				}
 			}
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
 		}
-		if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		// Match the provider's private directory permissions (0700)
+		// instead of choosing more permissive modes for directories
+		// the provider would otherwise create privately.
+		if err := os.MkdirAll(storeDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
+		}
+		if cfg.ClearData && explicitStoreDir {
+			// RemoveAll+MkdirAll changed the parent's entry for
+			// storeDir after the preflight cached it as synced:
+			// resync the parent uncached so the recreated entry is
+			// durable.
+			if err := syncDir(filepath.Dir(storeDir)); err != nil {
+				return nil, err
+			}
 		}
 		// Sync storeDir and every ancestor on each startup (not only
 		// newly created components, so a failed first attempt that left
@@ -258,7 +293,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// after power loss. The parent sync runs even if the child
 		// already exists.
 		jetstreamDir := filepath.Join(storeDir, "jetstream")
-		if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
 		}
 		if err := syncDir(storeDir); err != nil {

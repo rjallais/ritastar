@@ -455,7 +455,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			// Pre-clear failure: attempt to restore the incumbent projector
 			// so the board does not remain stopped if SQLite/JetStream is
 			// still healthy.
-			if fbPending, _, fbErr := s.startLocked(ctx, false); fbErr == nil {
+			if fbPending, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
 				s.readyMu.Lock()
 				s.bound.Store(true)
 				complete := fbPending == 0 || s.hub.Replayed() >= fbPending
@@ -467,6 +467,11 @@ func (s *Service) Replay(ctx context.Context) error {
 					if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
 						s.launchReplayRetry(0, s.replayGen.Load())
+						if !fbRebuilt {
+							// Fallback only restored the projector; the
+							// requested rebuild did not happen.
+							return err
+						}
 						return fmt.Errorf("%w: %v", ErrReplayPending, err)
 					} else {
 						s.verifiedComplete.Store(true)
@@ -479,10 +484,18 @@ func (s *Service) Replay(ctx context.Context) error {
 						s.replayTarget.Store(0)
 						s.ready.Store(true)
 						s.readyMu.Unlock()
+						if !fbRebuilt {
+							// Fallback only restored the projector; the
+							// requested rebuild did not happen.
+							return err
+						}
 						return nil
 					}
 				}
-				// Fallback bound with backlog outstanding: late
+				if !fbRebuilt {
+					return err
+				}
+				// Fallback rebuilt with backlog outstanding: late
 				// catch-up will publish readiness, so report pending
 				// rather than the forced attempt's failure.
 				return fmt.Errorf("%w: %v", ErrReplayPending, err)
@@ -839,13 +852,20 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		preflightCreatedNS = preflightInfo.Created.UnixNano()
 	}
 	var savedCreatedNS int64
-	if checkpoint > 0 {
+	{
 		var err error
 		savedCreatedNS, err = s.readStreamCreatedNS(ctx)
 		if err != nil {
 			return 0, false, fmt.Errorf("read stream identity: %w", err)
 		}
-		if savedCreatedNS == 0 || preflightCreatedNS == 0 || preflightCreatedNS != savedCreatedNS {
+		// Detect source replacement regardless of checkpoint: a command
+		// appended to the predecessor stream may not be reflected in the
+		// checkpoint yet (checkpoint==0), so gating detection on
+		// checkpoint>0 would miss the replacement and let the new
+		// stream's sequences confirm the old command in waitSynced.
+		identityMismatch := (savedCreatedNS == 0 && checkpoint > 0) ||
+			(savedCreatedNS != 0 && preflightCreatedNS != savedCreatedNS)
+		if identityMismatch {
 			// The JetStream stream/durable was replaced (or no source identity
 			// was persisted) since this SQLite checkpoint was written; rebuild
 			// from scratch instead of seeding an unverified checkpoint.

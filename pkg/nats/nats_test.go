@@ -164,6 +164,21 @@ func TestStartEmptyStoreDirClearDataPreservesDefaultBase(t *testing.T) {
 	}
 }
 
+func TestStartClearDataWithMissingParent(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "missing", "nats")
+	srv, err := Start(Config{StoreDir: dir, ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData, missing parent): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	if info, err := os.Stat(filepath.Join(dir, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir: info=%v err=%v, want existing directory", info, err)
+	}
+}
+
 func TestSyncDirSucceedsOnTempDir(t *testing.T) {
 	t.Parallel()
 
