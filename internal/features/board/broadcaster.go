@@ -116,12 +116,17 @@ func (s *ScopeSubscription) Close() {
 // Broadcaster coordinates real-time read-model updates between the Rita SQLite reactor,
 // synchronous progressive-enhancement waiters, and scoped Datastar SSE streams.
 type Broadcaster struct {
-	mu                sync.Mutex
-	epoch             uint64
-	gen               uint64
-	seq               uint64
-	rev               uint64
-	replayed          uint64
+	mu       sync.Mutex
+	epoch    uint64
+	gen      uint64
+	seq      uint64
+	rev      uint64
+	replayed uint64
+	// replayBaseSeq is the checkpoint sequence at the start of the
+	// current replay epoch (0 after BeginReplay/Reset, the seeded
+	// checkpoint after Seed): redeliveries of events committed above
+	// it were already counted by the apply path in this epoch.
+	replayBaseSeq     uint64
 	suppressBroadcast bool
 	closed            bool
 	closedCh          chan struct{}
@@ -215,10 +220,16 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 // replay progress: it was applied in an earlier epoch so it must not
 // publish (no revision or scope change), but startup catch-up targets
 // count unacknowledged deliveries that still need processing, and a
-// duplicate acknowledgement is processed work.
-func (b *Broadcaster) RecordDelivery() {
+// duplicate acknowledgement is processed work. A redelivery of an event
+// already committed in the current epoch (seq above the epoch baseline
+// and at or below the projected sequence) was already counted by the
+// apply path, so it must not count again toward the sampled backlog.
+func (b *Broadcaster) RecordDelivery(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if seq > b.replayBaseSeq && seq <= b.seq {
+		return
+	}
 	b.replayed++
 	if b.closed {
 		return
@@ -290,6 +301,9 @@ func (b *Broadcaster) Seed(seq uint64) {
 	advanced := seq > b.seq
 	if advanced {
 		b.seq = seq
+	}
+	if seq > b.replayBaseSeq {
+		b.replayBaseSeq = seq
 	}
 	b.rev++
 	if def, ok := b.scopes[DefaultScope]; ok && seq > def.seq {
@@ -366,6 +380,7 @@ func (b *Broadcaster) BeginReplay() {
 	b.seq = 0
 	b.rev++
 	b.replayed = 0
+	b.replayBaseSeq = 0
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.dirty = false
@@ -498,6 +513,7 @@ func (b *Broadcaster) Reset() {
 	b.seq = 0
 	b.rev++
 	b.replayed = 0
+	b.replayBaseSeq = 0
 	b.gen++
 	gen := b.gen
 	now := time.Now()

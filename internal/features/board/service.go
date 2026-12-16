@@ -1364,7 +1364,7 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 		return err
 	}
 	if !applied {
-		s.hub.RecordDelivery()
+		s.hub.RecordDelivery(seq)
 		if target := s.replayTarget.Load(); target > 0 {
 			s.finishLateReplayCatchup(ctx, target)
 		}

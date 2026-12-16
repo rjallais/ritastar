@@ -675,3 +675,36 @@ func TestBroadcasterSubscribeDuringReplayUsesReleasedBaseline(t *testing.T) {
 		t.Fatalf("scope State after EndReplay = (%d, %d), want (2, 1)", seq, gen)
 	}
 }
+
+func TestBroadcasterRecordDeliveryCountsEachEventOncePerEpoch(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	// Seed sets the epoch baseline at the retained checkpoint (10):
+	// redeliveries at or below it were committed in earlier epochs and
+	// still count toward sampled backlog progress.
+	b.Seed(10)
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed after earlier-epoch redelivery = %d, want 1", got)
+	}
+
+	// Applying seq 11 counts it once; a same-epoch redelivery of it
+	// must not count again.
+	b.Publish(11)
+	b.RecordDelivery(11)
+	if got := b.Replayed(); got != 2 {
+		t.Fatalf("Replayed after same-epoch redelivery = %d, want 2", got)
+	}
+
+	// A destructive rebuild starts a new epoch at baseline 0: applying
+	// then redelivering seq 11 counts once in the new epoch.
+	b.BeginReplay()
+	b.Publish(11)
+	b.RecordDelivery(11)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed in new epoch after redelivery = %d, want 1", got)
+	}
+}
