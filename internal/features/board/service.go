@@ -380,7 +380,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.replayRetryMu.Lock()
 	cleanupActive := s.replayRetryActive && s.replayRetryGen == s.replayGen.Load()
 	s.replayRetryMu.Unlock()
-	if cleanupActive && s.bound.Load() && s.replayTarget.Load() > 0 {
+	if cleanupActive && s.bound.Load() {
 		return ErrReplayPending
 	}
 	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
@@ -467,6 +467,7 @@ func (s *Service) Replay(ctx context.Context) error {
 					if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
 						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
 						s.launchReplayRetry(0, s.replayGen.Load())
+						return fmt.Errorf("%w: %v", ErrReplayPending, err)
 					} else {
 						s.verifiedComplete.Store(true)
 						if s.hub.suppressingBroadcast() {
@@ -478,8 +479,13 @@ func (s *Service) Replay(ctx context.Context) error {
 						s.replayTarget.Store(0)
 						s.ready.Store(true)
 						s.readyMu.Unlock()
+						return nil
 					}
 				}
+				// Fallback bound with backlog outstanding: late
+				// catch-up will publish readiness, so report pending
+				// rather than the forced attempt's failure.
+				return fmt.Errorf("%w: %v", ErrReplayPending, err)
 			}
 		}
 		return err
@@ -833,7 +839,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		preflightCreatedNS = preflightInfo.Created.UnixNano()
 	}
 	var savedCreatedNS int64
-	if !forceReplay && checkpoint > 0 {
+	if checkpoint > 0 {
 		var err error
 		savedCreatedNS, err = s.readStreamCreatedNS(ctx)
 		if err != nil {
@@ -843,9 +849,16 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			// The JetStream stream/durable was replaced (or no source identity
 			// was persisted) since this SQLite checkpoint was written; rebuild
 			// from scratch instead of seeding an unverified checkpoint.
+			// Advance the stream epoch on forced and retained paths alike
+			// so an in-flight wait from the predecessor stream cannot be
+			// confirmed by this stream's sequences. Consumer recreation
+			// on the same stream (matching preflight identity) does not
+			// advance it.
 			s.streamEpoch.Add(1)
-			s.verifiedComplete.Store(false)
-			checkpoint = 0
+			if !forceReplay {
+				s.verifiedComplete.Store(false)
+				checkpoint = 0
+			}
 		}
 	}
 
@@ -1851,6 +1864,11 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
+	// The clear committed: reset the hub watermark immediately, even if
+	// durable deletion below fails, so WaitAtLeast cannot report the
+	// pre-clear sequence as projected. A failed deletion is recoverable
+	// by the next reset (clear commits again, deletion retried).
+	s.hub.Reset()
 	// Delete the durable only after the SQLite clear commits: if the
 	// clear fails, both the checkpoint and the consumer identity remain
 	// intact, so fallback/startup recovery takes the retained path

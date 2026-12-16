@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"ritastar/internal/db"
+	"ritastar/internal/db/zz"
 	"ritastar/pkg/events"
 	"ritastar/pkg/logger"
 	embeddednats "ritastar/pkg/nats"
@@ -623,5 +624,29 @@ func TestApplyEventProjectionRejectsMutationForMissingItem(t *testing.T) {
 	}
 	if err := apply(&rita.Event{Type: "ItemToggled", Data: &ItemToggled{Completed: false, ToggledBy: "alice"}}, 2); err != nil {
 		t.Fatalf("apply already-covered toggle duplicate: %v", err)
+	}
+
+	// The covered duplicate must not overwrite the applied toggle or
+	// advance the item's last_seq.
+	var found *zz.ItemModel
+	if err := store.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		items, err := zz.OnceReadAllItems(tx)
+		if err != nil {
+			return err
+		}
+		for _, it := range items {
+			if it.Id == itemID {
+				found = it
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("read projected items: %v", err)
+	}
+	if found == nil {
+		t.Fatal("expected projected item after create+toggle")
+	}
+	if found.Completed != 1 || found.LastSeq != 2 {
+		t.Fatalf("after duplicate toggle: Completed=%d LastSeq=%d, want 1/2", found.Completed, found.LastSeq)
 	}
 }

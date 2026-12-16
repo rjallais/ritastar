@@ -153,17 +153,18 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 
 	storeDir := ""
 	rawStoreDir := cfg.StoreDir
-	if rawStoreDir == "" && !cfg.ClearData {
+	explicitStoreDir := rawStoreDir != ""
+	if !explicitStoreDir {
 		// Resolve the empty value to NATS' existing default base
 		// (TMPDIR/nats, jetstream child below it) so the same synced
 		// setup runs before the listener opens, preserving the default
-		// location across restarts. With ClearData, an omitted StoreDir
-		// keeps the former no-op resolution: an inferred location is
-		// not permission to erase it.
+		// location across restarts. Resolution alone never authorizes
+		// deletion: ClearData removal below applies only to an
+		// explicitly supplied StoreDir.
 		rawStoreDir = filepath.Join(os.TempDir(), "nats")
 	}
 	if rawStoreDir != "" {
-		if cfg.ClearData {
+		if cfg.ClearData && explicitStoreDir {
 			parts := strings.FieldsFunc(rawStoreDir, isPathSeparator)
 			if len(parts) > 0 && parts[len(parts)-1] == "." {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", rawStoreDir)
@@ -182,27 +183,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
 		}
 		storeDir = absStoreDir
-		if cfg.ClearData {
-			if filepath.Dir(storeDir) == storeDir {
-				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", rawStoreDir)
-			}
-			if err := os.RemoveAll(storeDir); err != nil {
-				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
-			}
-		}
-		if err := os.MkdirAll(storeDir, 0o755); err != nil {
-			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
-		}
-		// Sync storeDir and every ancestor on each startup (not only
-		// newly created components, so a failed first attempt that left
-		// the directory in place is retried here instead of silently
-		// accepting unsynced writes next time): each directory entry in
-		// the chain is then durable before the server accepts writes.
-		// NATS syncs parents only for directories it creates itself, and
-		// the MkdirAll above pre-creates this chain. Without the syncs a
-		// power loss could lose part or all of the store directory
-		// (acknowledged events included) while the SQLite projection
-		// survives.
 		synced := make(map[string]struct{})
 		syncChain := func(dir string) error {
 			for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
@@ -227,6 +207,34 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 			return nil
 		}
+		if cfg.ClearData && explicitStoreDir {
+			if filepath.Dir(storeDir) == storeDir {
+				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", rawStoreDir)
+			}
+			// Verify the sync prerequisites (ancestors openable and
+			// syncable) before removal: discovering a permission
+			// failure after deleting the store would lose history
+			// that no permission fix can restore.
+			if err := syncChain(filepath.Dir(storeDir)); err != nil {
+				return nil, err
+			}
+			if err := os.RemoveAll(storeDir); err != nil {
+				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
+			}
+		}
+		if err := os.MkdirAll(storeDir, 0o755); err != nil {
+			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
+		}
+		// Sync storeDir and every ancestor on each startup (not only
+		// newly created components, so a failed first attempt that left
+		// the directory in place is retried here instead of silently
+		// accepting unsynced writes next time): each directory entry in
+		// the chain is then durable before the server accepts writes.
+		// NATS syncs parents only for directories it creates itself, and
+		// the MkdirAll above pre-creates this chain. Without the syncs a
+		// power loss could lose part or all of the store directory
+		// (acknowledged events included) while the SQLite projection
+		// survives.
 		if err := syncChain(storeDir); err != nil {
 			return nil, err
 		}
