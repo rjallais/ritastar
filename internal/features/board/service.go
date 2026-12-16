@@ -107,7 +107,14 @@ type Service struct {
 	// delete the new lifecycle's marker.
 	replayGen       atomic.Uint64
 	streamCreatedNS atomic.Int64
-	activeReactor   atomic.Pointer[rita.Reactor]
+	// streamEpoch identifies the event stream a command decision was
+	// made against: it advances only when bind/startup verification
+	// detects a replaced source, never on consumer recreation alone.
+	// waitSynced and the decide append guard compare against it, while
+	// streamCreatedNS (consumer creation) remains for cursor/bind
+	// validation in Ready and startLocked.
+	streamEpoch   atomic.Uint64
+	activeReactor atomic.Pointer[rita.Reactor]
 	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
 	// track the marker-clear retry worker: ownership is per-generation
 	// (active distinguishes "no worker" from "worker for generation 0"),
@@ -683,7 +690,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		id = clientID
 		idempotent = true
 	}
-	sourceBefore := s.streamCreatedNS.Load()
+	sourceEpoch := s.streamEpoch.Load()
 	seq, synced, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
@@ -701,7 +708,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
-				return id, s.waitSynced(ctx, waitSeq, sourceBefore), false, nil
+				return id, s.waitSynced(ctx, waitSeq, sourceEpoch), false, nil
 			}
 			return "", false, false, ErrItemAlreadyExists
 		}
@@ -797,6 +804,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			// The JetStream stream/durable was replaced (or no source identity
 			// was persisted) since this SQLite checkpoint was written; rebuild
 			// from scratch instead of seeding an unverified checkpoint.
+			s.streamEpoch.Add(1)
 			s.verifiedComplete.Store(false)
 			checkpoint = 0
 		}
@@ -837,6 +845,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		// failed reset cannot leave the retained checkpoint readable as
 		// current, then reset under the reset barrier and bind a fresh
 		// consumer accepted with expected identity 0.
+		s.streamEpoch.Add(1)
 		s.verifiedComplete.Store(false)
 		if err := s.resetReactorCursor(ctx); err != nil {
 			return 0, false, err
@@ -1047,7 +1056,7 @@ func (s *Service) waitResetBarrier(ctx context.Context) bool {
 	}
 }
 
-func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore int64) bool {
+func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceEpoch uint64) bool {
 	if targetSeq == 0 {
 		return true
 	}
@@ -1059,7 +1068,7 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore
 		if !s.waitResetBarrier(waitCtx) {
 			return false
 		}
-		if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
+		if s.streamEpoch.Load() != sourceEpoch {
 			return false
 		}
 		if err := s.hub.WaitAtLeast(waitCtx, targetSeq); err != nil {
@@ -1068,33 +1077,30 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceBefore
 		if !s.waitResetBarrier(waitCtx) {
 			return false
 		}
-		if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
+		if s.streamEpoch.Load() != sourceEpoch {
 			return false
 		}
 		s.resetMu.Lock()
 		resetting := s.resetDone != nil
 		seq := s.hub.ProjectedSeq()
-		sourceChanged := sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore
+		sourceChanged := s.streamEpoch.Load() != sourceEpoch
 		s.resetMu.Unlock()
 		if sourceChanged {
 			return false
 		}
 		if !resetting && seq >= targetSeq {
-			if sourceBefore == 0 {
-				return false
-			}
 			rp := s.activeReactor.Load()
 			if rp == nil || *rp == nil {
 				return false
 			}
 			info, err := (*rp).Info(waitCtx)
-			if err != nil || info == nil || info.Created.UnixNano() != sourceBefore {
+			if err != nil || info == nil || info.Created.UnixNano() != s.streamCreatedNS.Load() {
 				return false
 			}
 			s.resetMu.Lock()
 			resettingAfter := s.resetDone != nil
 			seqAfter := s.hub.ProjectedSeq()
-			sourceChangedAfter := s.streamCreatedNS.Load() != sourceBefore
+			sourceChangedAfter := s.streamEpoch.Load() != sourceEpoch
 			s.resetMu.Unlock()
 			if resettingAfter || sourceChangedAfter || seqAfter < targetSeq {
 				return false
@@ -1118,7 +1124,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 
 	var lastErr error
 	for range maxDecideTries {
-		sourceBefore := s.streamCreatedNS.Load()
+		sourceEpoch := s.streamEpoch.Load()
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
 		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
 		if err != nil {
@@ -1135,8 +1141,9 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// since Evolve supplied this decision, the sequence
 			// precondition alone could coincidentally pass against the
 			// new stream's subject history. Fail as a conflict so the
-			// retry reloads the aggregate and decides again.
-			if sourceBefore != 0 && s.streamCreatedNS.Load() != sourceBefore {
+			// retry reloads the aggregate and decides again. Consumer
+			// recreation alone does not advance the epoch.
+			if s.streamEpoch.Load() != sourceEpoch {
 				err = rita.ErrSequenceConflict
 			} else {
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
@@ -1146,7 +1153,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 		if err == nil {
 			synced := true
 			if len(emitted) > 0 && seq > 0 {
-				synced = s.waitSynced(ctx, seq, sourceBefore)
+				synced = s.waitSynced(ctx, seq, sourceEpoch)
 			}
 			return seq, synced, nil
 		}
@@ -1154,7 +1161,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
-			synced := s.waitSynced(ctx, evolveSeq, sourceBefore)
+			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
 			return evolveSeq, synced, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
