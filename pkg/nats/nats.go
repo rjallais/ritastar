@@ -144,12 +144,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 
 	storeDir := ""
 	rawStoreDir := cfg.StoreDir
-	if rawStoreDir == "" && !cfg.ClearData {
+	if rawStoreDir == "" {
 		// Resolve the empty value to NATS' existing default base
 		// (TMPDIR/nats, jetstream child below it) so the same synced
 		// setup runs before the listener opens, preserving the default
-		// location across restarts. ClearData with no explicit dir
-		// keeps the previous no-op resolution.
+		// location across restarts.
 		rawStoreDir = filepath.Join(os.TempDir(), "nats")
 	}
 	if rawStoreDir != "" {

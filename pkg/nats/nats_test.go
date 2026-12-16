@@ -1,6 +1,8 @@
 package nats
 
 import (
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -111,5 +113,32 @@ func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
 				t.Fatalf("after Start(%q): sentinel %s = %q, want %q", dir, path, got, want)
 			}
 		}
+	}
+}
+
+func TestStartEmptyStoreDirClearDataUsesDefaultBase(t *testing.T) {
+	// Not parallel: t.Setenv changes the process-wide TMPDIR.
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+	defaultBase := filepath.Join(base, "nats")
+	if err := os.MkdirAll(defaultBase, 0o755); err != nil {
+		t.Fatalf("MkdirAll default base: %v", err)
+	}
+	sentinel := filepath.Join(defaultBase, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("WriteFile sentinel: %v", err)
+	}
+
+	srv, err := Start(Config{ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData, empty StoreDir): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("sentinel stat err = %v, want not-exist after default-base clear", err)
+	}
+	if info, err := os.Stat(filepath.Join(defaultBase, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir under default base: info=%v err=%v, want existing directory", info, err)
 	}
 }
