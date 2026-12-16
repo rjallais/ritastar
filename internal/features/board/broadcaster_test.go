@@ -590,8 +590,43 @@ func TestBroadcasterWaitAtLeastReplacementEpochTrumpsSatisfaction(t *testing.T) 
 		b.Reopen()
 		b.Publish(9)
 
-		if err := <-resCh; !errors.Is(err, board.ErrBroadcasterClosed) {
-			t.Fatalf("WaitAtLeast across replacement epoch = %v, want ErrBroadcasterClosed", err)
+		// Force the waiter to inspect the broadcaster only now that the
+		// replacement epoch has reached the target: synctest.Wait lets
+		// it run to completion without advancing to any timer, so a
+		// seq-first regression cannot hide behind an early inspection.
+		synctest.Wait()
+		select {
+		case err := <-resCh:
+			if !errors.Is(err, board.ErrBroadcasterClosed) {
+				t.Fatalf("WaitAtLeast across replacement epoch = %v, want ErrBroadcasterClosed", err)
+			}
+		default:
+			t.Fatal("WaitAtLeast waiter did not return after replacement epoch reached target")
+		}
+	})
+}
+
+func TestBroadcasterWaitAtLeastCloseBeforeSatisfaction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
+
+		resCh := make(chan error, 1)
+		go func() {
+			resCh <- b.WaitAtLeast(context.Background(), 5)
+		}()
+		synctest.Wait()
+
+		b.Close()
+		synctest.Wait()
+
+		select {
+		case err := <-resCh:
+			if !errors.Is(err, board.ErrBroadcasterClosed) {
+				t.Fatalf("WaitAtLeast after Close before satisfaction = %v, want ErrBroadcasterClosed", err)
+			}
+		default:
+			t.Fatal("WaitAtLeast waiter did not return after Close")
 		}
 	})
 }
