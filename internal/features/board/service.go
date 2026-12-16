@@ -749,7 +749,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		idempotent = true
 	}
 	sourceEpoch := s.streamEpoch.Load()
-	seq, synced, err := s.decide(ctx, id, &CmdCreateItem{
+	seq, synced, _, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
 	})
@@ -781,7 +781,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 // the absolute desired state, so a stale control acting on an outdated
 // view is an idempotent no-op instead of flipping the wrong way.
 func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) (bool, error) {
-	_, synced, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
+	_, synced, _, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
 	return synced, err
 }
 
@@ -790,14 +790,14 @@ func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, ac
 // within the bounded wait (including no-op renames against a lagging
 // projection), so the handler can surface pending state and keep the client
 // rename editor seeded with the acknowledged title.
-func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint64, bool, error) {
+func (s *Service) RenameItem(ctx context.Context, id, title, actor string) (uint64, bool, uint64, error) {
 	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor})
 }
 
 // DeleteItem removes an existing item through Rita, returning whether the
 // SQLite projection caught up within the bounded wait.
 func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error) {
-	_, synced, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+	_, synced, _, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
 	return synced, err
 }
 
@@ -906,7 +906,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if rebuilt {
 		expectedCreatedNS = 0
 	}
-	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS, preflightCreatedNS)
+	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS)
 	if errors.Is(err, errReactorIdentityMismatch) {
 		if rebuilt {
 			return 0, false, err
@@ -924,7 +924,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 		checkpoint = 0
 		rebuilt = true
-		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0, 0)
+		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
 		if err != nil {
 			return 0, false, err
 		}
@@ -987,7 +987,7 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, preflightCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
@@ -1027,14 +1027,6 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, p
 			s.bindMu.Lock()
 			s.streamCreatedNS.Store(createdNS)
 			s.bindMu.Unlock()
-		}
-		// Source fence before Bind on the rebuilt path (expected==0 is
-		// accepted unconditionally): if the provisioned consumer's
-		// identity differs from preflight's, the source changed between
-		// preflight and bind. Advance the epoch before successor
-		// callbacks or handles can satisfy predecessor waits.
-		if preflightCreatedNS != 0 && createdNS != 0 && createdNS != preflightCreatedNS {
-			s.streamEpoch.Add(1)
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
@@ -1194,10 +1186,18 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceEpoch 
 	}
 }
 
-func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, bool, error) {
+func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, bool, uint64, error) {
 	if !IsValidItemID(itemID) {
-		return 0, false, ErrInvalidItemID
+		return 0, false, 0, ErrInvalidItemID
 	}
+	// Serialize against stream replacement (Start/Replay bind paths hold
+	// the same lifecycle lock): the append is fenced to the stream that
+	// supplied this decision, not merely checked against it afterwards.
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return 0, false, 0, err
+	}
+	defer release()
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
 	cmd := &rita.Command{
@@ -1212,7 +1212,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
 		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
 		if err != nil {
-			return 0, false, fmt.Errorf("load aggregate %s: %w", itemID, err)
+			return 0, false, 0, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
 		emitted, err := model.Decide(ctx, cmd)
@@ -1239,7 +1239,7 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			if len(emitted) > 0 && seq > 0 {
 				synced = s.waitSynced(ctx, seq, sourceEpoch)
 			}
-			return seq, synced, nil
+			return seq, synced, sourceEpoch, nil
 		}
 		if errors.Is(err, rita.ErrNoEvents) {
 			// Revalidate the stream epoch before acknowledging a no-op:
@@ -1253,15 +1253,15 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
 			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
-			return evolveSeq, synced, nil
+			return evolveSeq, synced, sourceEpoch, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
-			return evolveSeq, false, err
+			return evolveSeq, false, sourceEpoch, err
 		}
 		lastErr = err
 	}
 
-	return 0, false, fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
+	return 0, false, s.streamEpoch.Load(), fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
 }
 
 func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {

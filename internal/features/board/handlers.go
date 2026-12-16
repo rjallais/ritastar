@@ -119,6 +119,7 @@ type Handlers struct {
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
 	streams            atomic.Int64
+	guestStreams       atomic.Int64
 	// sessionLookups tracks in-flight background session revalidations
 	// keyed by token (see sessionStillAuthenticated): streams sharing a
 	// token share one lookup, streams with different tokens run their own
@@ -613,7 +614,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
-	seq, synced, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
+	seq, synced, epoch, err := h.service.RenameItem(ctx, id, sigs.Title, actor)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
@@ -651,7 +652,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 				id: {
 					"title": normTitle,
 					"seq":   seq,
-					"epoch": h.service.streamEpoch.Load(),
+					"epoch": epoch,
 				},
 			},
 		}
@@ -728,6 +729,10 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 // unauthenticated readers cannot claim unbounded long-lived capacity.
 const maxBoardStreams = 512
 
+// maxGuestBoardStreams bounds guest streams within the total, reserving
+// the remaining capacity for signed-in readers.
+const maxGuestBoardStreams = 384
+
 // Stream pushes live SQLite read-model updates over Datastar SSE whenever the Rita reactor commits.
 func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	reqCtx := r.Context()
@@ -744,12 +749,21 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
 	if h.streams.Add(1) > maxBoardStreams {
 		h.streams.Add(-1)
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 	defer h.streams.Add(-1)
+	if access == boardAccessGuest {
+		if h.guestStreams.Add(1) > maxGuestBoardStreams {
+			h.guestStreams.Add(-1)
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		defer h.guestStreams.Add(-1)
+	}
 
 	// A stopped projector (Close with no verified replacement binding)
 	// must not admit live streams: report unavailable instead of
@@ -767,8 +781,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sub.Close()
-
-	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
 	sd := &streamDeadline{w: w}
 	streamCtx, cancelStream := mergeStreamContext(sd, reqCtx, h.shutdownWriteGrace, h.shutdownCtx, authCtx)
 	defer cancelStream()
@@ -1746,6 +1758,9 @@ func (h *Handlers) newOneShotSSE(w http.ResponseWriter, r *http.Request) *datast
 func responseWriterSupportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
 		if _, ok := w.(http.Flusher); ok {
+			return true
+		}
+		if _, ok := w.(interface{ FlushError() error }); ok {
 			return true
 		}
 		if _, ok := w.(interface{ FlushError() error }); ok {

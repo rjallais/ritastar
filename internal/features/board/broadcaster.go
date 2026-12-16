@@ -466,7 +466,7 @@ func (b *Broadcaster) NotifyScope(scope string) {
 	}
 	stopScopeTimerLocked(s)
 	b.gen++
-	b.releaseScopeLocked(s, s.seq, b.gen, time.Now())
+	b.releaseScopeLocked(s, max(s.seq, s.pendingSeq), b.gen, time.Now())
 }
 
 // NotifyAllScopes wakes waiters on every tracked scope once, used when
@@ -483,7 +483,7 @@ func (b *Broadcaster) NotifyAllScopes() {
 	now := time.Now()
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
-		b.releaseScopeLocked(s, s.seq, b.gen, now)
+		b.releaseScopeLocked(s, max(s.seq, s.pendingSeq), b.gen, now)
 	}
 }
 
