@@ -91,7 +91,13 @@ type Service struct {
 	// set, the page read gate reports rebuilding/unavailable instead of
 	// serving the last snapshot as current.
 	projectorStopped atomic.Bool
-	replayTarget     atomic.Uint64
+	// projectorFailed is latched by Ready when it confirms the bound
+	// consumer was replaced (identity mismatch): a terminal projector
+	// failure, distinguishable from ordinary lag while SQLite still
+	// responds. Cleared when Ready sees the expected identity again or
+	// a replacement binding passes verification in startLocked.
+	projectorFailed atomic.Bool
+	replayTarget    atomic.Uint64
 	// replayGen identifies the current rebuild lifecycle: every
 	// destructive rebuild claims a fresh generation in
 	// resetReactorCursor, and a forced-rebuild timeout installs that
@@ -606,8 +612,12 @@ func (s *Service) Ready(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("board projector reactor info: %w", err)
 	}
-	if expected := s.streamCreatedNS.Load(); expected != 0 && info != nil && info.Created.UnixNano() != expected {
-		return errors.New("board projector reactor consumer was replaced")
+	if expected := s.streamCreatedNS.Load(); expected != 0 && info != nil {
+		if info.Created.UnixNano() != expected {
+			s.projectorFailed.Store(true)
+			return errors.New("board projector reactor consumer was replaced")
+		}
+		s.projectorFailed.Store(false)
 	}
 	if s.db == nil {
 		return errors.New("board read store is not initialized")
@@ -857,6 +867,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.verifiedComplete.Store(true)
 	}
 	s.projectorStopped.Store(false)
+	s.projectorFailed.Store(false)
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
 		slog.Uint64("checkpoint_seq", checkpoint),
@@ -976,7 +987,7 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 	if ch != nil {
 		return true, ch
 	}
-	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load() || s.projectorStopped.Load() || (s.startAttempted.Load() && !s.verifiedComplete.Load()), nil
+	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load() || s.projectorStopped.Load() || s.projectorFailed.Load() || (s.startAttempted.Load() && !s.verifiedComplete.Load()), nil
 }
 
 func (s *Service) rebuildGeneration() uint64 {

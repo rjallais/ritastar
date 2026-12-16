@@ -537,3 +537,47 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		t.Fatalf("store.Close after Service.Close: %v", err)
 	}
 }
+
+type fakeReactor struct {
+	created time.Time
+}
+
+func (f *fakeReactor) Bind(_ context.Context, _ rita.ReactorHandler) error { return nil }
+func (f *fakeReactor) Unbind(_ context.Context) error                      { return nil }
+func (f *fakeReactor) Name() string                                        { return "fake" }
+func (f *fakeReactor) Info(_ context.Context) (*rita.ReactorInfo, error) {
+	return &rita.ReactorInfo{Created: f.created}, nil
+}
+
+func TestReadyLatchesProjectorFailedOnConsumerReplacement(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	svc.ready.Store(true)
+	expected := time.Unix(1_700_000_000, 0)
+	svc.streamCreatedNS.Store(expected.UnixNano())
+	fake := &fakeReactor{created: expected.Add(time.Hour)}
+	var reactor rita.Reactor = fake
+	svc.activeReactor.Store(&reactor)
+
+	if rebuilding, _ := svc.rebuildState(); rebuilding {
+		t.Fatal("precondition: read gate should be open before Ready detects replacement")
+	}
+	if err := svc.Ready(context.Background()); err == nil {
+		t.Fatal("Ready with replaced consumer succeeded, want error")
+	}
+	if rebuilding, _ := svc.rebuildState(); !rebuilding {
+		t.Fatal("read gate should close after Ready detects consumer replacement")
+	}
+
+	fake.created = expected
+	if rebuilding, _ := svc.rebuildState(); !rebuilding {
+		t.Fatal("precondition: read gate should still be closed before matching Ready")
+	}
+	// Ready reaches the DB check after the identity match (nil db here),
+	// but the matching identity must clear the latch.
+	_ = svc.Ready(context.Background())
+	if rebuilding, _ := svc.rebuildState(); rebuilding {
+		t.Fatal("read gate should reopen after Ready sees the expected identity")
+	}
+}
