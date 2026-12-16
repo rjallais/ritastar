@@ -799,7 +799,8 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		checkpoint = 0
 		rebuilt = true
 	} else {
-		s.verifiedComplete.Store(true)
+		// Do not mark verified yet: reads stay gated until the retained
+		// checkpoint's consumer passes bind verification below.
 		s.hub.Seed(checkpoint)
 	}
 
@@ -850,6 +851,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	}
 
 	s.reactor = reactor
+	if !rebuilt {
+		s.verifiedComplete.Store(true)
+	}
 	s.projectorStopped.Store(false)
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
@@ -969,6 +973,15 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 
 func (s *Service) rebuildGeneration() uint64 {
 	return s.replayGen.Load()
+}
+
+// ProjectorStopped reports whether the projector was stopped by Close and
+// no replacement binding has passed verification since.
+func (s *Service) ProjectorStopped() bool {
+	if s == nil {
+		return false
+	}
+	return s.projectorStopped.Load()
 }
 
 func (s *Service) resetBarrierCh() <-chan struct{} {

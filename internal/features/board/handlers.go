@@ -727,6 +727,16 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A stopped projector (Close with no verified replacement binding)
+	// must not admit live streams: report unavailable instead of
+	// announcing "live" and sending heartbeats with no board frames.
+	// Streams waiting through an active replay are unaffected (the
+	// projector is not stopped then).
+	if h.service.ProjectorStopped() {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+
 	sub, ok := h.service.Broadcaster().TrySubscribe(scope)
 	if !ok {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)

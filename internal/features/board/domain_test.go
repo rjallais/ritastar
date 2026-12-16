@@ -72,7 +72,12 @@ func TestItemAggregateLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CmdToggleItem: %v", err)
 	}
-	_ = agg.Evolve(ctx, toggleEvts[0])
+	if len(toggleEvts) == 0 {
+		t.Fatal("expected toggle event")
+	}
+	if err := agg.Evolve(ctx, toggleEvts[0]); err != nil {
+		t.Fatalf("Evolve toggle: %v", err)
+	}
 	if !agg.Completed {
 		t.Fatalf("expected item to be completed after toggle")
 	}
@@ -86,7 +91,12 @@ func TestItemAggregateLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CmdDeleteItem: %v", err)
 	}
-	_ = agg.Evolve(ctx, delEvts[0])
+	if len(delEvts) == 0 {
+		t.Fatal("expected delete event")
+	}
+	if err := agg.Evolve(ctx, delEvts[0]); err != nil {
+		t.Fatalf("Evolve delete: %v", err)
+	}
 	if !agg.Deleted {
 		t.Fatalf("expected item to be deleted")
 	}

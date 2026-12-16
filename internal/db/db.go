@@ -65,38 +65,65 @@ func (s *Store) Close() error {
 	return s.Database.Close()
 }
 
-func (s *Store) withOpenRLock(fn func() error) error {
+// acquireOpenRLock takes the close guard's read lock, bounding the wait
+// by ctx: a plain RLock blocks past the deadline while a Close writer is
+// queued ahead of it, before the caller can reach any cancellation-aware
+// downstream admission. If the wait is abandoned, a cleanup goroutine
+// releases the lock as soon as it is granted so no lock count leaks.
+func (s *Store) acquireOpenRLock(ctx context.Context) (func(), error) {
+	if s.closed.Load() {
+		return nil, toolbeltdb.ErrDatabaseClosed
+	}
+	acquired := make(chan struct{})
+	go func() {
+		s.closeMu.RLock()
+		close(acquired)
+	}()
+	select {
+	case <-acquired:
+	case <-ctx.Done():
+		go func() {
+			<-acquired
+			s.closeMu.RUnlock()
+		}()
+		return nil, ctx.Err()
+	}
+	if s.closed.Load() {
+		s.closeMu.RUnlock()
+		return nil, toolbeltdb.ErrDatabaseClosed
+	}
+	return s.closeMu.RUnlock, nil
+}
+
+func (s *Store) withOpenRLock(ctx context.Context, fn func() error) error {
 	if s == nil || s.Database == nil {
 		return errors.New("sqlite store is not initialized")
 	}
-	if s.closed.Load() {
-		return toolbeltdb.ErrDatabaseClosed
+	release, err := s.acquireOpenRLock(ctx)
+	if err != nil {
+		return err
 	}
-	s.closeMu.RLock()
-	defer s.closeMu.RUnlock()
-	if s.closed.Load() {
-		return toolbeltdb.ErrDatabaseClosed
-	}
+	defer release()
 	return fn()
 }
 
 // ReadTX executes fn in a read-only SQLite transaction, returning ErrDatabaseClosed if closed.
 func (s *Store) ReadTX(ctx context.Context, fn toolbeltdb.TxFn) error {
-	return s.withOpenRLock(func() error {
+	return s.withOpenRLock(ctx, func() error {
 		return s.Database.ReadTX(ctx, fn)
 	})
 }
 
 // WriteTX executes fn in a write SQLite transaction, returning ErrDatabaseClosed if closed.
 func (s *Store) WriteTX(ctx context.Context, fn toolbeltdb.TxFn) error {
-	return s.withOpenRLock(func() error {
+	return s.withOpenRLock(ctx, func() error {
 		return s.Database.WriteTX(ctx, fn)
 	})
 }
 
 // WriteBatchTX executes fn in a batched write SQLite transaction, returning ErrDatabaseClosed if closed.
 func (s *Store) WriteBatchTX(ctx context.Context, fn toolbeltdb.TxFn) error {
-	return s.withOpenRLock(func() error {
+	return s.withOpenRLock(ctx, func() error {
 		return s.Database.WriteBatchTX(ctx, fn)
 	})
 }
