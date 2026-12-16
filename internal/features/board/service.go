@@ -1014,10 +1014,13 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		var pending uint64
 		var createdNS int64
 		if info != nil {
-			// NumPending excludes delivered-but-unacknowledged messages,
-			// which still need projection when redelivered after a
-			// restart; include them so readiness waits for them too.
-			pending = info.NumPending + uint64(max(0, info.NumAckPending))
+			// Target only work SQLite still needs: NumPending messages
+			// not yet delivered. NumAckPending are already-delivered
+			// acknowledgment bookkeeping (their projection is already
+			// reflected in the checkpoint when fully caught up), so
+			// including them would delay readiness past full projection;
+			// any redelivered duplicates are deduped by checkpoint.
+			pending = info.NumPending
 			createdNS = info.Created.UnixNano()
 		}
 		replayedBeforeBind := s.hub.Replayed()
