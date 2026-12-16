@@ -19,6 +19,7 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/synadia-labs/rita"
+	"zombiezen.com/go/sqlite"
 )
 
 func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
@@ -579,5 +580,48 @@ func TestReadyLatchesProjectorFailedOnConsumerReplacement(t *testing.T) {
 	_ = svc.Ready(context.Background())
 	if rebuilding, _ := svc.rebuildState(); rebuilding {
 		t.Fatal("read gate should reopen after Ready sees the expected identity")
+	}
+}
+
+func TestApplyEventProjectionRejectsMutationForMissingItem(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "missing-item.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	const itemID = "item-missing-history"
+	apply := func(e *rita.Event, seq int64) error {
+		return store.WriteTX(ctx, func(tx *sqlite.Conn) error {
+			_, err := applyEventProjection(tx, itemID, seq, "alice", "2026-12-16T00:00:00Z", e)
+			return err
+		})
+	}
+
+	// Mutations without a preceding create in the projected history must
+	// fail (insufficient retained history), not silently no-op.
+	for name, e := range map[string]*rita.Event{
+		"toggle": {Type: "ItemToggled", Data: &ItemToggled{Completed: true, ToggledBy: "alice"}},
+		"rename": {Type: "ItemRenamed", Data: &ItemRenamed{Title: "New", RenamedBy: "alice"}},
+		"delete": {Type: "ItemDeleted", Data: &ItemDeleted{DeletedBy: "alice"}},
+	} {
+		if err := apply(e, 7); !errors.Is(err, ErrItemNotFound) {
+			t.Fatalf("%s on missing item err = %v, want ErrItemNotFound", name, err)
+		}
+	}
+
+	// With the create projected, mutations apply, and an already-covered
+	// duplicate (seq <= last_seq) remains a no-op success.
+	if err := apply(&rita.Event{Type: "ItemCreated", Data: &ItemCreated{Title: "Alpha", CreatedBy: "alice"}}, 1); err != nil {
+		t.Fatalf("apply create: %v", err)
+	}
+	if err := apply(&rita.Event{Type: "ItemToggled", Data: &ItemToggled{Completed: true, ToggledBy: "alice"}}, 2); err != nil {
+		t.Fatalf("apply toggle after create: %v", err)
+	}
+	if err := apply(&rita.Event{Type: "ItemToggled", Data: &ItemToggled{Completed: false, ToggledBy: "alice"}}, 2); err != nil {
+		t.Fatalf("apply already-covered toggle duplicate: %v", err)
 	}
 }

@@ -1476,6 +1476,9 @@ func applyEventProjection(
 		return fmt.Sprintf("Created %q", ev.Title), err
 
 	case *ItemToggled:
+		if err := requireProjectedItem(tx, itemID, seq, e.Type); err != nil {
+			return "", err
+		}
 		var completed int64
 		stateWord := "reopened"
 		if ev.Completed {
@@ -1492,6 +1495,9 @@ func applyEventProjection(
 		return fmt.Sprintf("Marked item %s", stateWord), err
 
 	case *ItemRenamed:
+		if err := requireProjectedItem(tx, itemID, seq, e.Type); err != nil {
+			return "", err
+		}
 		err := zz.OnceApplyItemRenamed(tx, zz.ApplyItemRenamedParams{
 			Title:      ev.Title,
 			Actor:      cmp.Or(ev.RenamedBy, actor),
@@ -1502,6 +1508,9 @@ func applyEventProjection(
 		return fmt.Sprintf("Renamed to %q", ev.Title), err
 
 	case *ItemDeleted:
+		if err := requireProjectedItem(tx, itemID, seq, e.Type); err != nil {
+			return "", err
+		}
 		err := zz.OnceApplyItemDeleted(tx, zz.ApplyItemDeletedParams{
 			Id:  itemID,
 			Seq: seq,
@@ -1511,6 +1520,28 @@ func applyEventProjection(
 	default:
 		return fmt.Sprintf("Observed %s", e.Type), nil
 	}
+}
+
+// requireProjectedItem rejects mutation events whose item row is absent:
+// the create event is not in the retained history being projected, so
+// applying the mutation would silently no-op (UPDATE/DELETE matching zero
+// rows) and let an incomplete rebuild advance the checkpoint, clear its
+// marker, and report ready with items missing. Returning an error rolls
+// back the projection transaction, withholds the ack, and keeps the
+// rebuild gated. An existing row is left to the SQL last_seq guard, which
+// preserves the already-covered duplicate no-op.
+func requireProjectedItem(tx *sqlite.Conn, itemID string, seq int64, eventType string) error {
+	stmt := tx.Prep(`SELECT 1 FROM items WHERE id = ?`)
+	defer stmt.Reset()
+	stmt.BindText(1, itemID)
+	hasRow, err := stmt.Step()
+	if err != nil {
+		return fmt.Errorf("read projected item %s: %w", itemID, err)
+	}
+	if !hasRow {
+		return fmt.Errorf("project %s for missing item %s at seq %d: insufficient retained history: %w", eventType, itemID, seq, ErrItemNotFound)
+	}
+	return nil
 }
 
 func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
