@@ -86,7 +86,12 @@ type Service struct {
 	startAttempted      atomic.Bool
 	verifiedComplete    atomic.Bool
 	stoppedDuringReplay atomic.Bool
-	replayTarget atomic.Uint64
+	// projectorStopped is set by Close before draining and cleared only
+	// when a replacement binding passes verification in startLocked: while
+	// set, the page read gate reports rebuilding/unavailable instead of
+	// serving the last snapshot as current.
+	projectorStopped atomic.Bool
+	replayTarget     atomic.Uint64
 	// replayGen identifies the current rebuild lifecycle: every
 	// destructive rebuild claims a fresh generation in
 	// resetReactorCursor, and a forced-rebuild timeout installs that
@@ -94,9 +99,9 @@ type Service struct {
 	// completion callbacks from a previous lifecycle (same numeric
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
-	replayGen           atomic.Uint64
-	streamCreatedNS     atomic.Int64
-	activeReactor       atomic.Pointer[rita.Reactor]
+	replayGen       atomic.Uint64
+	streamCreatedNS atomic.Int64
+	activeReactor   atomic.Pointer[rita.Reactor]
 	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
 	// track the marker-clear retry worker: ownership is per-generation
 	// (active distinguishes "no worker" from "worker for generation 0"),
@@ -530,6 +535,7 @@ func (s *Service) Close(ctx context.Context) error {
 	s.projMu.Lock()
 	s.projClosing = true
 	s.projMu.Unlock()
+	s.projectorStopped.Store(true)
 
 	// Preserve any outstanding replay target across shutdown: clearing
 	// it here would let the next Start(false) report ready before the
@@ -734,7 +740,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	s.projClosing = false
 	s.projJoin = nil
 	s.projMu.Unlock()
-	bracketReplay := forceReplay
 	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
@@ -750,7 +755,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.verifiedComplete.Store(false)
 		s.hub.BeginReplay()
 		checkpoint = 0
-		bracketReplay = true
 	}
 
 	// Provision (but do not bind) the reactor durable before any reset so a
@@ -783,14 +787,13 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			// from scratch instead of seeding an unverified checkpoint.
 			s.verifiedComplete.Store(false)
 			checkpoint = 0
-			bracketReplay = true
 		}
 	}
 
 	rebuilt := false
 	if forceReplay || checkpoint == 0 {
 		s.verifiedComplete.Store(false)
-		if err := s.resetReactorCursor(ctx, bracketReplay); err != nil {
+		if err := s.resetReactorCursor(ctx); err != nil {
 			return 0, false, err
 		}
 		checkpoint = 0
@@ -822,7 +825,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		// current, then reset under the reset barrier and bind a fresh
 		// consumer accepted with expected identity 0.
 		s.verifiedComplete.Store(false)
-		if err := s.resetReactorCursor(ctx, true); err != nil {
+		if err := s.resetReactorCursor(ctx); err != nil {
 			return 0, false, err
 		}
 		checkpoint = 0
@@ -847,6 +850,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	}
 
 	s.reactor = reactor
+	s.projectorStopped.Store(false)
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
 		slog.Uint64("checkpoint_seq", checkpoint),
@@ -938,7 +942,7 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			if err != nil {
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
 			} else {
-				if resetErr := s.resetReactorCursor(ctx, true); resetErr != nil {
+				if resetErr := s.resetReactorCursor(ctx); resetErr != nil {
 					return nil, 0, 0, 0, resetErr
 				}
 				lastErr = fmt.Errorf("reactor %q replaced during bind", ReactorName)
@@ -960,7 +964,7 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 	if ch != nil {
 		return true, ch
 	}
-	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load() || (s.startAttempted.Load() && !s.verifiedComplete.Load()), nil
+	return s.hub.suppressingBroadcast() || s.stoppedDuringReplay.Load() || s.projectorStopped.Load() || (s.startAttempted.Load() && !s.verifiedComplete.Load()), nil
 }
 
 func (s *Service) rebuildGeneration() uint64 {
@@ -1711,7 +1715,7 @@ func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
 	return incomplete, err
 }
 
-func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) error {
+func (s *Service) resetReactorCursor(ctx context.Context) error {
 	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
@@ -1756,7 +1760,6 @@ func (s *Service) resetReactorCursor(ctx context.Context, bracketReplay bool) er
 	// pre-clear failures keep the existing checkpoint and broadcaster
 	// sequence intact. Every destructive rebuild mutes intermediate wakeups
 	// until EndReplay releases the rebuilt state once at catch-up.
-	_ = bracketReplay
 	s.hub.BeginReplay()
 	return nil
 }

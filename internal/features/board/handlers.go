@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
-	"crypto/subtle"
 	"errors"
 	"fmt"
 	"io"
@@ -778,8 +777,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	if keepalive <= 0 {
 		keepalive = defaultSSEKeepalive
 	}
-	primedDigest := strings.TrimSpace(r.URL.Query().Get("d"))
-	primedPending := primedDigest != ""
+	primedPending := strings.TrimSpace(r.URL.Query().Get("d")) != ""
 	var lastDigest string
 
 	// The stream URL carries the access tier the page was rendered with.
@@ -861,14 +859,15 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			if primedPending {
-				primedPending = false
-				if subtle.ConstantTimeCompare([]byte(primedDigest), []byte(rendered.Digest)) == 1 {
-					lastDigest = rendered.Digest
-				}
-			}
-
-			if rendered.Digest != lastDigest {
+			// The first render on a (re)connection always patches: the
+			// client DOM can differ from the SSR digest carried in the
+			// stream URL (patches received on an earlier connection, then
+			// a source replacement), so matching the primed digest must
+			// not suppress reconciliation. Later unchanged renders are
+			// still suppressed by digest.
+			firstRender := primedPending
+			primedPending = false
+			if firstRender || rendered.Digest != lastDigest {
 				// Revalidate after the render wait as well: a logout or auth-mode
 				// change that completed while this render was waiting on a cache
 				// fill must not produce one last member/admin patch.
