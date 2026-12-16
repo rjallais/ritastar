@@ -381,7 +381,21 @@ func (s *Service) Replay(ctx context.Context) error {
 	cleanupActive := s.replayRetryActive && s.replayRetryGen == s.replayGen.Load()
 	s.replayRetryMu.Unlock()
 	if cleanupActive && s.bound.Load() {
-		return ErrReplayPending
+		target := s.replayTarget.Load()
+		if (target > 0 && s.hub.Replayed() < target) || s.reactor == nil {
+			return ErrReplayPending
+		}
+		// Cleanup owns a completed target but has not finished clearing
+		// its marker. Preserve pending while any delivery remains; once
+		// JetStream confirms zero backlog/unacked work, this explicit
+		// Replay is the recovery action for a stalled cleanup attempt.
+		info, infoErr := s.reactor.Info(ctx)
+		if infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
+			return ErrReplayPending
+		}
+		if err := s.stopReplayRetryForRestart(ctx); err != nil {
+			return err
+		}
 	}
 	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
 		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
@@ -1491,6 +1505,38 @@ func (s *Service) cancelReplayRetry(disableAdmission bool) {
 	s.replayRetryMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// stopReplayRetryForRestart replaces a completed-but-stalled marker cleanup
+// worker before Replay starts a fresh rebuild. The lifecycle lock is held by
+// the caller; closing worker admission and joining the WaitGroup prevents an
+// old cleanup from racing the new generation's reset/marker transaction.
+func (s *Service) stopReplayRetryForRestart(ctx context.Context) error {
+	s.replayRetryMu.Lock()
+	s.replayRetryClosed = true
+	if s.replayRetryCancel != nil {
+		s.replayRetryCancel()
+	}
+	done := make(chan struct{})
+	go func() {
+		s.replayRetryWG.Wait()
+		close(done)
+	}()
+	s.replayRetryMu.Unlock()
+
+	select {
+	case <-done:
+		s.replayRetryMu.Lock()
+		s.replayRetryActive = false
+		s.replayRetryCancel = nil
+		s.replayRetryClosed = false
+		s.replayRetryMu.Unlock()
+		return nil
+	case <-ctx.Done():
+		// Keep retry admission closed while the canceled worker finishes;
+		// a later lifecycle call can reopen it after joining.
+		return ctx.Err()
 	}
 }
 

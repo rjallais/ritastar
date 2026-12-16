@@ -399,6 +399,51 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 	}
 }
 
+func TestStopReplayRetryForRestartJoinsCanceledWorker(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	retryCtx, cancelRetry := context.WithCancel(context.Background())
+	retryCanceled := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	workerExited := make(chan struct{})
+
+	svc.replayRetryMu.Lock()
+	svc.replayRetryActive = true
+	svc.replayRetryGen = 7
+	svc.replayRetryCancel = cancelRetry
+	svc.replayRetryWG.Go(func() {
+		defer close(workerExited)
+		<-retryCtx.Done()
+		close(retryCanceled)
+		<-releaseWorker
+	})
+	svc.replayRetryMu.Unlock()
+
+	result := make(chan error, 1)
+	go func() {
+		result <- svc.stopReplayRetryForRestart(context.Background())
+	}()
+	<-retryCanceled
+	select {
+	case err := <-result:
+		t.Fatalf("replacement returned before canceled worker exited: %v", err)
+	default:
+	}
+	close(releaseWorker)
+	if err := <-result; err != nil {
+		t.Fatalf("stopReplayRetryForRestart: %v", err)
+	}
+	<-workerExited
+
+	svc.replayRetryMu.Lock()
+	active, closed, cancel := svc.replayRetryActive, svc.replayRetryClosed, svc.replayRetryCancel
+	svc.replayRetryMu.Unlock()
+	if active || closed || cancel != nil {
+		t.Fatalf("retry state after replacement = (active=%t closed=%t cancel=%v), want inactive/open/nil", active, closed, cancel)
+	}
+}
+
 func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
