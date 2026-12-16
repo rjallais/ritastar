@@ -555,7 +555,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, "")
+				h.respondStaleItemError(w, r, "", "")
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -623,7 +623,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, id)
+				h.respondStaleItemError(w, r, id, "")
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -1257,7 +1257,7 @@ func (h *Handlers) mutateItem(
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, "")
+				h.respondStaleItemError(w, r, "", id)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -1297,7 +1297,7 @@ func respondFormPending(w http.ResponseWriter, msg string) {
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><body><p>%s</p><p><a href="/">Open the board</a></p></body></html>`, msg)
 }
 
-func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID string) {
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID, staleDeleteID string) {
 	sse := h.newOneShotSSE(w, r)
 	if sse == nil {
 		return
@@ -1310,6 +1310,9 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 	// conditionally when the settled ID matches the active editor.
 	patch := map[string]any{
 		"_boardError": "That item was already deleted or no longer exists.",
+	}
+	if staleDeleteID != "" {
+		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
 	}
 	if settledRenameID != "" {
 		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
