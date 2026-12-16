@@ -110,10 +110,18 @@ type Service struct {
 	replayRetryCancel      context.CancelFunc
 	replayRetryWG          sync.WaitGroup
 	replayRetryCleanupHook atomic.Pointer[func()]
-	replayWaitTimeout      time.Duration
-	resetMu                sync.Mutex
-	resetDone              chan struct{}
-	beforeProject          atomic.Pointer[func(context.Context)]
+	// projMu guards projection-callback admission (projClosing) and the
+	// retained Close join channel (projJoin): Close joins projWG
+	// independently of reactor Unbind, whose drain signal can complete
+	// early after a forced connection close.
+	projMu            sync.Mutex
+	projClosing       bool
+	projWG            sync.WaitGroup
+	projJoin          chan struct{}
+	replayWaitTimeout time.Duration
+	resetMu           sync.Mutex
+	resetDone         chan struct{}
+	beforeProject     atomic.Pointer[func(context.Context)]
 
 	// mu is a one-token channel used as a context-aware lifecycle lock:
 	// Start/Replay/Close can abandon lock acquisition when their context
@@ -335,6 +343,16 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Marker cleanup still active for the current generation counts as
+	// pending even when every event has been delivered and acknowledged
+	// (Info would report zero pending): starting another rebuild would
+	// discard the completed projection instead of letting cleanup finish.
+	s.replayRetryMu.Lock()
+	cleanupActive := s.replayRetryActive && s.replayRetryGen == s.replayGen.Load()
+	s.replayRetryMu.Unlock()
+	if cleanupActive && s.bound.Load() && s.replayTarget.Load() > 0 {
+		return ErrReplayPending
+	}
 	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
 		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
 			s.readyMu.Lock()
@@ -507,6 +525,11 @@ func (s *Service) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Stop admitting new projection callbacks before draining: callbacks
+	// already admitted are joined below independently of reactor Unbind.
+	s.projMu.Lock()
+	s.projClosing = true
+	s.projMu.Unlock()
 
 	// Preserve any outstanding replay target across shutdown: clearing
 	// it here would let the next Start(false) report ready before the
@@ -527,11 +550,22 @@ func (s *Service) Close(ctx context.Context) error {
 		}
 		s.reactor = nil
 	}
-	done := make(chan struct{})
-	go func() {
-		s.replayRetryWG.Wait()
-		close(done)
-	}()
+	// Join retry workers and in-flight projection callbacks under the
+	// caller's deadline. The join is retained on the service: if the
+	// deadline expires, Close returns the context error (never nil while
+	// work is outstanding) and a later Close reuses the same join.
+	s.projMu.Lock()
+	done := s.projJoin
+	if done == nil {
+		done = make(chan struct{})
+		s.projJoin = done
+		go func() {
+			s.replayRetryWG.Wait()
+			s.projWG.Wait()
+			close(done)
+		}()
+	}
+	s.projMu.Unlock()
 	select {
 	case <-done:
 		return nil
@@ -611,18 +645,22 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 // CreateItem validates and records a new item through Rita, returning its
 // generated ID and whether the SQLite projection caught up within the bounded wait.
 func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, bool, error) {
-	return s.CreateItemWithID(ctx, "", title, actor)
+	id, synced, _, err := s.CreateItemWithID(ctx, "", title, actor)
+	return id, synced, err
 }
 
 // CreateItemWithID is like CreateItem, but uses clientID when it is a valid
 // item ID so retrying an unconfirmed submission returns the original item
-// instead of appending a duplicate.
-func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string) (string, bool, error) {
+// instead of appending a duplicate. The third result reports whether this
+// call newly appended the item (false for an idempotent acknowledgment of
+// an existing item), so callers can avoid side effects such as saving the
+// actor preference on a retry.
+func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string) (string, bool, bool, error) {
 	id := uuid.New().String()
 	idempotent := false
 	if clientID != "" {
 		if !IsValidItemID(clientID) {
-			return "", false, ErrInvalidItemID
+			return "", false, false, ErrInvalidItemID
 		}
 		id = clientID
 		idempotent = true
@@ -636,22 +674,22 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		if idempotent && errors.Is(err, ErrItemAlreadyExists) {
 			normTitle, normErr := NormalizeTitle(title)
 			if normErr != nil {
-				return "", false, normErr
+				return "", false, false, normErr
 			}
 			normActor := NormalizeActor(actor)
 			agg := &ItemAggregate{ID: id}
 			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
-				return "", false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
+				return "", false, false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
-				return id, s.waitSynced(ctx, waitSeq, sourceBefore), nil
+				return id, s.waitSynced(ctx, waitSeq, sourceBefore), false, nil
 			}
-			return "", false, ErrItemAlreadyExists
+			return "", false, false, ErrItemAlreadyExists
 		}
-		return "", false, err
+		return "", false, false, err
 	}
-	return id, synced, nil
+	return id, synced, true, nil
 }
 
 // ToggleItem sets completion on an existing item through Rita, returning
@@ -689,6 +727,13 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, error
 // absolute replay target from the pre-rebuild counter baseline.
 func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
 	s.startAttempted.Store(true)
+	// (Re)binding reopens projection-callback admission and drops any
+	// completed Close join so a later Close joins this lifecycle's
+	// callbacks afresh. The lifecycle lock excludes a concurrent Close.
+	s.projMu.Lock()
+	s.projClosing = false
+	s.projJoin = nil
+	s.projMu.Unlock()
 	bracketReplay := forceReplay
 	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
@@ -1066,6 +1111,15 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 }
 
 func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
+	s.projMu.Lock()
+	if s.projClosing {
+		s.projMu.Unlock()
+		return errors.New("board projector is closing")
+	}
+	s.projWG.Add(1)
+	s.projMu.Unlock()
+	defer s.projWG.Done()
+
 	if fn := s.beforeProject.Load(); fn != nil && *fn != nil {
 		(*fn)(ctx)
 	}

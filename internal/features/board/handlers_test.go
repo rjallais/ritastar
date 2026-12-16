@@ -428,19 +428,34 @@ func TestMergeStreamContextDoesNotExtendEarlierDeadline(t *testing.T) {
 func TestStreamDeadlineSetCancelDoesNotExtendEarlierFrameDeadline(t *testing.T) {
 	t.Parallel()
 
+	// Controlled clock mirroring the production five-second frame budget:
+	// assert the exact frame deadline, then advance until less than the
+	// 500ms grace remains so cancellation must retain the original.
+	fixed := time.Unix(1_700_000_000, 0)
+	now := fixed
 	rec := &deadlineRecordingWriter{
 		ResponseWriter: httptest.NewRecorder(),
 	}
-	sd := &streamDeadline{w: rec}
+	sd := &streamDeadline{w: rec, now: func() time.Time { return now }}
 
-	sd.setFrame(50 * time.Millisecond)
+	sd.setFrame(5 * time.Second)
+	rec.mu.Lock()
+	got := append([]time.Time(nil), rec.deadlines...)
+	rec.mu.Unlock()
+	if len(got) != 1 || !got[0].Equal(fixed.Add(5*time.Second)) {
+		t.Fatalf("frame deadlines = %v, want [%v]", got, fixed.Add(5*time.Second))
+	}
+
+	now = fixed.Add(4600 * time.Millisecond)
 	sd.setCancel(500 * time.Millisecond)
 
 	rec.mu.Lock()
-	got := len(rec.deadlines)
-	rec.mu.Unlock()
-	if got != 1 {
-		t.Fatalf("SetWriteDeadline call count = %d, want 1 (setCancel must not extend an earlier frame deadline)", got)
+	defer rec.mu.Unlock()
+	if len(rec.deadlines) != 1 {
+		t.Fatalf("SetWriteDeadline call count = %d, want 1 (setCancel must not extend an earlier frame deadline)", len(rec.deadlines))
+	}
+	if want := fixed.Add(5 * time.Second); !rec.deadlines[0].Equal(want) {
+		t.Fatalf("recorded deadline = %v, want original frame deadline %v", rec.deadlines[0], want)
 	}
 }
 

@@ -443,7 +443,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
-	_, synced, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
+	_, synced, appended, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
@@ -461,7 +461,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to create item", http.StatusInternalServerError)
 		return
 	}
-	if actorChanged {
+	// Only a newly appended item saves the actor preference: an idempotent
+	// acknowledgment of an earlier submission must not overwrite a newer
+	// preference saved since (e.g. by another tab).
+	if actorChanged && appended {
 		h.saveActorCookie(w, r, actor)
 	}
 
@@ -1237,6 +1240,11 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 	}
 	if settledRenameID != "" {
 		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
+		// Settlement alone must not look like a successful save: the
+		// per-item error keeps the editor and its draft open for
+		// correction (the client only closes/discards on an ack
+		// without an error), while settlement still releases the lock.
+		patch["_renameErrors"] = map[string]string{settledRenameID: "That item was already deleted or no longer exists."}
 	}
 	_ = sse.MarshalAndPatchSignals(patch)
 }
