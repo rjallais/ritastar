@@ -1721,6 +1721,9 @@ func responseWriterSupportsFlush(w http.ResponseWriter) bool {
 		if _, ok := w.(http.Flusher); ok {
 			return true
 		}
+		if _, ok := w.(interface{ FlushError() error }); ok {
+			return true
+		}
 		uw, ok := w.(interface{ Unwrap() http.ResponseWriter })
 		if !ok {
 			return false

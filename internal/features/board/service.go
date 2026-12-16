@@ -943,6 +943,15 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		}
 	}
 
+	// A consumer identity different from the preflight one means the
+	// source changed between preflight and bind (replacement stream, or
+	// the durable was recreated externally): advance the stream epoch
+	// so in-flight waits from the predecessor cannot be confirmed by
+	// this stream's sequences. Same-stream consumer recreation that
+	// matches preflight identity does not advance it.
+	if preflightCreatedNS != 0 && createdNS != 0 && createdNS != preflightCreatedNS {
+		s.streamEpoch.Add(1)
+	}
 	s.reactor = reactor
 	if !rebuilt {
 		s.verifiedComplete.Store(true)
@@ -1884,11 +1893,15 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	// The clear committed: reset the hub watermark immediately, even if
-	// durable deletion below fails, so WaitAtLeast cannot report the
-	// pre-clear sequence as projected. A failed deletion is recoverable
-	// by the next reset (clear commits again, deletion retried).
-	s.hub.Reset()
+	// The clear committed: begin replay suppression and reset the hub
+	// watermark immediately, even if durable deletion below fails, so
+	// WaitAtLeast cannot report the pre-clear sequence as projected and
+	// scoped waiters stay blocked until EndReplay releases them once at
+	// catch-up. (The notifying standalone Reset would release sequence
+	// 0 early.) A failed deletion is recoverable by the next reset
+	// (clear commits again, deletion retried); if the SQLite clear
+	// itself failed above, the old watermark is preserved.
+	s.hub.BeginReplay()
 	// Delete the durable only after the SQLite clear commits: if the
 	// clear fails, both the checkpoint and the consumer identity remain
 	// intact, so fallback/startup recovery takes the retained path
@@ -1897,10 +1910,5 @@ func (s *Service) resetReactorCursor(ctx context.Context) error {
 	if err := s.es.DeleteReactor(ctx, ReactorName); err != nil && !errors.Is(err, rita.ErrReactorNotFound) {
 		return fmt.Errorf("reset reactor %q: %w", ReactorName, err)
 	}
-	// Apply the new zero baseline only after the SQLite clear commits:
-	// pre-clear failures keep the existing checkpoint and broadcaster
-	// sequence intact. Every destructive rebuild mutes intermediate wakeups
-	// until EndReplay releases the rebuilt state once at catch-up.
-	s.hub.BeginReplay()
 	return nil
 }
