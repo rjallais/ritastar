@@ -338,9 +338,11 @@ func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T)
 			gen uint64
 			err error
 		}
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWait()
 		resCh := make(chan waitRes, 1)
 		go func() {
-			seq, gen, err := sub.WaitAfterGen(context.Background(), genBefore)
+			seq, gen, err := sub.WaitAfterGen(waitCtx, genBefore)
 			resCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 
@@ -375,9 +377,11 @@ func TestBroadcasterReopenWithoutCloseKeepsRawScopeWait(t *testing.T) {
 			gen uint64
 			err error
 		}
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWait()
 		resCh := make(chan waitRes, 1)
 		go func() {
-			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
+			seq, gen, err := b.WaitAfterScopeGen(waitCtx, "item.alpha", 0)
 			resCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 
@@ -410,9 +414,11 @@ func TestBroadcasterRawScopeWaitResumesAfterInterveningPublish(t *testing.T) {
 			gen uint64
 			err error
 		}
+		firstCtx, cancelFirst := context.WithTimeout(t.Context(), time.Second)
+		defer cancelFirst()
 		firstCh := make(chan waitRes, 1)
 		go func() {
-			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", 0)
+			seq, gen, err := b.WaitAfterScopeGen(firstCtx, "item.alpha", 0)
 			firstCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 		synctest.Wait()
@@ -426,9 +432,11 @@ func TestBroadcasterRawScopeWaitResumesAfterInterveningPublish(t *testing.T) {
 		// the first wait returned: the resumed wait must observe the
 		// intervening publish instead of blocking on a recreated scope.
 		b.PublishScopes(2, "item.alpha")
+		secondCtx, cancelSecond := context.WithTimeout(t.Context(), time.Second)
+		defer cancelSecond()
 		secondCh := make(chan waitRes, 1)
 		go func() {
-			seq, gen, err := b.WaitAfterScopeGen(context.Background(), "item.alpha", first.gen)
+			seq, gen, err := b.WaitAfterScopeGen(secondCtx, "item.alpha", first.gen)
 			secondCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 		synctest.Wait()
@@ -461,34 +469,54 @@ func TestBroadcasterCanceledRawScopeWaitDoesNotRetainScope(t *testing.T) {
 }
 
 func TestBroadcasterSeedReleasesDefaultScope(t *testing.T) {
-	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		b := board.NewBroadcaster(0)
+		defer b.Close()
 
-	b := board.NewBroadcaster(0)
-	defer b.Close()
+		sub := b.Subscribe(board.DefaultScope)
+		defer sub.Close()
+		seqBefore, genBefore := sub.State()
+		if seqBefore != 0 || genBefore != 0 {
+			t.Fatalf("initial State = (%d, %d), want (0, 0)", seqBefore, genBefore)
+		}
 
-	sub := b.Subscribe(board.DefaultScope)
-	defer sub.Close()
-	seqBefore, genBefore := sub.State()
-	if seqBefore != 0 || genBefore != 0 {
-		t.Fatalf("initial State = (%d, %d), want (0, 0)", seqBefore, genBefore)
-	}
+		seedWaitCtx, cancelSeedWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelSeedWait()
+		type waitRes struct {
+			seq uint64
+			gen uint64
+			err error
+		}
+		waitResCh := make(chan waitRes, 1)
+		go func() {
+			seq, gen, err := sub.WaitAfterGen(seedWaitCtx, genBefore)
+			waitResCh <- waitRes{seq: seq, gen: gen, err: err}
+		}()
+		// Ensure the waiter has registered and blocked on the old
+		// generation before Seed; otherwise the call could pass from
+		// reading State alone without testing the seed notification.
+		synctest.Wait()
 
-	b.Seed(5)
-	if seq, gen := sub.State(); seq != 5 || gen != genBefore+1 {
-		t.Fatalf("State after Seed(5) = (%d, %d), want (5, %d)", seq, gen, genBefore+1)
-	}
-	// The seeded release satisfies a waiter on the previous generation.
-	seedWaitCtx, cancelSeedWait := context.WithTimeout(t.Context(), 2*time.Second)
-	defer cancelSeedWait()
-	if seq, gen, err := sub.WaitAfterGen(seedWaitCtx, genBefore); err != nil || seq != 5 || gen != genBefore+1 {
-		t.Fatalf("WaitAfterGen after Seed = (%d, %d, %v), want (5, %d, nil)", seq, gen, err, genBefore+1)
-	}
+		b.Seed(5)
+		synctest.Wait()
+		if seq, gen := sub.State(); seq != 5 || gen != genBefore+1 {
+			t.Fatalf("State after Seed(5) = (%d, %d), want (5, %d)", seq, gen, genBefore+1)
+		}
+		select {
+		case got := <-waitResCh:
+			if got.err != nil || got.seq != 5 || got.gen != genBefore+1 {
+				t.Fatalf("WaitAfterGen after Seed = (%d, %d, %v), want (5, %d, nil)", got.seq, got.gen, got.err, genBefore+1)
+			}
+		default:
+			t.Fatal("Seed did not wake the waiter blocked on the previous generation")
+		}
 
-	// Seeding the same sequence again is not a new release.
-	b.Seed(5)
-	if _, gen := sub.State(); gen != genBefore+1 {
-		t.Fatalf("generation after repeated Seed(5) = %d, want unchanged %d", gen, genBefore+1)
-	}
+		// Seeding the same sequence again is not a new release.
+		b.Seed(5)
+		if _, gen := sub.State(); gen != genBefore+1 {
+			t.Fatalf("generation after repeated Seed(5) = %d, want unchanged %d", gen, genBefore+1)
+		}
+	})
 }
 
 // Regression: Seed must stop a pending coalesce timer before releasing.
@@ -529,9 +557,11 @@ func TestBroadcasterSeedStopsPendingCoalesceTimer(t *testing.T) {
 			gen uint64
 			err error
 		}
+		waitCtx, cancelWait := context.WithTimeout(t.Context(), time.Second)
+		defer cancelWait()
 		resCh := make(chan waitRes, 1)
 		go func() {
-			seq, gen, err := sub.WaitAfterGen(context.Background(), genSeeded)
+			seq, gen, err := sub.WaitAfterGen(waitCtx, genSeeded)
 			resCh <- waitRes{seq: seq, gen: gen, err: err}
 		}()
 		// Advancing to the trailing edge releases the waiter.
