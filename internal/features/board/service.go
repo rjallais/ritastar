@@ -107,6 +107,10 @@ type Service struct {
 	// delete the new lifecycle's marker.
 	replayGen       atomic.Uint64
 	streamCreatedNS atomic.Int64
+	// bindMu guards streamCreatedNS publication and projectorFailed
+	// latch/clear so a stale Ready observation cannot latch failure for
+	// a binding that has already been replaced and cleared.
+	bindMu sync.Mutex
 	// streamEpoch identifies the event stream a command decision was
 	// made against: it advances only when bind/startup verification
 	// detects a replaced source, never on consumer recreation alone.
@@ -331,6 +335,17 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		}
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
+		// Register late recovery instead of returning with no target:
+		// the retry worker re-attempts marker cleanup and publishes
+		// readiness on success.
+		gen := s.replayGen.Load()
+		s.readyMu.Lock()
+		s.bound.Store(true)
+		s.replayTarget.Store(waitTarget)
+		s.replayGen.Store(gen)
+		s.readyMu.Unlock()
+		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
+		s.launchReplayRetry(waitTarget, gen)
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
 	s.verifiedComplete.Store(true)
@@ -514,6 +529,17 @@ func (s *Service) Replay(ctx context.Context) error {
 		}
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
+		// Register late recovery instead of returning with no target:
+		// the retry worker re-attempts marker cleanup and publishes
+		// readiness on success.
+		gen := s.replayGen.Load()
+		s.readyMu.Lock()
+		s.bound.Store(true)
+		s.replayTarget.Store(pending)
+		s.replayGen.Store(gen)
+		s.readyMu.Unlock()
+		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
+		s.launchReplayRetry(pending, gen)
 		return fmt.Errorf("clear replay incomplete marker: %w", err)
 	}
 	s.verifiedComplete.Store(true)
@@ -611,7 +637,14 @@ func (s *Service) Ready(ctx context.Context) error {
 	if !s.ready.Load() {
 		return errors.New("board projector reactor is not ready")
 	}
+	// Capture the bound reactor and its expected identity together,
+	// then re-verify under bindMu before latching/clearing failure: a
+	// rebind completing during Info must not let this stale observation
+	// mark the new binding failed.
+	s.bindMu.Lock()
 	rPtr := s.activeReactor.Load()
+	expected := s.streamCreatedNS.Load()
+	s.bindMu.Unlock()
 	if rPtr == nil || *rPtr == nil {
 		return errors.New("board projector reactor is not bound")
 	}
@@ -619,12 +652,18 @@ func (s *Service) Ready(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("board projector reactor info: %w", err)
 	}
-	if expected := s.streamCreatedNS.Load(); expected != 0 && info != nil {
-		if info.Created.UnixNano() != expected {
+	if expected != 0 && info != nil {
+		s.bindMu.Lock()
+		current := s.activeReactor.Load() == rPtr && s.streamCreatedNS.Load() == expected
+		if current && info.Created.UnixNano() != expected {
 			s.projectorFailed.Store(true)
+			s.bindMu.Unlock()
 			return errors.New("board projector reactor consumer was replaced")
 		}
-		s.projectorFailed.Store(false)
+		if current {
+			s.projectorFailed.Store(false)
+		}
+		s.bindMu.Unlock()
 	}
 	if s.db == nil {
 		return errors.New("board read store is not initialized")
@@ -876,7 +915,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.verifiedComplete.Store(true)
 	}
 	s.projectorStopped.Store(false)
+	s.bindMu.Lock()
 	s.projectorFailed.Store(false)
+	s.bindMu.Unlock()
 	// Wake streams waiting in WaitAfterGen: reopening reads without a
 	// rebuild (fallback/retained bind) changes no scope generation, and
 	// Seed does not release when the checkpoint matches the already
@@ -950,7 +991,9 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			return nil, 0, 0, 0, fmt.Errorf("reactor %q identity mismatch: %w", ReactorName, errReactorIdentityMismatch)
 		}
 		if createdNS != 0 && matchesExpected {
+			s.bindMu.Lock()
 			s.streamCreatedNS.Store(createdNS)
+			s.bindMu.Unlock()
 		}
 		if err := reactor.Bind(ctx, s.projectEvent); err != nil {
 			lastErr = fmt.Errorf("bind reactor %q: %w", ReactorName, err)
@@ -1617,7 +1660,9 @@ func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) erro
 		return err
 	})
 	if err == nil {
+		s.bindMu.Lock()
 		s.streamCreatedNS.Store(createdNS)
+		s.bindMu.Unlock()
 	}
 	return err
 }

@@ -116,10 +116,27 @@ func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
 	}
 }
 
-func TestStartEmptyStoreDirClearDataUsesDefaultBase(t *testing.T) {
-	// Not parallel: t.Setenv changes the process-wide TMPDIR.
+func TestStartEmptyStoreDirClearDataPreservesDefaultBase(t *testing.T) {
+	// Not parallel: t.Setenv changes the process-wide temp-dir vars.
+	// Windows os.TempDir ignores TMPDIR, so set TMP and TEMP as well and
+	// verify resolution stays inside the fixture before calling Start:
+	// with ClearData and an omitted StoreDir, Start must boot on the
+	// default base without erasing it.
 	base := t.TempDir()
 	t.Setenv("TMPDIR", base)
+	t.Setenv("TMP", base)
+	t.Setenv("TEMP", base)
+	resolvedBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		resolvedBase = filepath.Clean(base)
+	}
+	resolvedTemp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		resolvedTemp = filepath.Clean(os.TempDir())
+	}
+	if resolvedTemp != resolvedBase {
+		t.Fatalf("os.TempDir() = %q, want fixture %q; refusing to Start outside fixture", os.TempDir(), base)
+	}
 	defaultBase := filepath.Join(base, "nats")
 	if err := os.MkdirAll(defaultBase, 0o755); err != nil {
 		t.Fatalf("MkdirAll default base: %v", err)
@@ -135,8 +152,12 @@ func TestStartEmptyStoreDirClearDataUsesDefaultBase(t *testing.T) {
 	}
 	defer func() { _ = srv.Close() }()
 
-	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
-		t.Fatalf("sentinel stat err = %v, want not-exist after default-base clear", err)
+	got, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("sentinel after Start: %v (default base must be preserved)", err)
+	}
+	if string(got) != "keep" {
+		t.Fatalf("sentinel = %q, want %q", got, "keep")
 	}
 	if info, err := os.Stat(filepath.Join(defaultBase, "jetstream")); err != nil || !info.IsDir() {
 		t.Fatalf("jetstream dir under default base: info=%v err=%v, want existing directory", info, err)
