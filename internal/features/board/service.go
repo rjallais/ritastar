@@ -259,7 +259,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, _, err := s.startLocked(ctx, forceReplay)
+	pending, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
 		return err
 	}
@@ -270,30 +270,21 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		err := s.hub.WaitReplayed(waitCtx, waitTarget)
 		cancel()
 		if err != nil {
-			// Persist the incomplete marker BEFORE publishing the target:
-			// a late catch-up completing in between must not clear a
-			// marker that is only written afterwards (it would then stick
-			// forever with no target left to complete against). Only
-			// forced rebuilds persist the marker: an ordinary startup
-			// backlog timeout must not condemn the next start to a
-			// destructive full rebuild. The marker carries the next
-			// generation, claimed atomically with the target publish
-			// below so stale completions from the previous lifecycle
-			// cannot delete it.
-			// Claim a fresh generation for every newly installed
-			// outstanding target (forced or ordinary): successive
-			// targets must not share a generation, or a retry worker
-			// for the earlier target would suppress recovery for
-			// the later one.
-			gen := s.replayGen.Add(1)
-			if forceReplay {
-				s.markReplayIncompleteGen(ctx, gen)
-			} else {
-				// Keep an existing marker aligned with the new target
-				// generation so late catch-up's generation-scoped delete
-				// can clear it; no marker is created for ordinary
-				// backlog timeouts that had none.
-				s.advanceReplayMarkerGen(ctx, gen)
+			// Register late recovery BEFORE publishing the target, but
+			// without a synchronous SQLite write: this branch is reached
+			// on catch-up timeout, often with the caller context already
+			// expired. A rebuilt start already committed its marker in
+			// the reset transaction at the reset-claimed generation, so
+			// reuse that generation. An ordinary retained start claims a
+			// fresh generation in memory only (successive targets must
+			// not share one, or a retry worker for the earlier target
+			// would suppress recovery for the later one); a surviving
+			// older marker is adopted by the retry worker when late
+			// catch-up completes, and no marker is created for ordinary
+			// backlog timeouts that had none.
+			gen := s.replayGen.Load()
+			if !rebuilt {
+				gen = s.replayGen.Add(1)
 			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
@@ -303,7 +294,13 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			s.readyMu.Unlock()
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
-					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
+					// Defer marker cleanup to the retry worker instead of
+					// failing on a synchronous write past the caller's
+					// deadline; the target registered above keeps late
+					// recovery active.
+					s.log.WarnContext(ctx, "clear replay incomplete marker after startup catch-up; scheduling retry", slog.Any("error", clearErr))
+					s.launchReplayRetry(waitTarget, gen)
+					return fmt.Errorf("wait for startup replay catch-up (%d events): %w", waitTarget, err)
 				}
 				s.verifiedComplete.Store(true)
 				if s.hub.suppressingBroadcast() {
@@ -465,15 +462,15 @@ func (s *Service) Replay(ctx context.Context) error {
 		err := s.hub.WaitReplayed(waitCtx, pending)
 		cancel()
 		if err != nil {
-			// Persist the incomplete marker before publishing the
-			// target (same ordering as Start): a late catch-up that
-			// completes in between must not leave a stuck marker. The
-			// marker carries the next generation, claimed atomically
-			// with the target publish below.
+			// Register late recovery without a synchronous write (same
+			// ordering as Start): the reset already committed its
+			// marker at the claimed generation, so reuse it. The
+			// gen==0 fallback only claims a generation in memory; a
+			// late completion's clear/verify plus retry-worker adoption
+			// handles any surviving marker.
 			gen := s.replayGen.Load()
 			if gen == 0 {
 				gen = s.replayGen.Add(1)
-				s.markReplayIncompleteGen(ctx, gen)
 			}
 			s.readyMu.Lock()
 			s.bound.Store(true)
@@ -483,7 +480,12 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.readyMu.Unlock()
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
-					return fmt.Errorf("clear replay incomplete marker: %w", clearErr)
+					// Defer marker cleanup to the retry worker (target
+					// already registered above) instead of failing on a
+					// synchronous write past the caller's deadline.
+					s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", clearErr))
+					s.launchReplayRetry(pending, gen)
+					return fmt.Errorf("%w (%d events): %w", ErrReplayPending, pending, err)
 				}
 				s.verifiedComplete.Store(true)
 				if s.hub.suppressingBroadcast() {
@@ -1591,42 +1593,6 @@ func markReplayIncompleteTx(tx *sqlite.Conn, gen int64) error {
 	stmt.BindInt64(2, gen)
 	_, err := stmt.Step()
 	return err
-}
-
-func (s *Service) markReplayIncompleteGen(ctx context.Context, gen uint64) {
-	// The write deliberately does not use the caller's context: timeout
-	// branches reach here after WaitReplayed failed, often because the
-	// caller context expired — the marker must still persist. Bounded by
-	// a fresh background timeout instead.
-	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := s.db.WriteTX(opCtx, func(tx *sqlite.Conn) error {
-		return markReplayIncompleteTx(tx, int64(gen))
-	})
-	if err != nil {
-		s.log.WarnContext(ctx, "mark replay incomplete", slog.Any("error", err))
-	}
-}
-
-// advanceReplayMarkerGen rewrites an existing marker to gen (no-op when
-// no marker row exists, preserving marker-free ordinary startups).
-func (s *Service) advanceReplayMarkerGen(ctx context.Context, gen uint64) {
-	opCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := s.db.WriteTX(opCtx, func(tx *sqlite.Conn) error {
-		if err := execRebuildStateDDL(tx); err != nil {
-			return err
-		}
-		stmt := tx.Prep(`UPDATE projection_rebuild_state SET incomplete = ? WHERE reactor_name = ?`)
-		defer stmt.Reset()
-		stmt.BindInt64(1, int64(gen))
-		stmt.BindText(2, ReactorName)
-		_, err := stmt.Step()
-		return err
-	})
-	if err != nil {
-		s.log.WarnContext(ctx, "advance replay incomplete marker", slog.Any("error", err))
-	}
 }
 
 // adoptReplayMarkerGen rewrites the marker from expected to gen with a
