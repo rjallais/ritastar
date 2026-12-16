@@ -868,6 +868,12 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	}
 	s.projectorStopped.Store(false)
 	s.projectorFailed.Store(false)
+	// Wake streams waiting in WaitAfterGen: reopening reads without a
+	// rebuild (fallback/retained bind) changes no scope generation, and
+	// Seed does not release when the checkpoint matches the already
+	// released sequence. NotifyScope is a no-op while a destructive
+	// rebuild suppresses broadcast (EndReplay owns that release).
+	s.hub.NotifyScope(DefaultScope)
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
 		slog.Uint64("checkpoint_seq", checkpoint),
