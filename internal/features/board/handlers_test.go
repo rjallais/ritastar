@@ -384,7 +384,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`style="display: none" data-show="!$_pendingRenameIds.includes(&#39;item-1&#39;)"`,
 		`data-seq="1"`,
 		`&amp;auth=0`,
-		`without Datastar, item actions use the saved actor (alice) until Append Item submits a new name.`,
+		`without Datastar, item actions use your saved actor preference.`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
