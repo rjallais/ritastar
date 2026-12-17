@@ -542,6 +542,15 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		// A saved toggle can still need an SSE pending notice when the
+		// projection lags. Without flush support that notice would be
+		// undeliverable, leaving the saved command unconfirmed and a
+		// legacy flip retry able to invert it. Reject before appending,
+		// matching the Delete preflight.
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
 
 	var desired *bool
