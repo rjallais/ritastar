@@ -34,6 +34,10 @@ const (
 // progressing in the background.
 var ErrReplayPending = errors.New("board replay is still catching up")
 
+// ErrProjectorUnavailable is returned when a command cannot be accepted
+// because no verified projection consumer is currently available to apply it.
+var ErrProjectorUnavailable = errors.New("board projector is unavailable")
+
 // errReactorIdentityMismatch marks a bind attempt whose stream identity
 // does not match the identity validated by startLocked's preflight. It is
 // returned before Bind, so no consumer was ever bound.
@@ -1073,10 +1077,6 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			continue
 		}
 		s.reactor = reactor
-		if matchesExpected {
-			rCopy := reactor
-			s.activeReactor.Store(&rCopy)
-		}
 		// Keep stoppedDuringReplay set until the post-bind verification
 		// below passes and this consumer is accepted: clearing it here
 		// would reopen the read gate for a consumer that verification
@@ -1111,6 +1111,13 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			}
 			continue
 		}
+		s.reactor = reactor
+		rCopy := reactor
+		s.bindMu.Lock()
+		s.activeReactor.Store(&rCopy)
+		s.projectorFailed.Store(false)
+		s.bindMu.Unlock()
+		s.projectorStopped.Store(false)
 		bindingAccepted.Store(true)
 		releaseBinding()
 		s.stoppedDuringReplay.Store(false)
@@ -1251,6 +1258,10 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 		}
 	}
 	defer releaseGate()
+
+	if s.projectorStopped.Load() || s.stoppedDuringReplay.Load() || s.projectorFailed.Load() || s.activeReactor.Load() == nil {
+		return 0, false, 0, ErrProjectorUnavailable
+	}
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
 	cmd := &rita.Command{

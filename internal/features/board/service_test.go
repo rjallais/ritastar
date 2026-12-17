@@ -399,6 +399,20 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 	}
 }
 
+func TestDecideRejectsWhenProjectorUnavailable(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}); !errors.Is(err, ErrProjectorUnavailable) {
+		t.Fatalf("decide without verified projector err = %v, want ErrProjectorUnavailable", err)
+	}
+
+	svc.projectorStopped.Store(true)
+	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}); !errors.Is(err, ErrProjectorUnavailable) {
+		t.Fatalf("decide with stopped projector err = %v, want ErrProjectorUnavailable", err)
+	}
+}
+
 func TestStopReplayRetryForRestartJoinsCanceledWorker(t *testing.T) {
 	t.Parallel()
 

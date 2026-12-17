@@ -461,6 +461,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		if errors.Is(err, ErrProjectorUnavailable) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
 		http.Error(w, "failed to create item", http.StatusInternalServerError)
 		return
@@ -560,6 +564,8 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, ErrProjectorUnavailable):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		default:
 			h.log.ErrorContext(ctx, "toggle item command failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "command failed", http.StatusInternalServerError)
@@ -630,6 +636,8 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, ErrProjectorUnavailable):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		default:
 			h.log.ErrorContext(ctx, "rename item command failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "failed to rename item", http.StatusInternalServerError)
@@ -1264,6 +1272,8 @@ func (h *Handlers) mutateItem(
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
+		case errors.Is(err, ErrProjectorUnavailable):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		default:
 			h.log.ErrorContext(ctx, "item mutation failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "command failed", http.StatusInternalServerError)
