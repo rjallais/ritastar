@@ -427,6 +427,93 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 	}
 }
 
+func TestReplayRejectsTruncatedStreamHistory(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-truncated-replay",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-truncated-replay"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
+		t.Fatalf("CreateItem 1: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Item 2", "alice"); err != nil {
+		t.Fatalf("CreateItem 2: %v", err)
+	}
+
+	// Discard sequence 1 from the stream so JetStream no longer has full history.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-truncated-replay")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeKeep(1)); err != nil {
+		t.Fatalf("stream.Purge(keep=1): %v", err)
+	}
+
+	err = svc.Replay(ctx)
+	if err == nil || !strings.Contains(err.Error(), "stream history truncated") {
+		t.Fatalf("Replay with truncated history err = %v, want stream history truncated error", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after rejected Replay = %v, want incumbent projector intact", err)
+	}
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after rejected Replay: %v", err)
+	}
+	if len(snap.Items) != 2 {
+		t.Fatalf("len(snap.Items) = %d, want both items preserved", len(snap.Items))
+	}
+}
+
 func TestDecideRejectsWhenProjectorUnavailable(t *testing.T) {
 	t.Parallel()
 
@@ -695,13 +782,27 @@ func TestReadyLatchesProjectorFailedUntilVerifiedRebind(t *testing.T) {
 	svc.ready.Store(true)
 	expected := time.Unix(1_700_000_000, 0)
 	svc.consumerCreatedNS.Store(expected.UnixNano())
-	fake := &fakeReactor{created: expected, infoErr: errors.New("consumer unavailable")}
+	fake := &fakeReactor{created: expected, infoErr: context.DeadlineExceeded}
 	var reactor rita.Reactor = fake
 	svc.activeReactor.Store(&reactor)
 
 	if rebuilding, _ := svc.rebuildState(); rebuilding {
 		t.Fatal("precondition: read gate should be open before Ready detects consumer loss")
 	}
+	// An Info timeout must fail that readiness probe without latching
+	// terminal projector failure.
+	if err := svc.Ready(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ready with Info timeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if svc.projectorFailed.Load() {
+		t.Fatal("Info timeout must not latch projectorFailed")
+	}
+	if rebuilding, _ := svc.rebuildState(); rebuilding {
+		t.Fatal("read gate should remain open after transient Info timeout")
+	}
+
+	// Confirmed consumer loss (ErrReactorNotFound) latches projectorFailed.
+	fake.infoErr = rita.ErrReactorNotFound
 	if err := svc.Ready(context.Background()); err == nil {
 		t.Fatal("Ready with unavailable consumer succeeded, want error")
 	}

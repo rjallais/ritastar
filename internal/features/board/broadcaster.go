@@ -126,7 +126,8 @@ type Broadcaster struct {
 	// current replay epoch (0 after BeginReplay/Reset, the seeded
 	// checkpoint after Seed): redeliveries of events committed above
 	// it were already counted by the apply path in this epoch.
-	replayBaseSeq     uint64
+	replayBaseSeq      uint64
+	recordedDeliveries map[uint64]struct{}
 	suppressBroadcast bool
 	closed            bool
 	closedCh          chan struct{}
@@ -230,6 +231,13 @@ func (b *Broadcaster) RecordDelivery(seq uint64) {
 	if seq > b.replayBaseSeq && seq <= b.seq {
 		return
 	}
+	if _, seen := b.recordedDeliveries[seq]; seen {
+		return
+	}
+	if b.recordedDeliveries == nil {
+		b.recordedDeliveries = make(map[uint64]struct{})
+	}
+	b.recordedDeliveries[seq] = struct{}{}
 	b.replayed++
 	if b.closed {
 		return
@@ -381,6 +389,7 @@ func (b *Broadcaster) BeginReplay() {
 	b.rev++
 	b.replayed = 0
 	b.replayBaseSeq = 0
+	clear(b.recordedDeliveries)
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
 		s.dirty = false
@@ -514,6 +523,7 @@ func (b *Broadcaster) Reset() {
 	b.rev++
 	b.replayed = 0
 	b.replayBaseSeq = 0
+	clear(b.recordedDeliveries)
 	b.gen++
 	gen := b.gen
 	now := time.Now()

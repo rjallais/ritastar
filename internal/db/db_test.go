@@ -3,9 +3,12 @@ package db
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"zombiezen.com/go/sqlite"
 )
 
 func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
@@ -96,5 +99,40 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 	case <-acquired:
 	case <-time.After(2 * time.Second):
 		t.Fatal("canceled reader leaked its read lock")
+	}
+}
+
+func TestStoreOperationsRejectCanceledContextBeforeEnteringDB(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := Open(ctx, filepath.Join(t.TempDir(), "test.sqlite"), false)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	entered := false
+	txFn := func(*sqlite.Conn) error {
+		entered = true
+		return nil
+	}
+	if err := store.ReadTX(canceledCtx, txFn); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReadTX with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if err := store.WriteTX(canceledCtx, txFn); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteTX with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if err := store.WriteBatchTX(canceledCtx, txFn); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WriteBatchTX with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if err := store.Ping(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Ping with canceled ctx err = %v, want context.Canceled", err)
+	}
+	if entered {
+		t.Fatal("database callback ran despite canceled context")
 	}
 }

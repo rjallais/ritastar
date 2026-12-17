@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -415,7 +416,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-seq="1"`,
 		`&amp;auth=0`,
 		`without Datastar, item actions use your saved actor preference.`,
-		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); row.removeAttribute(&#39;data-confirm-delete&#39;); } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
+		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; row.contains(document.activeElement)) { requestAnimationFrame(() =&gt; document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus()); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
 		`id="delete-form-item-1"`,
 		`<input type="hidden" name="epoch" value="3">`,
@@ -428,6 +429,13 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr;`,
 		`if (hasAck && !hasRenameErr && epochMatches)`,
 		`if (rowEpochStr !== '' && savedEpochStr === rowEpochStr && projSeq < Number(saved.seq || 0))`,
+		`const isCurrent = !h || !h._itemsActiveReqId || !d.el._reqId || d.el._reqId === h._itemsActiveReqId;`,
+		`if ((t === 'finished' || t === 'error' || t === 'retries-failed') && isCurrent) { $_pendingDeleteId = ''; $_pendingItemId = ''; }`,
+		`if (t === 'finished') { if ($_createAcked) $_statusNotice = 'Item appended.'; $_createAcked = false; }`,
+		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
+		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
+		`if (el._conflictKey === k) return; el._conflictKey = undefined;`,
+		`if (f._conflictKey !== undefined) { f._pendingSubmits?.delete(f._conflictKey); } f._conflictKey = undefined;`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
@@ -823,8 +831,41 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	}
 	// 2b. Rename with matching epoch=2 and baseTitle=Alpha emits decision epoch in both _renameAcked and _renameSaved.
 	renRec := postForm("/board/items/"+itemID+"/rename", "title=Beta&baseTitle=Alpha&actor=alice&epoch=2", true)
-	if renRec.Code != http.StatusOK || !strings.Contains(renRec.Body.String(), `"_renameAcked":{"`+itemID+`":"2"}`) || !strings.Contains(renRec.Body.String(), `"epoch":"2"`) {
-		t.Fatalf("same-epoch rename = (%d, %q), want 200 SSE with epoch-stamped _renameAcked and _renameSaved", renRec.Code, renRec.Body.String())
+	if renRec.Code != http.StatusOK {
+		t.Fatalf("same-epoch rename status = %d, want 200; body=%q", renRec.Code, renRec.Body.String())
+	}
+	var renamePatch struct {
+		RenameAcked map[string]string `json:"_renameAcked"`
+		RenameSaved map[string]struct {
+			Title string `json:"title"`
+			Seq   uint64 `json:"seq"`
+			Epoch string `json:"epoch"`
+		} `json:"_renameSaved"`
+	}
+	var decodedRenamePatch bool
+	for line := range strings.SplitSeq(renRec.Body.String(), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: signals ")
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal([]byte(payload), &renamePatch); err != nil {
+			t.Fatalf("decode rename SSE signals %q: %v", payload, err)
+		}
+		decodedRenamePatch = true
+		break
+	}
+	if !decodedRenamePatch {
+		t.Fatalf("same-epoch rename SSE missing signals line:\n%s", renRec.Body.String())
+	}
+	if got := renamePatch.RenameAcked[itemID]; got != "2" {
+		t.Fatalf("_renameAcked[%q] = %q, want %q", itemID, got, "2")
+	}
+	saved, ok := renamePatch.RenameSaved[itemID]
+	if !ok {
+		t.Fatalf("missing _renameSaved[%q] in patch: %+v", itemID, renamePatch.RenameSaved)
+	}
+	if saved.Title != "Beta" || saved.Seq == 0 || saved.Epoch != "2" {
+		t.Fatalf("_renameSaved[%q] = %+v, want {Title:Beta Seq:>0 Epoch:2}", itemID, saved)
 	}
 
 	// Bounded decide timeout must abort Evolve even with an unbounded caller
@@ -866,7 +907,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/board/items/item-1/rename", nil)
 	rec := httptest.NewRecorder()
-	h.respondRenameValidationError(rec, req, false, "item-1", "alice", "", "title is required")
+	h.respondRenameValidationError(rec, req, false, "item-1", "alice", "", "Alpha", "title is required", 2)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("mid-snapshot epoch change status = %d, want 422", rec.Code)
 	}
@@ -877,13 +918,20 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 		t.Fatalf("mid-snapshot epoch change body = %q, want validation message", rec.Body.String())
 	}
 
-	// 2. Stable source epoch during snapshot -> renders HTML 422 stamped with that epoch.
+	// 1b. Source epoch changed between command rejection and snapshot -> reload message (409), no draft recovery.
+	recMismatch := httptest.NewRecorder()
+	h.respondRenameValidationError(recMismatch, req, false, "item-1", "alice", "Stale Draft", "Alpha", "title is required", 2)
+	if recMismatch.Code != http.StatusConflict || !strings.Contains(recMismatch.Body.String(), "Reload") {
+		t.Fatalf("decision/snapshot epoch mismatch = (%d, %q), want 409 reload message", recMismatch.Code, recMismatch.Body.String())
+	}
+
+	// 2. Stable source epoch during snapshot matching decisionEpoch -> renders HTML 422 stamped with that epoch.
 	svc.streamEpoch.Store(3)
 	h.validationSnapshotFn = func(context.Context) (Snapshot, error) {
 		return snap, nil
 	}
 	rec2 := httptest.NewRecorder()
-	h.respondRenameValidationError(rec2, req, false, "item-1", "alice", "", "title is required")
+	h.respondRenameValidationError(rec2, req, false, "item-1", "alice", "New Draft", "Original Base", "title is required", 3)
 	if rec2.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("stable-epoch status = %d, want 422", rec2.Code)
 	}
@@ -893,6 +941,9 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	body2 := rec2.Body.String()
 	if !strings.Contains(body2, `data-epoch="3"`) || !strings.Contains(body2, `<input type="hidden" name="epoch" value="3">`) {
 		t.Fatalf("stable-epoch HTML missing verified epoch 3:\n%s", body2)
+	}
+	if !strings.Contains(body2, `<input type="hidden" name="baseTitle" value="Original Base">`) {
+		t.Fatalf("validation form did not preserve submitted baseTitle:\n%s", body2)
 	}
 
 	// 3. Source epoch changes after verification -> buildIndexProps keeps the

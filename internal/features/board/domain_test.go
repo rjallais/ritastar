@@ -459,11 +459,16 @@ func FuzzIsValidItemID(f *testing.F) {
 	f.Add("a.b")
 	f.Add("café")
 	f.Add("\xff\xfe")
+	f.Add("constructor")
+	f.Add(strings.Repeat("a", 65))
 
 	oracle := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	f.Fuzz(func(t *testing.T, id string) {
-		if got, want := IsValidItemID(id), oracle.MatchString(id); got != want {
-			t.Fatalf("IsValidItemID(%q) = %v, want %v per charset ^[A-Za-z0-9_-]+$", id, got, want)
+		want := len(id) <= 64 &&
+			id != "__proto__" && id != "constructor" && id != "prototype" &&
+			oracle.MatchString(id)
+		if got := IsValidItemID(id); got != want {
+			t.Fatalf("IsValidItemID(%q) = %v, want %v", id, got, want)
 		}
 	})
 }

@@ -535,9 +535,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		patch := map[string]any{
-			"title":    "",
-			"clientId": "",
-			"_error":   "",
+			"title":        "",
+			"clientId":     "",
+			"_error":       "",
+			"_createAcked": true,
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Item saved; board update may appear shortly."
@@ -713,9 +714,9 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			h.respondStaleEpochError(w, r, isDatastar, id, "")
 			return
 		case errors.Is(err, ErrStaleTitle):
-			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, "That item was renamed elsewhere. Reload to see the current title.")
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, "That item was renamed elsewhere. Reload to see the current title.", epoch)
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
-			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, err.Error())
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, err.Error(), epoch)
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
@@ -1566,7 +1567,8 @@ func (h *Handlers) respondRenameValidationError(
 	w http.ResponseWriter,
 	r *http.Request,
 	isDatastar bool,
-	itemID, actor, title, msg string,
+	itemID, actor, title, baseTitle, msg string,
+	decisionEpoch uint64,
 ) {
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
@@ -1578,13 +1580,17 @@ func (h *Handlers) respondRenameValidationError(
 			// Errors are keyed by item: this patch neither switches the
 			// active editor nor disturbs another item's stored error.
 			"_renameErrors": map[string]string{itemID: msg},
-			"_renameAcked":  map[string]bool{itemID: true},
+			"_renameAcked":  map[string]string{itemID: strconv.FormatUint(decisionEpoch, 10)},
 		})
 		return
 	}
 
 	rebuildGenBefore := h.service.rebuildGeneration()
 	epochBefore := h.service.streamEpoch.Load()
+	if decisionEpoch != epochBefore {
+		h.respondStaleEpochError(w, r, false, itemID, "")
+		return
+	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
@@ -1619,31 +1625,33 @@ func (h *Handlers) respondRenameValidationError(
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		snap:           snap,
-		hasStreamEpoch: true,
-		streamEpoch:    epochBefore,
-		actor:          displayActor,
-		hasSavedActor:  h.savedActor(r) != "",
-		renameItemID:   itemID,
-		renameTitle:    strings.ToValidUTF8(title, "\uFFFD"),
-		renameError:    msg,
-		status:         http.StatusUnprocessableEntity,
-		hasAuthSnap:    true,
-		authEnabled:    authEnabled,
-		access:         access,
+		snap:            snap,
+		hasStreamEpoch:  true,
+		streamEpoch:     epochBefore,
+		actor:           displayActor,
+		hasSavedActor:   h.savedActor(r) != "",
+		renameItemID:    itemID,
+		renameTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		renameBaseTitle: strings.ToValidUTF8(baseTitle, "\uFFFD"),
+		renameError:     msg,
+		status:          http.StatusUnprocessableEntity,
+		hasAuthSnap:     true,
+		authEnabled:     authEnabled,
+		access:          access,
 	})
 }
 
 type indexRenderOpts struct {
-	snap           Snapshot
-	rendered       *renderedBoard
-	actor          string
-	hasSavedActor  bool
-	formTitle      string
-	titleError     string
-	renameItemID   string
-	renameTitle    string
-	renameError    string
+	snap            Snapshot
+	rendered        *renderedBoard
+	actor           string
+	hasSavedActor   bool
+	formTitle       string
+	titleError      string
+	renameItemID    string
+	renameTitle     string
+	renameBaseTitle string
+	renameError     string
 	status         int
 	hasAuthSnap    bool
 	authEnabled    bool
@@ -1682,6 +1690,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	}
 	view.RenameItemID = opts.renameItemID
 	view.RenameTitle = opts.renameTitle
+	view.RenameBaseTitle = opts.renameBaseTitle
 	view.RenameError = opts.renameError
 
 	var boardHTML, boardDigest string

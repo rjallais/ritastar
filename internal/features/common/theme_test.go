@@ -224,6 +224,7 @@ func FuzzSafeRedirectPath(f *testing.F) {
 	f.Add("//evil.example/phish")
 	f.Add("/\\evil.example")
 	f.Add("/\n/evil")
+	f.Add("/?x= #f")
 
 	f.Fuzz(func(t *testing.T, raw string) {
 		got := common.SafeRedirectPath(raw)

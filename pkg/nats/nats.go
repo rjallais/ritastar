@@ -118,6 +118,9 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 			tVol := filepath.VolumeName(target)
 			tRest := target[len(tVol):]
 			if filepath.IsAbs(target) || strings.HasPrefix(tRest, string(filepath.Separator)) {
+				if tVol == "" {
+					tVol = filepath.VolumeName(next)
+				}
 				prefix = tVol + string(filepath.Separator)
 				tRest = strings.TrimLeft(tRest, string(filepath.Separator))
 			}
@@ -327,6 +330,35 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	// checkpoint while losing the underlying event record, and a later
 	// replay would silently drop the item. The cost is one fsync per
 	// published event, acceptable for this single-node embedded store.
+	if storeDir != "" {
+		// Run JetStream initialization/migration with DontListen=true so
+		// storeDir and storeDir/jetstream entries can be synced before
+		// any TCP client can connect and publish to the migrated account.
+		initOpts := &server.Options{
+			ServerName: "ritastar",
+			DontListen: true,
+			JetStream:  true,
+			StoreDir:   storeDir,
+			SyncAlways: true,
+			NoLog:      true,
+			NoSigs:     true,
+		}
+		initNS, err := server.NewServer(initOpts)
+		if err != nil {
+			return nil, fmt.Errorf("create embedded NATS init server: %w", err)
+		}
+		initNS.Start()
+		ready := initNS.ReadyForConnections(timeout)
+		initNS.Shutdown()
+		initNS.WaitForShutdown()
+		if !ready {
+			return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
+		}
+		if err := syncStoreDirsAfterInit(storeDir, syncDir); err != nil {
+			return nil, err
+		}
+	}
+
 	opts := &server.Options{
 		ServerName: "ritastar",
 		Host:       host,
@@ -347,19 +379,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	if !ns.ReadyForConnections(timeout) {
 		ns.Shutdown()
 		return nil, fmt.Errorf("embedded NATS server did not become ready within %s", timeout)
-	}
-
-	if storeDir != "" {
-		// NATS initialization creates entries directly in storeDir (its
-		// jetstream subdirectory, via a plain MkdirAll on the default-limit
-		// path) and may create or migrate account entries inside
-		// storeDir/jetstream without syncing those parent directories.
-		// Sync both directories again, uncached, before callers can
-		// publish acknowledged events.
-		if err := syncStoreDirsAfterInit(storeDir, syncDir); err != nil {
-			ns.Shutdown()
-			return nil, err
-		}
 	}
 
 	nc, err := nats.Connect(ns.ClientURL(),

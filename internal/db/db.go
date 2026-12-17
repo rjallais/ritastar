@@ -85,6 +85,10 @@ func (s *Store) acquireOpenRLock(ctx context.Context) (func(), error) {
 	}()
 	select {
 	case <-acquired:
+		if err := ctx.Err(); err != nil {
+			s.closeMu.RUnlock()
+			return nil, err
+		}
 	case <-ctx.Done():
 		go func() {
 			<-acquired

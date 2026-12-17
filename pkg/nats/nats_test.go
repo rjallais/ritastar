@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -214,6 +215,9 @@ func TestIsProcFS(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		return
 	}
+	if !hasProcFSMount() {
+		t.Skip("procfs is not mounted at /proc")
+	}
 	if !isProcFS("/proc") {
 		t.Fatal(`isProcFS("/proc") = false on Linux, want true`)
 	}
@@ -224,6 +228,20 @@ func TestIsProcFS(t *testing.T) {
 	if !isProcFS(alias) {
 		t.Fatalf("isProcFS(%q) = false, want true for symlink alias to procfs", alias)
 	}
+}
+
+func hasProcFSMount() bool {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[1] == "/proc" && fields[2] == "proc" {
+			return true
+		}
+	}
+	return false
 }
 
 func TestSyncStoreDirsAfterInit(t *testing.T) {

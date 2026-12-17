@@ -782,3 +782,45 @@ func TestBroadcasterRecordDeliveryCountsEachEventOncePerEpoch(t *testing.T) {
 		t.Fatalf("Replayed in new epoch after redelivery = %d, want 1", got)
 	}
 }
+
+func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(0)
+	defer b.Close()
+
+	b.Seed(10)
+	// First delivery of pre-seed seq 5 counts; repeated deliveries in the same
+	// replay period must be suppressed.
+	b.RecordDelivery(5)
+	b.RecordDelivery(5)
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed after repeated pre-seed deliveries = %d, want 1", got)
+	}
+
+	// Distinct pre-seed sequence still counts once.
+	b.RecordDelivery(7)
+	b.RecordDelivery(7)
+	if got := b.Replayed(); got != 2 {
+		t.Fatalf("Replayed after distinct pre-seed delivery = %d, want 2", got)
+	}
+
+	// BeginReplay resets the replay count and clears tracked deliveries.
+	b.BeginReplay()
+	b.Seed(10)
+	b.RecordDelivery(5)
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed after BeginReplay + Seed = %d, want 1", got)
+	}
+
+	// Reset also clears tracked deliveries.
+	b.Reset()
+	b.Seed(10)
+	b.RecordDelivery(5)
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed after Reset + Seed = %d, want 1", got)
+	}
+}
