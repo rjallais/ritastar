@@ -135,6 +135,12 @@ type Service struct {
 	replayRetryClosed      bool
 	replayRetryCancel      context.CancelFunc
 	replayRetryWG          sync.WaitGroup
+	// replayRetryJoin retains the in-flight wait on replayRetryWG when a
+	// lifecycle operation times out waiting for a canceled retry worker.
+	// Retry admission stays closed and later lifecycle calls must cross
+	// this join before reopening admission or registering a worker:
+	// reusing the WaitGroup while a previous Wait is still active panics.
+	replayRetryJoin        chan struct{}
 	replayRetryCleanupHook atomic.Pointer[func()]
 	// projMu guards projection-callback admission (projClosing) and the
 	// retained Close join channel (projJoin): Close joins projWG
@@ -384,6 +390,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.replayRetryMu.Lock()
 	cleanupActive := s.replayRetryActive && s.replayRetryGen == s.replayGen.Load()
 	s.replayRetryMu.Unlock()
+	stalledCleanup := false
 	if cleanupActive && s.bound.Load() {
 		target := s.replayTarget.Load()
 		if (target > 0 && s.hub.Replayed() < target) || s.reactor == nil {
@@ -393,13 +400,13 @@ func (s *Service) Replay(ctx context.Context) error {
 		// its marker. Preserve pending while any delivery remains; once
 		// JetStream confirms zero backlog/unacked work, this explicit
 		// Replay is the recovery action for a stalled cleanup attempt.
+		// Keep the cleanup worker running until admission checks pass:
+		// a failed preflight must leave it active.
 		info, infoErr := s.reactor.Info(ctx)
 		if infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
 			return ErrReplayPending
 		}
-		if err := s.stopReplayRetryForRestart(ctx); err != nil {
-			return err
-		}
+		stalledCleanup = true
 	}
 	if s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil {
 		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
@@ -444,6 +451,15 @@ func (s *Service) Replay(ctx context.Context) error {
 	// stranding the service unready on an expired budget.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if stalledCleanup {
+		// Preflight and the caller's deadline have passed; the
+		// replacement is taking ownership. Stop and join the stalled
+		// cleanup worker only now so any earlier failure leaves it
+		// running rather than stranding the incomplete marker.
+		if err := s.stopReplayRetryForRestart(ctx); err != nil {
+			return err
+		}
 	}
 
 	s.readyMu.Lock()
@@ -854,6 +870,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	s.projClosing = false
 	s.projJoin = nil
 	s.projMu.Unlock()
+	if err := s.waitReplayRetryJoin(ctx); err != nil {
+		return 0, false, err
+	}
 	s.cancelReplayRetry(false)
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
@@ -1538,22 +1557,31 @@ func (s *Service) cancelReplayRetry(disableAdmission bool) {
 // worker before Replay starts a fresh rebuild. The lifecycle lock is held by
 // the caller; closing worker admission and joining the WaitGroup prevents an
 // old cleanup from racing the new generation's reset/marker transaction.
+// A timed-out join is retained on replayRetryJoin; admission stays closed
+// until a later lifecycle call crosses that join.
 func (s *Service) stopReplayRetryForRestart(ctx context.Context) error {
 	s.replayRetryMu.Lock()
 	s.replayRetryClosed = true
 	if s.replayRetryCancel != nil {
 		s.replayRetryCancel()
 	}
-	done := make(chan struct{})
-	go func() {
-		s.replayRetryWG.Wait()
-		close(done)
-	}()
+	done := s.replayRetryJoin
+	if done == nil {
+		done = make(chan struct{})
+		s.replayRetryJoin = done
+		go func() {
+			s.replayRetryWG.Wait()
+			close(done)
+		}()
+	}
 	s.replayRetryMu.Unlock()
 
 	select {
 	case <-done:
 		s.replayRetryMu.Lock()
+		if s.replayRetryJoin == done {
+			s.replayRetryJoin = nil
+		}
 		s.replayRetryActive = false
 		s.replayRetryCancel = nil
 		s.replayRetryClosed = false
@@ -1561,7 +1589,31 @@ func (s *Service) stopReplayRetryForRestart(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		// Keep retry admission closed while the canceled worker finishes;
-		// a later lifecycle call can reopen it after joining.
+		// a later lifecycle call must wait on replayRetryJoin before
+		// reopening admission or registering a worker.
+		return ctx.Err()
+	}
+}
+
+// waitReplayRetryJoin waits for any retained retry-worker join (from a
+// timed-out stopReplayRetryForRestart) before a lifecycle operation reopens
+// retry admission or registers a worker on the same WaitGroup.
+func (s *Service) waitReplayRetryJoin(ctx context.Context) error {
+	s.replayRetryMu.Lock()
+	done := s.replayRetryJoin
+	s.replayRetryMu.Unlock()
+	if done == nil {
+		return nil
+	}
+	select {
+	case <-done:
+		s.replayRetryMu.Lock()
+		if s.replayRetryJoin == done {
+			s.replayRetryJoin = nil
+		}
+		s.replayRetryMu.Unlock()
+		return nil
+	case <-ctx.Done():
 		return ctx.Err()
 	}
 }
