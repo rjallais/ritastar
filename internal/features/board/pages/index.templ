@@ -65,8 +65,9 @@ type formSignals struct {
 	DeleteStale       map[string]bool `json:"_deleteStale"`
 	AcceptedDeleteIDs []string        `json:"_acceptedDeleteIds"`
 	AccessMismatch    bool            `json:"_accessMismatch"`
-	StreamState   string `json:"_streamState"`
-	ConfirmReplay bool   `json:"_confirmReplay"`
+	StreamState    string `json:"_streamState"`
+	ConfirmReplay  bool   `json:"_confirmReplay"`
+	SubmitConflict bool   `json:"_submitConflict"`
 }
 
 func initialSignalsJSON(props IndexProps) string {
@@ -96,7 +97,7 @@ func initialSignalsJSON(props IndexProps) string {
 	}
 	raw, err := json.Marshal(sigs)
 	if err != nil {
-		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_renameSaved":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_deleteAcked":{},"_deleteStale":{},"_acceptedDeleteIds":[],"_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false}`
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_renameSaved":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_deleteAcked":{},"_deleteStale":{},"_acceptedDeleteIds":[],"_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false,"_submitConflict":false}`
 	}
 	return string(raw)
 }
@@ -215,8 +216,8 @@ templ Index(props IndexProps) {
 							method="post"
 							action="/board/items"
 							data-indicator:_create-pending
-							data-on:submit__prevent="if (!$_createPending) { const k = JSON.stringify([$title, $actor]); el._pendingSubmits ||= new Map(); let id = el._pendingSubmits.get(k); if (!id) { id = crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })(); el._pendingSubmits.set(k, id); } $clientId = id; el._activeSubmitKey = k; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
-							data-on:datastar-fetch="if (evt.detail?.el === el) { const d = evt.detail; const releaseActive = () => { if (el._pendingSubmits && el._activeSubmitKey !== undefined) { el._pendingSubmits.delete(el._activeSubmitKey); } el._activeSubmitKey = undefined; }; if (d.type === 'error' && String(d.argsRaw?.status) === '409' && el._activeSubmitKey !== undefined) { releaseActive(); $_error = 'This submission ID was already used and rejected. Submit again to start a new submission.'; } else if (d.type === 'error' && String(d.argsRaw?.status) === '413' && el._activeSubmitKey !== undefined) { releaseActive(); $_error = 'Request is too large to send. Shorten the title or actor name and try again.'; } else if (d.type === 'finished' && $_error !== '') { releaseActive(); } else if (d.type === 'finished' && $_error === '' && $title === '') { releaseActive(); const a = el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const t = el.elements.namedItem('title'); if (t) t.defaultValue = ''; el.reset(); } }"
+							data-on:submit__prevent="if (!$_createPending) { const k = JSON.stringify([$title, $actor]); if (el._conflictKey === k) { return; } el._conflictKey = undefined; el._pendingSubmits ||= new Map(); let id = el._pendingSubmits.get(k); if (!id) { id = crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })(); el._pendingSubmits.set(k, id); } $clientId = id; el._activeSubmitKey = k; $_submitConflict = false; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
+							data-on:datastar-fetch="if (evt.detail?.el === el) { const d = evt.detail; const releaseActive = () => { if (el._pendingSubmits && el._activeSubmitKey !== undefined) { el._pendingSubmits.delete(el._activeSubmitKey); } el._activeSubmitKey = undefined; }; if (d.type === 'error' && String(d.argsRaw?.status) === '409' && el._activeSubmitKey !== undefined) { el._conflictKey = el._activeSubmitKey; el._activeSubmitKey = undefined; $_submitConflict = true; $_error = 'This submission ID is already in use, so resending it will fail. Start a new submission to append this as a separate item.'; } else if (d.type === 'error' && String(d.argsRaw?.status) === '413' && el._activeSubmitKey !== undefined) { releaseActive(); $_error = 'Request is too large to send. Shorten the title or actor name and try again.'; } else if (d.type === 'finished' && $_error !== '') { releaseActive(); } else if (d.type === 'finished' && $_error === '' && $title === '') { releaseActive(); const a = el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const t = el.elements.namedItem('title'); if (t) t.defaultValue = ''; el.reset(); } }"
 							novalidate
 						>
 							if props.AuthEnabled {
@@ -289,6 +290,13 @@ templ Index(props IndexProps) {
 								>
 									{ props.TitleError }
 								</p>
+								<button
+									type="button"
+									class="ui-button ui-outlined ui-small"
+									style="display: none"
+									data-show="$_submitConflict"
+									data-on:click="const f = el.form; if (f) { if (f._conflictKey !== undefined) { f._pendingSubmits?.delete(f._conflictKey); } f._conflictKey = undefined; } $_submitConflict = false; $_error = ''; f?.requestSubmit();"
+								>Start new submission</button>
 							</div>
 						</form>
 					} else {
