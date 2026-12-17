@@ -906,11 +906,33 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		rebuildGenBefore := h.service.rebuildGeneration()
 		rebuilding, resetCh := h.service.rebuildState()
 		if resetCh != nil {
+			resetWaitCtx, cancelResetWait := context.WithTimeout(streamCtx, keepalive)
 			select {
 			case <-resetCh:
+				cancelResetWait()
 				continue
-			case <-streamCtx.Done():
-				return
+			case <-resetWaitCtx.Done():
+				waitErr := resetWaitCtx.Err()
+				cancelResetWait()
+				if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
+					return
+				}
+				// The reset barrier is still active: do not render or send
+				// board state, but keep the connection alive and recheck
+				// session/cancellation before the heartbeat.
+				if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
+					h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+					return
+				}
+				if streamCanceled() {
+					return
+				}
+				sd.setFrame(defaultSSEWriteTimeout)
+				if err := sse.Keepalive(); err != nil {
+					return
+				}
+				sd.clearFrame()
+				continue
 			}
 		}
 		if !rebuilding {
