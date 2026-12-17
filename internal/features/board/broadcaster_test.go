@@ -3,7 +3,6 @@ package board_test
 import (
 	"context"
 	"errors"
-	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -194,7 +193,7 @@ func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
 		}
 
 		// Block a WaitAtLeast waiter BEFORE the burst, then assert it
-		// returns on sequence alone (yielding only, without advancing
+		// returns on sequence alone (via synctest.Wait, without advancing
 		// the fake clock to the coalesce timer's trailing edge) while
 		// SSE WaitAfterGen wakeups still collapse into one release.
 		waitErr := make(chan error, 1)
@@ -205,22 +204,13 @@ func TestBroadcasterTrailingEdgeCoalescing(t *testing.T) {
 		b.Publish(3)
 		b.Publish(4)
 
-		returned := false
-		for range 1000 {
-			select {
-			case err := <-waitErr:
-				if err != nil {
-					t.Fatalf("WaitAtLeast should not be delayed by coalesce window: %v", err)
-				}
-				returned = true
-			default:
-				runtime.Gosched()
+		synctest.Wait()
+		select {
+		case err := <-waitErr:
+			if err != nil {
+				t.Fatalf("WaitAtLeast should not be delayed by coalesce window: %v", err)
 			}
-			if returned {
-				break
-			}
-		}
-		if !returned {
+		default:
 			t.Fatal("WaitAtLeast waiter did not return before trailing-edge timer")
 		}
 		if stats := b.Stats(); stats.Releases != 1 {
@@ -276,13 +266,19 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 
 	b := board.NewBroadcaster(0)
 	sub := b.Subscribe(board.DefaultScope)
-	_, genBefore := sub.State()
+	seqBefore, genBefore, closedBefore := sub.StateWithStatus()
+	if seqBefore != 0 || genBefore != 0 || closedBefore {
+		t.Fatalf("new subscription StateWithStatus = (%d, %d, %v), want (0, 0, false)", seqBefore, genBefore, closedBefore)
+	}
 	alpha := b.Subscribe("item.alpha")
 	if got := b.Stats().ActiveScopes; got != 2 {
 		t.Fatalf("ActiveScopes before Close = %d, want 2 (default + alpha)", got)
 	}
 
 	b.Close()
+	if seq, gen, closed := sub.StateWithStatus(); seq != 0 || gen != 0 || !closed {
+		t.Fatalf("subscription StateWithStatus after Close = (%d, %d, %v), want (0, 0, true)", seq, gen, closed)
+	}
 	closeWaitCtx, cancelCloseWait := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancelCloseWait()
 	if _, _, err := sub.WaitAfterGen(closeWaitCtx, genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
@@ -305,8 +301,8 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	if _, _, err := sub.WaitAfterGen(waitCtx, genBefore); !errors.Is(err, board.ErrBroadcasterClosed) {
 		t.Fatalf("pre-close subscription WaitAfterGen after Reopen = %v, want ErrBroadcasterClosed", err)
 	}
-	if seq, gen := sub.State(); seq != 0 || gen != 0 {
-		t.Fatalf("pre-close subscription State after Reopen = (%d, %d), want (0, 0)", seq, gen)
+	if seq, gen, closed := sub.StateWithStatus(); seq != 0 || gen != 0 || !closed {
+		t.Fatalf("pre-close subscription StateWithStatus after Reopen = (%d, %d, %v), want (0, 0, true)", seq, gen, closed)
 	}
 
 	// New subscriptions publish and wake normally after the reopen.
@@ -325,6 +321,16 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 		t.Fatalf("pre-close subscription State after fresh Publish(7) = (%d, %d), want (0, 0)", seq, gen)
 	}
 	sub.Close()
+
+	// After Close, StateWithStatus reports closed=true while WaitAfterGen for
+	// an already-released generation still returns that generation.
+	b.Close()
+	if seq, gen, closed := fresh.StateWithStatus(); seq != 0 || gen != 0 || !closed {
+		t.Fatalf("fresh subscription StateWithStatus after Close = (%d, %d, %v), want (0, 0, true)", seq, gen, closed)
+	}
+	if seq, gen, err := fresh.WaitAfterGen(waitCtx, freshGen); err != nil || seq != 7 || gen != freshGen+1 {
+		t.Fatalf("fresh subscription WaitAfterGen for already-released gen after Close = (%d, %d, %v), want (7, %d, nil)", seq, gen, err, freshGen+1)
+	}
 }
 
 func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T) {

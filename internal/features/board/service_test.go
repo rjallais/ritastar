@@ -19,10 +19,20 @@ import (
 	"ritastar/pkg/logger"
 	embeddednats "ritastar/pkg/nats"
 
+	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/synadia-labs/rita"
 	"zombiezen.com/go/sqlite"
 )
+
+func streamIdentityOption(t *testing.T, conn *nats.Conn, eventStore string) ServiceOption {
+	t.Helper()
+	js, err := jetstream.New(conn)
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	return WithStreamIdentity(js, "ES_"+eventStore)
+}
 
 func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 	ctx := t.Context()
@@ -64,7 +74,7 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-replay-timeout"))
 	t.Cleanup(func() {
 		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cc()
@@ -202,7 +212,7 @@ func TestServiceCloseUnderLifecycleLock(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-close-lock"))
 	t.Cleanup(func() {
 		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cc()
@@ -354,7 +364,7 @@ func TestReplayPreClearProvisionFailurePreservesProjectionSeq(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-preclear-fail"))
 	t.Cleanup(func() {
 		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cc()
@@ -421,12 +431,12 @@ func TestDecideRejectsWhenProjectorUnavailable(t *testing.T) {
 	t.Parallel()
 
 	svc := NewService(nil, nil, nil)
-	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}); !errors.Is(err, ErrProjectorUnavailable) {
+	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}, nil); !errors.Is(err, ErrProjectorUnavailable) {
 		t.Fatalf("decide without verified projector err = %v, want ErrProjectorUnavailable", err)
 	}
 
 	svc.projectorStopped.Store(true)
-	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}); !errors.Is(err, ErrProjectorUnavailable) {
+	if _, _, _, err := svc.decide(t.Context(), "item-1", &CmdToggleItem{Actor: "alice"}, nil); !errors.Is(err, ErrProjectorUnavailable) {
 		t.Fatalf("decide with stopped projector err = %v, want ErrProjectorUnavailable", err)
 	}
 }
@@ -435,10 +445,15 @@ func TestStopReplayRetryForRestartJoinsCanceledWorker(t *testing.T) {
 	t.Parallel()
 
 	svc := NewService(nil, nil, nil)
-	retryCtx, cancelRetry := context.WithCancel(context.Background())
+	retryCtx, cancelRetry := context.WithCancel(t.Context())
 	retryCanceled := make(chan struct{})
 	releaseWorker := make(chan struct{})
 	workerExited := make(chan struct{})
+	releaseGate := sync.OnceFunc(func() { close(releaseWorker) })
+	t.Cleanup(func() {
+		cancelRetry()
+		releaseGate()
+	})
 
 	svc.replayRetryMu.Lock()
 	svc.replayRetryActive = true
@@ -452,21 +467,36 @@ func TestStopReplayRetryForRestartJoinsCanceledWorker(t *testing.T) {
 	})
 	svc.replayRetryMu.Unlock()
 
+	stopCtx, cancelStop := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelStop()
 	result := make(chan error, 1)
 	go func() {
-		result <- svc.stopReplayRetryForRestart(context.Background())
+		result <- svc.stopReplayRetryForRestart(stopCtx)
 	}()
-	<-retryCanceled
+	select {
+	case <-retryCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for stopReplayRetryForRestart to cancel retry worker")
+	}
 	select {
 	case err := <-result:
 		t.Fatalf("replacement returned before canceled worker exited: %v", err)
-	default:
+	case <-time.After(30 * time.Millisecond):
 	}
-	close(releaseWorker)
-	if err := <-result; err != nil {
-		t.Fatalf("stopReplayRetryForRestart: %v", err)
+	releaseGate()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("stopReplayRetryForRestart: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stopReplayRetryForRestart after releasing worker gate")
 	}
-	<-workerExited
+	select {
+	case <-workerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled retry worker to exit")
+	}
 
 	svc.replayRetryMu.Lock()
 	active, closed, cancel := svc.replayRetryActive, svc.replayRetryClosed, svc.replayRetryCancel
@@ -515,7 +545,7 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-close-retry"))
 	t.Cleanup(func() {
 		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cc()
@@ -525,10 +555,22 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 		t.Fatalf("svc.Start: %v", err)
 	}
 
-	// Simulate an active marker-clear retry worker sleeping in backoff and
-	// hold its post-cancellation cleanup behind a gate so the test proves
-	// Service.Close blocks until the worker actually exits (not merely
-	// until cancellation flips replayRetryActive) and rejects late retries.
+	// Simulate an active marker-clear retry worker sleeping in backoff with a
+	// controllable timer that cannot expire during the test, and hold its
+	// post-cancellation cleanup behind a gate so the test proves Service.Close
+	// cancels the worker out of backoff, blocks until the worker actually exits
+	// (not merely until cancellation flips replayRetryActive), and rejects late
+	// retries.
+	backoffEntered := make(chan struct{})
+	var backoffOnce sync.Once
+	var timerStopped atomic.Bool
+	neverFire := make(chan time.Time)
+	retryAfter := func(time.Duration) (<-chan time.Time, func()) {
+		backoffOnce.Do(func() { close(backoffEntered) })
+		return neverFire, func() { timerStopped.Store(true) }
+	}
+	svc.replayRetryAfter.Store(&retryAfter)
+
 	cleanupEntered := make(chan struct{})
 	releaseCleanup := make(chan struct{})
 	var cleanupOnce sync.Once
@@ -555,6 +597,17 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	svc.readyMu.Unlock()
 	svc.launchReplayRetry(1, 1)
 
+	select {
+	case <-backoffEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retry worker to enter backoff")
+	}
+	select {
+	case <-cleanupEntered:
+		t.Fatal("retry worker entered cleanup before Service.Close canceled it")
+	default:
+	}
+
 	closeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	closeErrCh := make(chan error, 1)
@@ -566,6 +619,9 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 	case <-cleanupEntered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for retry worker to enter cleanup after cancellation")
+	}
+	if !timerStopped.Load() {
+		t.Fatal("expected Service.Close cancellation to stop the backoff timer before cleanup")
 	}
 
 	// Wait until Close has disabled retry admission before injecting a late retry.
@@ -638,7 +694,7 @@ func TestReadyLatchesProjectorFailedUntilVerifiedRebind(t *testing.T) {
 	svc := NewService(nil, nil, slog.New(slog.DiscardHandler))
 	svc.ready.Store(true)
 	expected := time.Unix(1_700_000_000, 0)
-	svc.streamCreatedNS.Store(expected.UnixNano())
+	svc.consumerCreatedNS.Store(expected.UnixNano())
 	fake := &fakeReactor{created: expected, infoErr: errors.New("consumer unavailable")}
 	var reactor rita.Reactor = fake
 	svc.activeReactor.Store(&reactor)
@@ -736,5 +792,188 @@ func TestApplyEventProjectionRejectsMutationForMissingItem(t *testing.T) {
 	}
 	if found.Completed != 1 || found.LastSeq != 2 {
 		t.Fatalf("after duplicate toggle: Completed=%d LastSeq=%d, want 1/2", found.Completed, found.LastSeq)
+	}
+}
+
+func TestStartSeparatesStreamAndConsumerIdentity(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const storeName = "ritastar-stream-vs-consumer"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+
+	svc := NewService(es, store, log, WithStreamIdentity(js, "ES_"+storeName))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("initial svc.Start: %v", err)
+	}
+
+	if _, _, err := svc.CreateItem(ctx, "Retained item", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	var initialSnap Snapshot
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, err := svc.Snapshot(ctx)
+		if err == nil && len(snap.Items) == 1 && snap.CheckpointSeq >= 1 {
+			initialSnap = snap
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for initial projection")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	initialEpoch := svc.streamEpoch.Load()
+	initialStreamNS := svc.streamIdentityNS.Load()
+	initialConsumerNS := svc.consumerCreatedNS.Load()
+	initialReplayGen := svc.replayGen.Load()
+	if initialStreamNS == 0 || initialConsumerNS == 0 {
+		t.Fatalf("expected non-zero stream/consumer identities, got stream=%d consumer=%d", initialStreamNS, initialConsumerNS)
+	}
+
+	// Delete ONLY the durable consumer while keeping the backing stream intact.
+	// Ready must detect the lost consumer binding, and Start(false) must rebind
+	// a new durable without discarding the retained checkpoint or advancing
+	// streamEpoch.
+	if err := es.DeleteReactor(ctx, ReactorName); err != nil {
+		t.Fatalf("DeleteReactor: %v", err)
+	}
+	if err := svc.Ready(ctx); err == nil {
+		t.Fatal("expected Ready to fail after durable consumer deletion")
+	}
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start(false) after durable-only recreation: %v", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("svc.Ready after durable-only rebind: %v", err)
+	}
+	if got := svc.streamEpoch.Load(); got != initialEpoch {
+		t.Fatalf("streamEpoch after durable-only recreation = %d, want unchanged %d", got, initialEpoch)
+	}
+	if got := svc.streamIdentityNS.Load(); got != initialStreamNS {
+		t.Fatalf("streamIdentityNS after durable-only recreation = %d, want unchanged %d", got, initialStreamNS)
+	}
+	if got := svc.consumerCreatedNS.Load(); got == initialConsumerNS || got == 0 {
+		t.Fatalf("consumerCreatedNS after durable-only recreation = %d, want new non-zero value != %d", got, initialConsumerNS)
+	}
+	if got := svc.replayGen.Load(); got != initialReplayGen {
+		t.Fatalf("replayGen after durable-only recreation = %d, want unchanged %d (retained checkpoint must not be reset)", got, initialReplayGen)
+	}
+	afterDurableSnap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after durable-only rebind: %v", err)
+	}
+	if afterDurableSnap.CheckpointSeq != initialSnap.CheckpointSeq || len(afterDurableSnap.Items) != 1 {
+		t.Fatalf("snapshot after durable-only rebind = (seq=%d items=%d), want (seq=%d items=1)",
+			afterDurableSnap.CheckpointSeq, len(afterDurableSnap.Items), initialSnap.CheckpointSeq)
+	}
+	if !svc.waitSynced(ctx, initialSnap.CheckpointSeq, initialEpoch) {
+		t.Fatal("expected waitSynced on original streamEpoch to succeed after durable-only recreation")
+	}
+
+	// Replacing the backing JetStream stream externally while the service is
+	// still bound to the predecessor stream must reject commands without
+	// appending to the replacement stream, and a subsequent Start(false) must
+	// advance streamEpoch, rebuild from the new stream, and fence waits from
+	// the predecessor epoch.
+	if err := js.DeleteStream(ctx, "ES_"+storeName); err != nil {
+		t.Fatalf("DeleteStream: %v", err)
+	}
+	// Ensure the recreated stream receives a strictly newer Created timestamp.
+	time.Sleep(2 * time.Millisecond)
+	replacementES, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("recreate EventStore: %v", err)
+	}
+	// Seed an item with the same ID on the replacement stream so a stale
+	// sequence expectation would otherwise match if the append were unfenced.
+	itemID := initialSnap.Items[0].Id
+	if _, err := replacementES.Append(ctx, []*rita.Event{{
+		Entity: EntityID(itemID),
+		Data:   &ItemCreated{Title: "Replacement item", CreatedBy: "bob"},
+		Meta:   map[string]string{"actor": "bob"},
+		Expect: rita.ExpectSequence(0),
+	}}); err != nil {
+		t.Fatalf("seed replacement stream item: %v", err)
+	}
+	if _, err := svc.ToggleItem(ctx, itemID, nil, "alice", nil); !errors.Is(err, ErrProjectorUnavailable) {
+		t.Fatalf("ToggleItem against externally replaced stream err = %v, want ErrProjectorUnavailable", err)
+	}
+	replStream, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("lookup replacement stream: %v", err)
+	}
+	replInfo, err := replStream.Info(ctx)
+	if err != nil {
+		t.Fatalf("inspect replacement stream: %v", err)
+	}
+	if replInfo.State.Msgs != 1 {
+		t.Fatalf("replacement stream message count = %d, want 1 (rejected command must not append)", replInfo.State.Msgs)
+	}
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start(false) after stream replacement: %v", err)
+	}
+	if got := svc.streamEpoch.Load(); got == initialEpoch || got == 0 {
+		t.Fatalf("streamEpoch after stream replacement = %d, want distinct non-zero epoch from %d", got, initialEpoch)
+	}
+	if got := svc.streamIdentityNS.Load(); got == initialStreamNS || got == 0 {
+		t.Fatalf("streamIdentityNS after stream replacement = %d, want new non-zero value != %d", got, initialStreamNS)
+	}
+	afterStreamSnap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after stream replacement: %v", err)
+	}
+	if afterStreamSnap.CheckpointSeq != 1 || len(afterStreamSnap.Items) != 1 || afterStreamSnap.Items[0].Title != "Replacement item" || afterStreamSnap.Items[0].Completed != 0 {
+		t.Fatalf("snapshot after stream replacement = (seq=%d items=%d), want 1 uncompleted replacement item",
+			afterStreamSnap.CheckpointSeq, len(afterStreamSnap.Items))
+	}
+	if svc.waitSynced(ctx, 1, initialEpoch) {
+		t.Fatal("expected waitSynced with predecessor streamEpoch to be fenced after stream replacement")
 	}
 }

@@ -76,7 +76,11 @@ func TestAcquireOpenRLockCancellationBoundsAdmissionWait(t *testing.T) {
 	// this blocks (the leaked read lock is never granted), so the
 	// deadline distinguishes a leak from a completed drain.
 	releaseHolder()
-	<-writerDone
+	select {
+	case <-writerDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued writer did not finish after releasing read lock")
+	}
 	select {
 	case <-readerAcquired:
 	case <-time.After(2 * time.Second):

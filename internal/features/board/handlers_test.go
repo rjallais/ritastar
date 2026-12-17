@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,7 +160,7 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-auth"))
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("svc.Start: %v", err)
 	}
@@ -180,7 +182,17 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 		}
 	}
 	h.onStreamWait.Store(&onWait)
+	firstHandlerDone := make(chan struct{})
+	var firstStream atomic.Bool
 	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/board/stream" && firstStream.CompareAndSwap(false, true) {
+				defer close(firstHandlerDone)
+			}
+			next.ServeHTTP(w, r)
+		})
+	})
 	RegisterRoutes(r, h)
 	srv := httptest.NewServer(r)
 	defer srv.Close()
@@ -247,15 +259,25 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	}
 readyForAuthFlip:
 	select {
+	case <-firstHandlerDone:
+		t.Fatal("original stream handler exited before SetAuthEnabled(true)")
 	case scanErr := <-doneCh:
 		t.Fatalf("stream exited before SetAuthEnabled(true): %v", scanErr)
 	default:
+	}
+	if got := h.streams.Load(); got != 1 {
+		t.Fatalf("active stream count before SetAuthEnabled(true) = %d, want 1", got)
 	}
 
 	// Flipping auth mode must close the open admin stream promptly so the
 	// client reconnects and re-derives access.
 	h.SetAuthEnabled(true)
 
+	select {
+	case <-firstHandlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for original stream handler to exit after SetAuthEnabled(true)")
+	}
 	select {
 	case scanErr := <-doneCh:
 		if scanErr != nil {
@@ -264,10 +286,17 @@ readyForAuthFlip:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for open SSE stream to close after SetAuthEnabled(true)")
 	}
-	// The handler itself must have exited (its deferred telemetry log),
-	// not merely the client scanner seeing EOF for another reason.
-	if !strings.Contains(logBuf.String(), "board sse telemetry") {
-		t.Fatalf("expected handler telemetry log on auth-cancel exit, got:\n%s", logBuf.String())
+	if err := reqCtx.Err(); err != nil {
+		t.Fatalf("client request context unexpectedly ended before auth-cancel exit: %v", err)
+	}
+	// The original handler itself must have reached its auth-cancellation
+	// exit path and emitted telemetry, not merely closed for another reason.
+	logs := logBuf.String()
+	if !strings.Contains(logs, "board stream auth mode changed; closing stream") {
+		t.Fatalf("expected auth-cancellation exit log from original handler, got:\n%s", logs)
+	}
+	if !strings.Contains(logs, "board sse telemetry") {
+		t.Fatalf("expected handler telemetry log on auth-cancel exit, got:\n%s", logs)
 	}
 
 	// Reconnecting as an unauthenticated viewer with the stale ?a=admin
@@ -368,7 +397,8 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		Actor:         "alice",
 		HasSavedActor: true,
 		Board: pages.BoardView{
-			CanMutate: true,
+			CanMutate:   true,
+			StreamEpoch: 3,
 			Items: []*zz.ItemModel{
 				{Id: "item-1", Title: "Alpha", UpdatedBy: "alice", LastSeq: 1},
 			},
@@ -385,6 +415,19 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-seq="1"`,
 		`&amp;auth=0`,
 		`without Datastar, item actions use your saved actor preference.`,
+		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); row.removeAttribute(&#39;data-confirm-delete&#39;); } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
+		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
+		`id="delete-form-item-1"`,
+		`<input type="hidden" name="epoch" value="3">`,
+		`if (!draft || typeof draft !== &#39;object&#39; || rowEpoch === &#39;&#39; || String(draft.epoch ?? &#39;&#39;) !== rowEpoch) { if (hasBoard) delete el._renameDrafts[rid]; continue; }`,
+		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { delete h._renameDrafts[id]; }`,
+		`const draft = (rawDraft && typeof rawDraft === 'object' && rowEpochStr !== '' && String(rawDraft.epoch ?? '') === rowEpochStr) ? rawDraft : null;`,
+		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { const h = document.getElementById('board-stream-host'); if (h?._renameDrafts) delete h._renameDrafts[id]; const msg = 'The board was replaced or reset. Reload to see the current items.'; $_boardError = msg; $_renameErrors = { ...($_renameErrors || {}), [id]: msg }; return; }`,
+		`if ($_deleteAcked && Object.hasOwn($_deleteAcked, delId) && $_deleteAcked[delId] != null)`,
+		`else if ($_deleteStale && Object.hasOwn($_deleteStale, delId) && $_deleteStale[delId])`,
+		`const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr;`,
+		`if (hasAck && !hasRenameErr && epochMatches)`,
+		`if (rowEpochStr !== '' && savedEpochStr === rowEpochStr && projSeq < Number(saved.seq || 0))`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
@@ -552,7 +595,7 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
 
-	svc := NewService(es, store, log)
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-utf8-err"))
 	if err := svc.Start(ctx, false); err != nil {
 		t.Fatalf("svc.Start: %v", err)
 	}
@@ -630,5 +673,256 @@ func TestStreamRejectsClosedBroadcasterBeforeOpeningSSE(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
 		t.Fatalf("closed broadcaster stream must not announce live, got:\n%s", rec.Body.String())
+	}
+}
+
+func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "row-epoch.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const storeName = "ritastar-row-epoch"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), storeName))
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+
+	itemID, _, err := svc.CreateItem(ctx, "Alpha", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, err := svc.Snapshot(ctx)
+		if err == nil && len(snap.Items) == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for created item projection")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Simulate an advanced stream epoch so epoch=0 requests are stale.
+	svc.streamEpoch.Store(2)
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	r := chi.NewRouter()
+	RegisterRoutes(r, h)
+
+	postForm := func(path, body string, datastarReq bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if datastarReq {
+			req.Header.Set("Datastar-Request", "true")
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Mismatched epoch=0 must be rejected for toggle, rename, and delete without
+	// modifying the item (both plain form 409 and Datastar SSE reload prompt).
+	for _, tc := range []struct {
+		name      string
+		path      string
+		body      string
+		wantExtra string
+	}{
+		{name: "toggle", path: "/board/items/" + itemID + "/toggle", body: "completed=true&actor=alice&epoch=0"},
+		{name: "rename", path: "/board/items/" + itemID + "/rename", body: "title=Beta&baseTitle=Alpha&actor=alice&epoch=0", wantExtra: `"_renameErrors"`},
+		{name: "delete", path: "/board/items/" + itemID + "/delete", body: "actor=alice&epoch=0", wantExtra: `"_deleteStale"`},
+	} {
+		formRec := postForm(tc.path, tc.body, false)
+		if formRec.Code != http.StatusConflict {
+			t.Fatalf("%s stale-epoch form status = %d, want 409; body=%q", tc.name, formRec.Code, formRec.Body.String())
+		}
+		if !strings.Contains(formRec.Body.String(), "Reload") {
+			t.Fatalf("%s stale-epoch form body = %q, want reload instruction", tc.name, formRec.Body.String())
+		}
+
+		dsRec := postForm(tc.path, tc.body, true)
+		if dsRec.Code != http.StatusOK {
+			t.Fatalf("%s stale-epoch datastar status = %d, want 200 SSE; body=%q", tc.name, dsRec.Code, dsRec.Body.String())
+		}
+		dsBody := dsRec.Body.String()
+		if !strings.Contains(dsBody, "Reload") {
+			t.Fatalf("%s stale-epoch datastar body missing reload instruction:\n%s", tc.name, dsBody)
+		}
+		if tc.wantExtra != "" && !strings.Contains(dsBody, tc.wantExtra) {
+			t.Fatalf("%s stale-epoch datastar body missing %s:\n%s", tc.name, tc.wantExtra, dsBody)
+		}
+		if tc.name == "delete" && strings.Contains(dsBody, `"_deleteAcked"`) {
+			t.Fatalf("stale-epoch delete must not emit _deleteAcked:\n%s", dsBody)
+		}
+	}
+
+	// Invalid epoch value returns 400 Bad Request.
+	if badRec := postForm("/board/items/"+itemID+"/toggle", "completed=true&epoch=not-a-number", false); badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid epoch status = %d, want 400", badRec.Code)
+	}
+
+	// Item must remain completely unchanged after all rejected stale-epoch calls.
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after stale-epoch rejections: %v", err)
+	}
+	if len(snap.Items) != 1 || snap.Items[0].Title != "Alpha" || snap.Items[0].Completed != 0 {
+		t.Fatalf("item mutated despite stale epoch: %+v", snap.Items)
+	}
+
+	// Matching epoch=2 preserves existing same-epoch stale-view behavior:
+	// 1. Toggle with already-current completed=false is an idempotent no-op.
+	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=false&actor=alice&epoch=2", true); rec.Code != http.StatusNoContent {
+		t.Fatalf("same-epoch no-op toggle status = %d, want 204; body=%q", rec.Code, rec.Body.String())
+	}
+	// 2. Rename with mismatched baseTitle in same epoch returns ErrStaleTitle (422).
+	if rec := postForm("/board/items/"+itemID+"/rename", "title=Beta&baseTitle=WrongBase&actor=alice&epoch=2", false); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("same-epoch stale-baseTitle rename status = %d, want 422; body=%q", rec.Code, rec.Body.String())
+	}
+	// 2b. Rename with matching epoch=2 and baseTitle=Alpha emits decision epoch in both _renameAcked and _renameSaved.
+	renRec := postForm("/board/items/"+itemID+"/rename", "title=Beta&baseTitle=Alpha&actor=alice&epoch=2", true)
+	if renRec.Code != http.StatusOK || !strings.Contains(renRec.Body.String(), `"_renameAcked":{"`+itemID+`":"2"}`) || !strings.Contains(renRec.Body.String(), `"epoch":"2"`) {
+		t.Fatalf("same-epoch rename = (%d, %q), want 200 SSE with epoch-stamped _renameAcked and _renameSaved", renRec.Code, renRec.Body.String())
+	}
+
+	// Bounded decide timeout must abort Evolve even with an unbounded caller
+	// context, return 504 at the HTTP layer, and release the lifecycle gate.
+	svc.decideTimeout = time.Nanosecond
+	if _, err := svc.ToggleItem(context.Background(), itemID, new(true), "alice", new(uint64(2))); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("ToggleItem with expired decideTimeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=true&actor=alice&epoch=2", false); rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("toggle with expired decideTimeout status = %d, want 504; body=%q", rec.Code, rec.Body.String())
+	}
+	svc.decideTimeout = defaultDecideTimeout
+
+	// 3. Delete with matching epoch=2 succeeds (proving lifecycle gate was
+	// released after the timeout) and emits _deleteAcked.
+	delRec := postForm("/board/items/"+itemID+"/delete", "actor=alice&epoch=2", true)
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"_deleteAcked"`) {
+		t.Fatalf("same-epoch delete = (%d, %q), want 200 SSE with _deleteAcked", delRec.Code, delRec.Body.String())
+	}
+}
+
+func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{hub: NewBroadcaster(0)}
+	h := NewHandlers(svc, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	snap := Snapshot{
+		Items: []*zz.ItemModel{
+			{Id: "item-1", Title: "Alpha", UpdatedBy: "alice", LastSeq: 1},
+		},
+		CheckpointSeq: 1,
+	}
+
+	// 1. Source epoch changes while the snapshot is being read -> plain 422.
+	svc.streamEpoch.Store(2)
+	h.validationSnapshotFn = func(context.Context) (Snapshot, error) {
+		svc.streamEpoch.Store(3)
+		return snap, nil
+	}
+	req := httptest.NewRequest(http.MethodPost, "/board/items/item-1/rename", nil)
+	rec := httptest.NewRecorder()
+	h.respondRenameValidationError(rec, req, false, "item-1", "alice", "", "title is required")
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mid-snapshot epoch change status = %d, want 422", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Fatalf("mid-snapshot epoch change Content-Type = %q, want plain text 422", ct)
+	}
+	if !strings.Contains(rec.Body.String(), "title is required") {
+		t.Fatalf("mid-snapshot epoch change body = %q, want validation message", rec.Body.String())
+	}
+
+	// 2. Stable source epoch during snapshot -> renders HTML 422 stamped with that epoch.
+	svc.streamEpoch.Store(3)
+	h.validationSnapshotFn = func(context.Context) (Snapshot, error) {
+		return snap, nil
+	}
+	rec2 := httptest.NewRecorder()
+	h.respondRenameValidationError(rec2, req, false, "item-1", "alice", "", "title is required")
+	if rec2.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("stable-epoch status = %d, want 422", rec2.Code)
+	}
+	if ct := rec2.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Fatalf("stable-epoch Content-Type = %q, want text/html", ct)
+	}
+	body2 := rec2.Body.String()
+	if !strings.Contains(body2, `data-epoch="3"`) || !strings.Contains(body2, `<input type="hidden" name="epoch" value="3">`) {
+		t.Fatalf("stable-epoch HTML missing verified epoch 3:\n%s", body2)
+	}
+
+	// 3. Source epoch changes after verification -> buildIndexProps keeps the
+	// snapshot's captured epoch (including epoch 0) attached to its rows.
+	svc.streamEpoch.Store(7)
+	for _, captured := range []uint64{0, 3} {
+		props := h.buildIndexProps(t.Context(), indexRenderOpts{
+			snap:           snap,
+			hasStreamEpoch: true,
+			streamEpoch:    captured,
+			actor:          "alice",
+			renameItemID:   "item-1",
+			renameTitle:    "",
+			renameError:    "title is required",
+			status:         http.StatusUnprocessableEntity,
+			hasAuthSnap:    true,
+			access:         boardAccessAdmin,
+		})
+		if props.Board.StreamEpoch != captured {
+			t.Fatalf("buildIndexProps StreamEpoch = %d, want captured %d (live=%d)", props.Board.StreamEpoch, captured, svc.streamEpoch.Load())
+		}
+		var buf bytes.Buffer
+		if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+			t.Fatalf("pages.Index.Render: %v", err)
+		}
+		wantEpoch := strconv.FormatUint(captured, 10)
+		wantAttr := `data-epoch="` + wantEpoch + `"`
+		wantInput := `<input type="hidden" name="epoch" value="` + wantEpoch + `">`
+		if !strings.Contains(buf.String(), wantAttr) || !strings.Contains(buf.String(), wantInput) {
+			t.Fatalf("rendered validation page missing captured epoch %d", captured)
+		}
 	}
 }

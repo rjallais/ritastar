@@ -71,16 +71,16 @@ func (s *ScopeSubscription) State() (seq, gen uint64) {
 	return seq, gen
 }
 
-// StateWithStatus is State plus an explicit terminal flag: a closed or
-// epoch-replaced subscription reports closed=true, distinct from a valid
-// (0, 0) cursor on a live subscription.
+// StateWithStatus is State plus an explicit terminal flag: a closed,
+// broadcaster-closed, or epoch-replaced subscription reports closed=true,
+// distinct from a valid (0, 0) cursor on a live subscription.
 func (s *ScopeSubscription) StateWithStatus() (seq, gen uint64, closed bool) {
 	if s == nil || s.b == nil {
 		return 0, 0, true
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	if s.closed || s.epoch != s.b.epoch {
+	if s.closed || s.b.closed || s.epoch != s.b.epoch {
 		return 0, 0, true
 	}
 	if st, ok := s.b.scopes[s.scope]; ok {

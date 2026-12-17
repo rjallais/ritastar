@@ -59,12 +59,53 @@ const (
 // a legacy flip, create with an empty title, and similar surprises).
 var errUnsupportedCommandBody = errors.New("unsupported command body")
 
+const staleEpochMessage = "The board source changed. Reload the page to see current items."
+
+type epochSignal struct {
+	set bool
+	val string
+}
+
+func (e *epochSignal) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errUnsupportedCommandBody
+	}
+	e.set = true
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		e.val = s
+		return nil
+	}
+	var n uint64
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return err
+	}
+	e.val = strconv.FormatUint(n, 10)
+	return nil
+}
+
+func parseOptionalEpoch(sig epochSignal) (*uint64, error) {
+	if !sig.set {
+		return nil, nil
+	}
+	v, err := strconv.ParseUint(sig.val, 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
 type commandSignals struct {
-	Title     string `json:"title"`
-	Actor     string `json:"actor"`
-	Completed string `json:"completed"`
-	ClientID  string `json:"clientId"`
-	BaseTitle string `json:"baseTitle"`
+	Title     string      `json:"title"`
+	Actor     string      `json:"actor"`
+	Completed string      `json:"completed"`
+	ClientID  string      `json:"clientId"`
+	BaseTitle string      `json:"baseTitle"`
+	Epoch     epochSignal `json:"epoch"`
 }
 
 // TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
@@ -112,10 +153,11 @@ type Handlers struct {
 	keepalive          time.Duration
 	shutdownCtx        context.Context
 	shutdownWriteGrace time.Duration
-	renders            *flightCache[renderCacheKey, renderedBoard]
-	guestPages         *flightCache[guestPageCacheKey, renderedGuestPage]
-	cachedEncoders     *httpencode.Encoders
-	liveEncoders       *httpencode.Encoders
+	renders              *flightCache[renderCacheKey, renderedBoard]
+	guestPages           *flightCache[guestPageCacheKey, renderedGuestPage]
+	cachedEncoders       *httpencode.Encoders
+	liveEncoders         *httpencode.Encoders
+	validationSnapshotFn func(context.Context) (Snapshot, error)
 	patchesSent        atomic.Uint64
 	digestSkips        atomic.Uint64
 	notModified304     atomic.Uint64
@@ -466,6 +508,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			h.log.WarnContext(ctx, "create item command timed out", slog.Any("error", err))
+			http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
+			return
+		}
 		h.log.ErrorContext(ctx, "create item command failed", slog.Any("error", err))
 		http.Error(w, "failed to create item", http.StatusInternalServerError)
 		return
@@ -562,12 +609,20 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		}
 		desired = &v
 	}
+	expectedEpoch, parseErr := parseOptionalEpoch(sigs.Epoch)
+	if parseErr != nil {
+		http.Error(w, "invalid epoch value", http.StatusBadRequest)
+		return
+	}
 
-	synced, err := h.service.ToggleItem(ctx, id, desired, actor)
+	synced, err := h.service.ToggleItem(ctx, id, desired, actor, expectedEpoch)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrStaleEpoch):
+			h.respondStaleEpochError(w, r, isDatastar, "", "")
+			return
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
 				h.respondStaleItemError(w, r, "", "")
@@ -576,6 +631,9 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 		case errors.Is(err, ErrProjectorUnavailable):
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case errors.Is(err, context.DeadlineExceeded):
+			h.log.WarnContext(ctx, "toggle item command timed out", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
 		default:
 			h.log.ErrorContext(ctx, "toggle item command failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "command failed", http.StatusInternalServerError)
@@ -631,9 +689,17 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
-	seq, synced, epoch, err := h.service.RenameItem(ctx, id, sigs.Title, actor, sigs.BaseTitle)
+	expectedEpoch, parseErr := parseOptionalEpoch(sigs.Epoch)
+	if parseErr != nil {
+		http.Error(w, "invalid epoch value", http.StatusBadRequest)
+		return
+	}
+	seq, synced, epoch, err := h.service.RenameItem(ctx, id, sigs.Title, actor, sigs.BaseTitle, expectedEpoch)
 	if err != nil {
 		switch {
+		case errors.Is(err, ErrStaleEpoch):
+			h.respondStaleEpochError(w, r, isDatastar, id, "")
+			return
 		case errors.Is(err, ErrStaleTitle):
 			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, "That item was renamed elsewhere. Reload to see the current title.")
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
@@ -648,6 +714,9 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusNotFound)
 		case errors.Is(err, ErrProjectorUnavailable):
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case errors.Is(err, context.DeadlineExceeded):
+			h.log.WarnContext(ctx, "rename item command timed out", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
 		default:
 			h.log.ErrorContext(ctx, "rename item command failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "failed to rename item", http.StatusInternalServerError)
@@ -664,16 +733,20 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 		normTitle, _ := NormalizeTitle(sigs.Title)
 		patch := map[string]any{
 			// Editor/error clearing is conditional client-side (only when
-			// this item is still the active editor); the settled ID is
-			// the signal it keys on. _renameSaved carries the acknowledged
-			// normalized title and sequence so reopening before the board
-			// patch arrives does not seed from a superseded data-title.
-			"_renameAcked": map[string]bool{id: true},
+			// this item is still the active editor and the displayed row
+			// matches the decision epoch); _renameAcked carries the
+			// decision epoch so completion handling still knows the source
+			// even if the projection catches up and clears _renameSaved
+			// before the fetch finish event runs. _renameSaved carries the
+			// acknowledged normalized title, sequence, and epoch so
+			// reopening before the board patch arrives does not seed from
+			// a superseded data-title.
+			"_renameAcked": map[string]string{id: strconv.FormatUint(epoch, 10)},
 			"_renameSaved": map[string]map[string]any{
 				id: {
 					"title": normTitle,
 					"seq":   seq,
-					"epoch": epoch,
+					"epoch": strconv.FormatUint(epoch, 10),
 				},
 			},
 		}
@@ -815,8 +888,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 
 	var connPatches, connSkips uint64
 	defer func() {
+		authCanceled := authCtx != nil && authCtx.Err() != nil && reqCtx.Err() == nil && (h.shutdownCtx == nil || h.shutdownCtx.Err() == nil)
 		sd.setCancel(h.shutdownWriteGrace)
 		h.closeSSE(reqCtx, sse)
+		if authCanceled {
+			h.log.DebugContext(reqCtx, "board stream auth mode changed; closing stream")
+		}
 		st := sse.Stats()
 		h.log.DebugContext(reqCtx, "board sse telemetry",
 			slog.String("scope", scope),
@@ -1264,7 +1341,7 @@ func mergeStreamContext(sd *streamDeadline, reqCtx context.Context, writeGrace t
 func (h *Handlers) mutateItem(
 	w http.ResponseWriter,
 	r *http.Request,
-	fn func(ctx context.Context, id, actor string) (bool, uint64, error),
+	fn func(ctx context.Context, id, actor string, expectedEpoch *uint64) (bool, uint64, error),
 ) {
 	ctx := r.Context()
 	isDatastar := isDatastarRequest(r)
@@ -1292,12 +1369,20 @@ func (h *Handlers) mutateItem(
 		return
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
+	expectedEpoch, parseErr := parseOptionalEpoch(sigs.Epoch)
+	if parseErr != nil {
+		http.Error(w, "invalid epoch value", http.StatusBadRequest)
+		return
+	}
 
-	synced, epoch, err := fn(ctx, id, actor)
+	synced, epoch, err := fn(ctx, id, actor, expectedEpoch)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
+		case errors.Is(err, ErrStaleEpoch):
+			h.respondStaleEpochError(w, r, isDatastar, "", id)
+			return
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
 				h.respondStaleItemError(w, r, "", id)
@@ -1306,6 +1391,9 @@ func (h *Handlers) mutateItem(
 			http.Error(w, err.Error(), http.StatusNotFound)
 		case errors.Is(err, ErrProjectorUnavailable):
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case errors.Is(err, context.DeadlineExceeded):
+			h.log.WarnContext(ctx, "item mutation timed out", slog.String("id", id), slog.Any("error", err))
+			http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
 		default:
 			h.log.ErrorContext(ctx, "item mutation failed", slog.String("id", id), slog.Any("error", err))
 			http.Error(w, "command failed", http.StatusInternalServerError)
@@ -1321,7 +1409,7 @@ func (h *Handlers) mutateItem(
 		}
 		defer h.closeSSE(ctx, sse)
 		patch := map[string]any{
-			"_deleteAcked": map[string]uint64{id: epoch},
+			"_deleteAcked": map[string]string{id: strconv.FormatUint(epoch, 10)},
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
 			patch["_boardError"] = "Delete saved; board update may appear shortly."
@@ -1340,6 +1428,30 @@ func respondFormPending(w http.ResponseWriter, msg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><body><p>%s</p><p><a href="/">Open the board</a></p></body></html>`, msg)
+}
+
+func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request, isDatastar bool, settledRenameID, staleDeleteID string) {
+	if !isDatastar {
+		http.Error(w, staleEpochMessage, http.StatusConflict)
+		return
+	}
+	sse := h.newOneShotSSE(w, r)
+	if sse == nil {
+		http.Error(w, staleEpochMessage, http.StatusConflict)
+		return
+	}
+	defer h.closeSSE(r.Context(), sse)
+	patch := map[string]any{
+		"_boardError": staleEpochMessage,
+	}
+	if staleDeleteID != "" {
+		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
+	}
+	if settledRenameID != "" {
+		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
+		patch["_renameErrors"] = map[string]string{settledRenameID: staleEpochMessage}
+	}
+	_ = sse.MarshalAndPatchSignals(patch)
 }
 
 func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID, staleDeleteID string) {
@@ -1448,6 +1560,7 @@ func (h *Handlers) respondRenameValidationError(
 	}
 
 	rebuildGenBefore := h.service.rebuildGeneration()
+	epochBefore := h.service.streamEpoch.Load()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
@@ -1458,12 +1571,18 @@ func (h *Handlers) respondRenameValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	snap, err := h.service.Snapshot(r.Context())
+	snapFn := h.service.Snapshot
+	if h.validationSnapshotFn != nil {
+		snapFn = h.validationSnapshotFn
+	}
+	snap, err := snapFn(r.Context())
 	if err != nil {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
+	if rebuilding, _ := h.service.rebuildState(); rebuilding ||
+		h.service.rebuildGeneration() != rebuildGenBefore ||
+		h.service.streamEpoch.Load() != epochBefore {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1476,33 +1595,37 @@ func (h *Handlers) respondRenameValidationError(
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		snap:          snap,
-		actor:         displayActor,
-		hasSavedActor: h.savedActor(r) != "",
-		renameItemID:  itemID,
-		renameTitle:   strings.ToValidUTF8(title, "\uFFFD"),
-		renameError:   msg,
-		status:        http.StatusUnprocessableEntity,
-		hasAuthSnap:   true,
-		authEnabled:   authEnabled,
-		access:        access,
+		snap:           snap,
+		hasStreamEpoch: true,
+		streamEpoch:    epochBefore,
+		actor:          displayActor,
+		hasSavedActor:  h.savedActor(r) != "",
+		renameItemID:   itemID,
+		renameTitle:    strings.ToValidUTF8(title, "\uFFFD"),
+		renameError:    msg,
+		status:         http.StatusUnprocessableEntity,
+		hasAuthSnap:    true,
+		authEnabled:    authEnabled,
+		access:         access,
 	})
 }
 
 type indexRenderOpts struct {
-	snap          Snapshot
-	rendered      *renderedBoard
-	actor         string
-	hasSavedActor bool
-	formTitle     string
-	titleError   string
-	renameItemID string
-	renameTitle  string
-	renameError  string
-	status       int
-	hasAuthSnap  bool
-	authEnabled  bool
-	access       boardAccess
+	snap           Snapshot
+	rendered       *renderedBoard
+	actor          string
+	hasSavedActor  bool
+	formTitle      string
+	titleError     string
+	renameItemID   string
+	renameTitle    string
+	renameError    string
+	status         int
+	hasAuthSnap    bool
+	authEnabled    bool
+	access         boardAccess
+	hasStreamEpoch bool
+	streamEpoch    uint64
 }
 
 func (h *Handlers) accessForContextWithAuth(ctx context.Context, authEnabled bool) boardAccess {
@@ -1528,7 +1651,11 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		access = opts.access
 	}
 	view := toBoardView(opts.snap, access)
-	view.StreamEpoch = h.service.streamEpoch.Load()
+	if opts.hasStreamEpoch {
+		view.StreamEpoch = opts.streamEpoch
+	} else {
+		view.StreamEpoch = h.service.streamEpoch.Load()
+	}
 	view.RenameItemID = opts.renameItemID
 	view.RenameTitle = opts.renameTitle
 	view.RenameError = opts.renameError
@@ -1644,7 +1771,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 			// An empty object remains valid for the legacy flip.
 			return sigs, errUnsupportedCommandBody
 		}
-		if err := validateJSONCompletedField(raw); err != nil {
+		if err := validateJSONCommandFields(raw); err != nil {
 			return sigs, err
 		}
 		r.Body = io.NopCloser(bytes.NewReader(raw))
@@ -1671,7 +1798,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
 	}
-	if len(r.PostForm["completed"]) > 1 {
+	if len(r.PostForm["completed"]) > 1 || len(r.PostForm["epoch"]) > 1 {
 		return sigs, errUnsupportedCommandBody
 	}
 	sigs.Title = r.PostFormValue("title")
@@ -1679,6 +1806,9 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	sigs.Completed = r.PostFormValue("completed")
 	sigs.ClientID = r.PostFormValue("clientId")
 	sigs.BaseTitle = r.PostFormValue("baseTitle")
+	if vals, ok := r.PostForm["epoch"]; ok {
+		sigs.Epoch = epochSignal{set: true, val: vals[0]}
+	}
 	return sigs, nil
 }
 
@@ -1759,7 +1889,7 @@ func (h *Handlers) saveActorCookie(w http.ResponseWriter, r *http.Request, actor
 	})
 }
 
-func validateJSONCompletedField(raw []byte) error {
+func validateJSONCommandFields(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	tok, err := dec.Token()
 	if err != nil {
@@ -1770,6 +1900,7 @@ func validateJSONCompletedField(raw []byte) error {
 		return nil
 	}
 	completedCount := 0
+	epochCount := 0
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -1786,6 +1917,12 @@ func validateJSONCompletedField(raw []byte) error {
 		if strings.EqualFold(key, "completed") {
 			completedCount++
 			if completedCount > 1 || bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				return errUnsupportedCommandBody
+			}
+		}
+		if strings.EqualFold(key, "epoch") {
+			epochCount++
+			if epochCount > 1 || bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 				return errUnsupportedCommandBody
 			}
 		}

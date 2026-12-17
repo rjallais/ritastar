@@ -16,6 +16,7 @@ import (
 	"ritastar/internal/db/zz"
 	"ritastar/pkg/logger"
 
+	"github.com/nats-io/nats.go/jetstream"
 	"github.com/synadia-labs/rita"
 	"zombiezen.com/go/sqlite"
 )
@@ -27,6 +28,7 @@ const (
 	maxProvisionAttempts     = 3
 	defaultCoalesceWindow    = 20 * time.Millisecond
 	defaultReplayWaitTimeout = 10 * time.Second
+	defaultDecideTimeout     = 5 * time.Second
 )
 
 // ErrReplayPending is returned when a replay cleared and rebound the
@@ -38,16 +40,26 @@ var ErrReplayPending = errors.New("board replay is still catching up")
 // because no verified projection consumer is currently available to apply it.
 var ErrProjectorUnavailable = errors.New("board projector is unavailable")
 
+// ErrStaleEpoch is returned when a row command targets a stream epoch that
+// no longer matches the board's current event stream.
+var ErrStaleEpoch = errors.New("board source changed; reload to see current items")
+
 // errReactorIdentityMismatch marks a bind attempt whose stream identity
 // does not match the identity validated by startLocked's preflight. It is
 // returned before Bind, so no consumer was ever bound.
 var errReactorIdentityMismatch = errors.New("reactor identity mismatch")
+
+// errStreamIdentityUnconfigured is returned when Start or Replay runs without
+// a JetStream handle to read the event stream's creation time from.
+var errStreamIdentityUnconfigured = errors.New("board stream identity source is not configured")
 
 // ServiceOption configures optional board Service settings.
 type ServiceOption func(*serviceOptions)
 
 type serviceOptions struct {
 	coalesceWindow time.Duration
+	streamJS       jetstream.JetStream
+	streamName     string
 }
 
 // WithServiceCoalesceWindow sets the broadcaster's trailing-edge coalescing window
@@ -57,6 +69,15 @@ func WithServiceCoalesceWindow(d time.Duration) ServiceOption {
 		if d >= 0 {
 			o.coalesceWindow = d
 		}
+	}
+}
+
+// WithStreamIdentity sets the JetStream handle and backing stream name whose
+// creation time identifies the event source. Start and Replay require it.
+func WithStreamIdentity(js jetstream.JetStream, stream string) ServiceOption {
+	return func(o *serviceOptions) {
+		o.streamJS = js
+		o.streamName = stream
 	}
 }
 
@@ -109,18 +130,24 @@ type Service struct {
 	// completion callbacks from a previous lifecycle (same numeric
 	// target after a restart) therefore cannot publish readiness or
 	// delete the new lifecycle's marker.
-	replayGen       atomic.Uint64
-	streamCreatedNS atomic.Int64
-	// bindMu guards streamCreatedNS publication and projectorFailed
-	// latch/clear so a stale Ready observation cannot latch failure for
-	// a binding that has already been replaced and cleared.
+	replayGen         atomic.Uint64
+	streamJS          jetstream.JetStream
+	streamName        string
+	consumerCreatedNS atomic.Int64
+	// streamIdentityNS is the JetStream stream creation time the projection
+	// was validated against. Command confirmation requires the live stream to
+	// still carry it; durable consumer recreation does not change it.
+	streamIdentityNS atomic.Int64
+	// bindMu guards consumerCreatedNS/streamIdentityNS publication and
+	// projectorFailed latch/clear so a stale Ready observation cannot latch
+	// failure for a binding that has already been replaced and cleared.
 	bindMu sync.Mutex
 	// streamEpoch identifies the event stream a command decision was
-	// made against: it advances only when bind/startup verification
-	// detects a replaced source, never on consumer recreation alone.
+	// made against: it advances only when startup verification detects a
+	// replaced stream, never on durable consumer recreation alone.
 	// waitSynced and the decide append guard compare against it, while
-	// streamCreatedNS (consumer creation) remains for cursor/bind
-	// validation in Ready and startLocked.
+	// consumerCreatedNS (durable creation) remains for bind validation in
+	// Ready and startLocked.
 	streamEpoch   atomic.Uint64
 	activeReactor atomic.Pointer[rita.Reactor]
 	// replayRetryGen/replayRetryActive/replayRetryClosed/replayRetryCancel/replayRetryWG
@@ -142,6 +169,7 @@ type Service struct {
 	// reusing the WaitGroup while a previous Wait is still active panics.
 	replayRetryJoin        chan struct{}
 	replayRetryCleanupHook atomic.Pointer[func()]
+	replayRetryAfter       atomic.Pointer[func(time.Duration) (<-chan time.Time, func())]
 	// projMu guards projection-callback admission (projClosing) and the
 	// retained Close join channel (projJoin): Close joins projWG
 	// independently of reactor Unbind, whose drain signal can complete
@@ -151,6 +179,7 @@ type Service struct {
 	projWG            sync.WaitGroup
 	projJoin          chan struct{}
 	replayWaitTimeout time.Duration
+	decideTimeout     time.Duration
 	resetMu           sync.Mutex
 	resetDone         chan struct{}
 	beforeProject     atomic.Pointer[func(context.Context)]
@@ -178,7 +207,10 @@ func NewService(es *rita.EventStore, store *db.Store, log *slog.Logger, opts ...
 		log:               cmp.Or(log, slog.Default()),
 		hub:               NewBroadcaster(0, WithCoalesceWindow(cfg.coalesceWindow)),
 		replayWaitTimeout: defaultReplayWaitTimeout,
+		decideTimeout:     defaultDecideTimeout,
 		mu:                make(chan struct{}, 1),
+		streamJS:          cfg.streamJS,
+		streamName:        cfg.streamName,
 	}
 }
 
@@ -224,17 +256,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// Preflight JetStream provisioning before draining an incumbent reactor
 	// so a transient provisioning failure leaves the running projector and
 	// SQLite snapshot intact.
-	if s.reactor != nil {
-		preflight, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
-		if err != nil {
-			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
-		}
-		if _, err := preflight.Info(ctx); err != nil {
-			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if err := s.preflightIncumbentRestart(ctx); err != nil {
+		return err
 	}
 
 	// Preserve an outstanding replay target from a timed-out Replay: a
@@ -286,15 +309,15 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// start re-derives the whole backlog from a fresh consumer, so the
 	// stale preserved target (which retention may have made unreachable)
 	// does not apply there.
-	pending, rebuilt, err := s.startLocked(ctx, forceReplay)
+	streamLastSeq, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
 		return err
 	}
-	waitTarget := pending
+	waitTarget := streamLastSeq
 	if waitTarget > 0 {
 		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
-		err := s.hub.WaitReplayed(waitCtx, waitTarget)
+		err := s.hub.WaitAtLeast(waitCtx, waitTarget)
 		cancel()
 		if err != nil {
 			// Register late recovery BEFORE publishing the target, but
@@ -317,7 +340,7 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 			s.bound.Store(true)
 			s.replayTarget.Store(waitTarget)
 			s.replayGen.Store(gen)
-			completed := s.hub.Replayed() >= waitTarget
+			completed := s.hub.ProjectedSeq() >= waitTarget
 			s.readyMu.Unlock()
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
@@ -393,7 +416,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	stalledCleanup := false
 	if cleanupActive && s.bound.Load() {
 		target := s.replayTarget.Load()
-		if (target > 0 && s.hub.Replayed() < target) || s.reactor == nil {
+		if (target > 0 && s.hub.ProjectedSeq() < target) || s.reactor == nil {
 			return ErrReplayPending
 		}
 		// Cleanup owns a completed target but has not finished clearing
@@ -422,17 +445,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	// Preflight JetStream provisioning before draining an incumbent reactor
 	// so a transient provisioning failure leaves the running projector and
 	// SQLite snapshot intact.
-	if s.reactor != nil {
-		preflight, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
-		if err != nil {
-			return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
-		}
-		if _, err := preflight.Info(ctx); err != nil {
-			return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if err := s.preflightIncumbentRestart(ctx); err != nil {
+		return err
 	}
 
 	// Admission (lifecycle lock, pending guard, preflight) ran on the
@@ -489,12 +503,12 @@ func (s *Service) Replay(ctx context.Context) error {
 			// Pre-clear failure: attempt to restore the incumbent projector
 			// so the board does not remain stopped if SQLite/JetStream is
 			// still healthy.
-			if fbPending, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
+			if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
 				s.readyMu.Lock()
 				s.bound.Store(true)
-				complete := fbPending == 0 || s.hub.Replayed() >= fbPending
+				complete := fbTarget == 0 || s.hub.ProjectedSeq() >= fbTarget
 				if !complete {
-					s.replayTarget.Store(fbPending)
+					s.replayTarget.Store(fbTarget)
 				}
 				s.readyMu.Unlock()
 				if complete {
@@ -540,7 +554,7 @@ func (s *Service) Replay(ctx context.Context) error {
 	if pending > 0 {
 		waitTimeout := cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout)
 		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
-		err := s.hub.WaitReplayed(waitCtx, pending)
+		err := s.hub.WaitAtLeast(waitCtx, pending)
 		cancel()
 		if err != nil {
 			// Register late recovery without a synchronous write (same
@@ -557,7 +571,7 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.bound.Store(true)
 			s.replayTarget.Store(pending)
 			s.replayGen.Store(gen)
-			completed := s.hub.Replayed() >= pending
+			completed := s.hub.ProjectedSeq() >= pending
 			s.readyMu.Unlock()
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
@@ -593,7 +607,9 @@ func (s *Service) Replay(ctx context.Context) error {
 		s.readyMu.Unlock()
 		s.log.WarnContext(ctx, "clear replay incomplete marker; scheduling retry", slog.Any("error", err))
 		s.launchReplayRetry(pending, gen)
-		return fmt.Errorf("clear replay incomplete marker: %w", err)
+		// Catch-up finished and marker cleanup is queued, so this is pending
+		// work rather than a failure that stops the replay.
+		return errors.Join(ErrReplayPending, fmt.Errorf("clear replay incomplete marker: %w", err))
 	}
 	s.verifiedComplete.Store(true)
 	if s.hub.suppressingBroadcast() {
@@ -696,7 +712,7 @@ func (s *Service) Ready(ctx context.Context) error {
 	// mark the new binding failed.
 	s.bindMu.Lock()
 	rPtr := s.activeReactor.Load()
-	expected := s.streamCreatedNS.Load()
+	expected := s.consumerCreatedNS.Load()
 	if rPtr == nil || *rPtr == nil {
 		s.projectorFailed.Store(true)
 		s.bindMu.Unlock()
@@ -712,7 +728,7 @@ func (s *Service) Ready(ctx context.Context) error {
 	if err != nil {
 		if ctx.Err() == nil {
 			s.bindMu.Lock()
-			if s.activeReactor.Load() == rPtr && s.streamCreatedNS.Load() == expected {
+			if s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected {
 				s.projectorFailed.Store(true)
 			}
 			s.bindMu.Unlock()
@@ -721,7 +737,7 @@ func (s *Service) Ready(ctx context.Context) error {
 	}
 	if info != nil {
 		s.bindMu.Lock()
-		current := s.activeReactor.Load() == rPtr && s.streamCreatedNS.Load() == expected
+		current := s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected
 		if current && expected != 0 && info.Created.UnixNano() != expected {
 			s.projectorFailed.Store(true)
 			s.bindMu.Unlock()
@@ -799,7 +815,7 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 	seq, synced, _, err := s.decide(ctx, id, &CmdCreateItem{
 		Title: title,
 		Actor: actor,
-	})
+	}, nil)
 	if err != nil {
 		if idempotent && errors.Is(err, ErrItemAlreadyExists) {
 			normTitle, normErr := NormalizeTitle(title)
@@ -813,7 +829,10 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			// before this capture is reflected in both loads, and the
 			// epoch check in waitSynced fences any later replacement.
 			dupEpoch := s.streamEpoch.Load()
-			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
+			dupCtx, cancelDup := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+			_, loadErr := s.es.Evolve(dupCtx, rita.NewModel(agg), rita.WithFilters(EntityID(id)))
+			cancelDup()
+			if loadErr != nil {
 				return "", false, false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
 			actorMatches := !actorExplicit || agg.CreatedBy == normActor
@@ -832,9 +851,11 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 // whether the SQLite projection caught up within the bounded wait. A nil
 // completed flips the current state (legacy clients); a non-nil value sets
 // the absolute desired state, so a stale control acting on an outdated
-// view is an idempotent no-op instead of flipping the wrong way.
-func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string) (bool, error) {
-	_, synced, _, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor})
+// view is an idempotent no-op instead of flipping the wrong way. When
+// expectedEpoch is non-nil, the command is rejected with ErrStaleEpoch
+// under the lifecycle gate if the current stream epoch differs.
+func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, actor string, expectedEpoch *uint64) (bool, error) {
+	_, synced, _, err := s.decide(ctx, id, &CmdToggleItem{Completed: completed, Actor: actor}, expectedEpoch)
 	return synced, err
 }
 
@@ -842,15 +863,19 @@ func (s *Service) ToggleItem(ctx context.Context, id string, completed *bool, ac
 // stream sequence for the item and whether the SQLite projection caught up
 // within the bounded wait (including no-op renames against a lagging
 // projection), so the handler can surface pending state and keep the client
-// rename editor seeded with the acknowledged title.
-func (s *Service) RenameItem(ctx context.Context, id, title, actor, baseTitle string) (uint64, bool, uint64, error) {
-	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor, BaseTitle: baseTitle})
+// rename editor seeded with the acknowledged title. When expectedEpoch is
+// non-nil, the command is rejected with ErrStaleEpoch under the lifecycle
+// gate if the current stream epoch differs.
+func (s *Service) RenameItem(ctx context.Context, id, title, actor, baseTitle string, expectedEpoch *uint64) (uint64, bool, uint64, error) {
+	return s.decide(ctx, id, &CmdRenameItem{Title: title, Actor: actor, BaseTitle: baseTitle}, expectedEpoch)
 }
 
 // DeleteItem removes an existing item through Rita, returning whether the
-// SQLite projection caught up within the bounded wait.
-func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, uint64, error) {
-	_, synced, epoch, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor})
+// SQLite projection caught up within the bounded wait. When expectedEpoch is
+// non-nil, the command is rejected with ErrStaleEpoch under the lifecycle
+// gate if the current stream epoch differs.
+func (s *Service) DeleteItem(ctx context.Context, id, actor string, expectedEpoch *uint64) (bool, uint64, error) {
+	_, synced, epoch, err := s.decide(ctx, id, &CmdDeleteItem{Actor: actor}, expectedEpoch)
 	return synced, epoch, err
 }
 
@@ -861,6 +886,23 @@ func (s *Service) DeleteItem(ctx context.Context, id, actor string) (bool, uint6
 // second result reports whether the projection was destructively rebuilt
 // (cursor reset), in which case callers must not apply a preserved
 // absolute replay target from the pre-rebuild counter baseline.
+func (s *Service) preflightIncumbentRestart(ctx context.Context) error {
+	if s.reactor == nil {
+		return nil
+	}
+	preflight, err := s.es.CreateOrUpdateReactor(ctx, reactorConfig())
+	if err != nil {
+		return fmt.Errorf("provision reactor %q: %w", ReactorName, err)
+	}
+	if _, err := preflight.Info(ctx); err != nil {
+		return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
+	}
+	if _, _, err := s.liveStreamState(ctx); err != nil {
+		return fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+	}
+	return ctx.Err()
+}
+
 func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
 	s.startAttempted.Store(true)
 	// (Re)binding reopens projection-callback admission and drops any
@@ -907,34 +949,38 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if preflightInfo != nil {
 		preflightCreatedNS = preflightInfo.Created.UnixNano()
 	}
-	var savedCreatedNS int64
-	{
-		var err error
-		savedCreatedNS, err = s.readStreamCreatedNS(ctx)
-		if err != nil {
-			return 0, false, fmt.Errorf("read stream identity: %w", err)
-		}
-		// Detect source replacement regardless of checkpoint: a command
-		// appended to the predecessor stream may not be reflected in the
-		// checkpoint yet (checkpoint==0), so gating detection on
-		// checkpoint>0 would miss the replacement and let the new
-		// stream's sequences confirm the old command in waitSynced.
-		identityMismatch := (savedCreatedNS == 0 && checkpoint > 0) ||
-			(savedCreatedNS != 0 && preflightCreatedNS != savedCreatedNS)
-		if identityMismatch {
-			// The JetStream stream/durable was replaced (or no source identity
-			// was persisted) since this SQLite checkpoint was written; rebuild
-			// from scratch instead of seeding an unverified checkpoint.
-			// Advance the stream epoch on forced and retained paths alike
-			// so an in-flight wait from the predecessor stream cannot be
-			// confirmed by this stream's sequences. Consumer recreation
-			// on the same stream (matching preflight identity) does not
-			// advance it.
-			s.streamEpoch.Add(1)
-			if !forceReplay {
-				s.verifiedComplete.Store(false)
-				checkpoint = 0
-			}
+	streamNS, streamLastSeq, err := s.liveStreamState(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+	}
+	savedStreamNS, savedStreamVersion, err := s.readStreamCreatedNS(ctx)
+	if err != nil {
+		return 0, false, fmt.Errorf("read stream identity: %w", err)
+	}
+	s.streamEpoch.Store(uint64(streamNS))
+	legacyConsumerMatch := savedStreamVersion < streamIdentityVersion &&
+		savedStreamNS != 0 &&
+		preflightCreatedNS != 0 &&
+		preflightCreatedNS == savedStreamNS
+	// Detect source replacement regardless of checkpoint: a command
+	// appended to the predecessor stream may not be reflected in the
+	// checkpoint yet (checkpoint==0), so gating detection on
+	// checkpoint>0 would miss the replacement and let the new
+	// stream's sequences confirm the old command in waitSynced.
+	// Legacy v1 rows stored the durable consumer's creation time: when
+	// that matches the live durable on the verified stream, preserve the
+	// checkpoint and migrate the stored row to the stream identity.
+	identityMismatch := !legacyConsumerMatch && ((savedStreamNS == 0 && checkpoint > 0) ||
+		(savedStreamNS != 0 && streamNS != savedStreamNS))
+	if identityMismatch {
+		// The JetStream stream was replaced (or no stream identity was
+		// persisted) since this SQLite checkpoint was written; rebuild
+		// from scratch instead of seeding an unverified checkpoint.
+		// Durable consumer recreation on the same stream does not
+		// change the stream identity and does not change streamEpoch.
+		if !forceReplay {
+			s.verifiedComplete.Store(false)
+			checkpoint = 0
 		}
 	}
 
@@ -952,53 +998,55 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.hub.Seed(checkpoint)
 	}
 
-	if preflightCreatedNS != 0 && (rebuilt || savedCreatedNS != preflightCreatedNS) {
-		if err := s.saveStreamCreatedNS(ctx, preflightCreatedNS); err != nil {
+	if rebuilt || savedStreamNS != streamNS || savedStreamVersion < streamIdentityVersion {
+		if err := s.saveStreamCreatedNS(ctx, streamNS); err != nil {
 			return 0, false, fmt.Errorf("save stream identity: %w", err)
 		}
 	}
+	s.bindMu.Lock()
+	s.streamIdentityNS.Store(streamNS)
+	s.bindMu.Unlock()
 
 	expectedCreatedNS := preflightCreatedNS
 	if rebuilt {
 		expectedCreatedNS = 0
 	}
-	reactor, pending, createdNS, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS)
+	reactor, pending, _, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS, streamNS)
 	if errors.Is(err, errReactorIdentityMismatch) {
-		if rebuilt {
+		// createAndBindReactor returned before accepting any callbacks, so
+		// no events from an unvalidated source reached the projection and
+		// there is no consumer to unbind. Re-read the live stream identity
+		// first: recreating only the durable consumer on the same stream
+		// keeps the retained checkpoint and streamEpoch intact, while a
+		// replaced stream advances streamEpoch, resets the projection, and
+		// persists the new stream identity before rebinding.
+		liveNS, liveLastSeq, liveErr := s.liveStreamState(ctx)
+		if liveErr != nil {
+			return 0, false, fmt.Errorf("inspect stream %q: %w", s.streamName, liveErr)
+		}
+		if liveNS != streamNS {
+			s.verifiedComplete.Store(false)
+			s.streamEpoch.Store(uint64(liveNS))
+			if err := s.resetReactorCursor(ctx); err != nil {
+				return 0, false, err
+			}
+			checkpoint = 0
+			rebuilt = true
+			streamNS = liveNS
+			streamLastSeq = liveLastSeq
+			if err := s.saveStreamCreatedNS(ctx, streamNS); err != nil {
+				return 0, false, fmt.Errorf("save stream identity: %w", err)
+			}
+		} else if rebuilt {
 			return 0, false, err
 		}
-		// createAndBindReactor returned before Bind, so no events from
-		// the unvalidated stream reached the retained projection and
-		// there is no consumer to unbind. Close the read gate first so a
-		// failed reset cannot leave the retained checkpoint readable as
-		// current, then reset under the reset barrier and bind a fresh
-		// consumer accepted with expected identity 0.
-		s.streamEpoch.Add(1)
-		s.verifiedComplete.Store(false)
-		if err := s.resetReactorCursor(ctx); err != nil {
-			return 0, false, err
-		}
-		checkpoint = 0
-		rebuilt = true
-		reactor, pending, createdNS, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0)
+		reactor, pending, _, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0, streamNS)
 		if err != nil {
 			return 0, false, err
 		}
 	} else if err != nil {
 		return 0, false, err
 	}
-	if createdNS != 0 && createdNS != preflightCreatedNS {
-		if err := s.saveStreamCreatedNS(ctx, createdNS); err != nil {
-			s.reactor = reactor
-			unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if unbindErr := reactor.Unbind(unbindCtx); unbindErr == nil {
-				s.reactor = nil
-			}
-			cancel()
-			return 0, false, fmt.Errorf("save stream identity: %w", err)
-		}
-	}
-
 	s.reactor = reactor
 	if !rebuilt {
 		s.verifiedComplete.Store(true)
@@ -1013,12 +1061,14 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	// released sequence. NotifyAllScopes is a no-op while a destructive
 	// rebuild suppresses broadcast (EndReplay owns that release).
 	s.hub.NotifyAllScopes()
+	_ = replayedBeforeBind
 	s.log.Info("board CQRS projector started",
 		slog.String("reactor", ReactorName),
 		slog.Uint64("checkpoint_seq", checkpoint),
 		slog.Uint64("pending", pending),
+		slog.Uint64("stream_last_seq", streamLastSeq),
 	)
-	return replayedBeforeBind + pending, rebuilt, nil
+	return streamLastSeq, rebuilt, nil
 }
 
 func reactorConfig() rita.ReactorConfig {
@@ -1043,7 +1093,7 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS int64) (rita.Reactor, uint64, int64, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, expectedStreamNS int64) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
@@ -1063,6 +1113,16 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			lastErr = fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
 			continue
 		}
+		preStreamNS, err := s.liveStreamCreatedNS(ctx)
+		if err != nil {
+			lastErr = fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+			continue
+		}
+		if expectedStreamNS != 0 && preStreamNS != expectedStreamNS {
+			// Return before Bind: the backing stream was replaced since
+			// startLocked validated it.
+			return nil, 0, 0, 0, fmt.Errorf("stream %q identity mismatch: %w", s.streamName, errReactorIdentityMismatch)
+		}
 		var pending uint64
 		var createdNS int64
 		if info != nil {
@@ -1078,19 +1138,16 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		replayedBeforeBind := s.hub.Replayed()
 		matchesExpected := expectedCreatedNS == 0 || createdNS == expectedCreatedNS
 		if !matchesExpected {
-			// Return before Bind: events from this unvalidated stream
-			// must never reach the retained projection.
+			// Return before Bind: the durable consumer changed since
+			// preflight; startLocked re-checks stream identity before
+			// deciding whether to retain the checkpoint or reset.
 			return nil, 0, 0, 0, fmt.Errorf("reactor %q identity mismatch: %w", ReactorName, errReactorIdentityMismatch)
 		}
-		if createdNS != 0 && matchesExpected {
-			s.bindMu.Lock()
-			s.streamCreatedNS.Store(createdNS)
-			s.bindMu.Unlock()
-		}
 		// Bind starts delivery before its post-bind identity check. Hold
-		// callbacks at the service boundary until Info verifies that this
-		// consumer is still the one inspected above; rejected attempts must
-		// not write rows/checkpoints that a later source could inherit.
+		// callbacks at the service boundary until Info verifies that both
+		// this consumer and its backing stream still match; rejected
+		// attempts must not write rows/checkpoints that a later source
+		// could inherit.
 		bindingReady := make(chan struct{})
 		var bindingAccepted atomic.Bool
 		releaseBinding := sync.OnceFunc(func() { close(bindingReady) })
@@ -1117,7 +1174,14 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		// may still reject (and a failed fallback bind must remain
 		// unavailable until a consumer passes verification).
 		postInfo, err := reactor.Info(ctx)
-		if err != nil || (postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS) {
+		var postStreamNS int64
+		var streamErr error
+		if err == nil {
+			postStreamNS, streamErr = s.liveStreamCreatedNS(ctx)
+		}
+		consumerReplaced := postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS
+		streamReplaced := streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
+		if err != nil || streamErr != nil || consumerReplaced || streamReplaced {
 			// Open the callback gate as rejected before Unbind so any
 			// delivery already waiting on it returns an error without
 			// mutating the projection.
@@ -1131,16 +1195,16 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 			s.reactor = nil
 			if err != nil {
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
+			} else if streamErr != nil {
+				lastErr = fmt.Errorf("verify stream %q after bind: %w", s.streamName, streamErr)
+			} else if streamReplaced {
+				return nil, 0, 0, 0, fmt.Errorf("stream %q replaced during bind: %w", s.streamName, errReactorIdentityMismatch)
 			} else if expectedCreatedNS != 0 {
-				// Retained startup: the caller owns the single reset and
-				// retries with expected identity 0. Resetting here would
-				// clear the projection, then the retry against the old
-				// expected identity would mismatch and clear it again.
 				return nil, 0, 0, 0, fmt.Errorf("reactor %q replaced during bind: %w", ReactorName, errReactorIdentityMismatch)
 			} else {
-				if resetErr := s.resetReactorCursor(ctx); resetErr != nil {
-					return nil, 0, 0, 0, resetErr
-				}
+				// Same stream, durable consumer replaced before any gated
+				// callback was accepted: retry binding a fresh durable
+				// without resetting a retained checkpoint.
 				lastErr = fmt.Errorf("reactor %q replaced during bind", ReactorName)
 			}
 			continue
@@ -1148,6 +1212,9 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS in
 		s.reactor = reactor
 		rCopy := reactor
 		s.bindMu.Lock()
+		if createdNS != 0 {
+			s.consumerCreatedNS.Store(createdNS)
+		}
 		s.activeReactor.Store(&rCopy)
 		s.projectorFailed.Store(false)
 		s.bindMu.Unlock()
@@ -1256,8 +1323,8 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceEpoch 
 			if rp == nil || *rp == nil {
 				return false
 			}
-			info, err := (*rp).Info(waitCtx)
-			if err != nil || info == nil || info.Created.UnixNano() != s.streamCreatedNS.Load() {
+			streamNS, err := s.liveStreamCreatedNS(waitCtx)
+			if err != nil || streamNS != s.streamIdentityNS.Load() {
 				return false
 			}
 			s.resetMu.Lock()
@@ -1273,7 +1340,27 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceEpoch 
 	}
 }
 
-func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint64, bool, uint64, error) {
+func (s *Service) verifyLiveStreamForCommand(ctx context.Context) error {
+	expectedStreamNS := s.streamIdentityNS.Load()
+	if expectedStreamNS == 0 {
+		return nil
+	}
+	liveStreamNS, err := s.liveStreamCreatedNS(ctx)
+	if err != nil {
+		return fmt.Errorf("verify stream %q: %w", s.streamName, err)
+	}
+	if liveStreamNS != expectedStreamNS {
+		s.bindMu.Lock()
+		if s.streamIdentityNS.Load() == expectedStreamNS {
+			s.projectorFailed.Store(true)
+		}
+		s.bindMu.Unlock()
+		return ErrProjectorUnavailable
+	}
+	return nil
+}
+
+func (s *Service) decide(ctx context.Context, itemID string, payload any, expectedEpoch *uint64) (uint64, bool, uint64, error) {
 	if !IsValidItemID(itemID) {
 		return 0, false, 0, ErrInvalidItemID
 	}
@@ -1296,6 +1383,18 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 	if s.projectorStopped.Load() || s.stoppedDuringReplay.Load() || s.projectorFailed.Load() || s.activeReactor.Load() == nil {
 		return 0, false, 0, ErrProjectorUnavailable
 	}
+	if expectedEpoch != nil && s.streamEpoch.Load() != *expectedEpoch {
+		return 0, false, s.streamEpoch.Load(), ErrStaleEpoch
+	}
+
+	// Bound the locked decision critical section (Evolve catch-up read,
+	// live stream check, and Append across retries) so a stalled JetStream
+	// call cannot hold the lifecycle gate indefinitely and block other
+	// commands or Start/Replay/Close. Any catch-up timeout or error exits
+	// immediately and releases the gate via defer releaseGate without
+	// appending.
+	decideCtx, cancelDecide := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+	defer cancelDecide()
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
 	cmd := &rita.Command{
@@ -1308,12 +1407,12 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 	for range maxDecideTries {
 		sourceEpoch := s.streamEpoch.Load()
 		model := rita.NewModel(&ItemAggregate{ID: itemID})
-		evolveSeq, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(itemID)))
+		evolveSeq, err := s.es.Evolve(decideCtx, model, rita.WithFilters(EntityID(itemID)))
 		if err != nil {
-			return 0, false, 0, fmt.Errorf("load aggregate %s: %w", itemID, err)
+			return 0, false, sourceEpoch, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
-		emitted, err := model.Decide(ctx, cmd)
+		emitted, err := model.Decide(decideCtx, cmd)
 		var seq uint64
 		if err == nil && len(emitted) == 0 {
 			err = rita.ErrNoEvents
@@ -1323,13 +1422,17 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			// since Evolve supplied this decision, the sequence
 			// precondition alone could coincidentally pass against the
 			// new stream's subject history. Fail as a conflict so the
-			// retry reloads the aggregate and decides again. Consumer
-			// recreation alone does not advance the epoch.
+			// retry reloads the aggregate and decides again, and reject
+			// without appending if the live JetStream stream no longer
+			// matches the validated stream identity. Consumer recreation
+			// alone does not advance the epoch or change stream identity.
 			if s.streamEpoch.Load() != sourceEpoch {
 				err = rita.ErrSequenceConflict
+			} else if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
+				return 0, false, sourceEpoch, verifyErr
 			} else {
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
-				seq, err = s.es.Append(ctx, emitted)
+				seq, err = s.es.Append(decideCtx, emitted)
 			}
 		}
 		if err == nil {
@@ -1346,12 +1449,15 @@ func (s *Service) decide(ctx context.Context, itemID string, payload any) (uint6
 			return seq, synced, sourceEpoch, nil
 		}
 		if errors.Is(err, rita.ErrNoEvents) {
-			// Revalidate the stream epoch before acknowledging a no-op:
-			// if the source changed since Evolve, reload and decide
-			// again instead of reporting the old decision as saved.
+			// Revalidate the stream epoch and live stream identity before
+			// acknowledging a no-op: if the source changed since Evolve,
+			// reload/reject instead of reporting the old decision as saved.
 			if s.streamEpoch.Load() != sourceEpoch {
 				lastErr = rita.ErrSequenceConflict
 				continue
+			}
+			if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
+				return 0, false, sourceEpoch, verifyErr
 			}
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
@@ -1456,7 +1562,7 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 	}
 
 	s.hub.PublishScopes(seq, DefaultScope, EntityID(itemID))
-	if target := s.replayTarget.Load(); target > 0 && s.hub.Replayed() >= target {
+	if target := s.replayTarget.Load(); target > 0 && s.hub.ProjectedSeq() >= target {
 		s.finishLateReplayCatchup(ctx, target)
 	}
 	return nil
@@ -1473,7 +1579,7 @@ func (s *Service) finishLateReplayCatchup(ctx context.Context, target uint64) {
 		return
 	}
 	gen := s.replayGen.Load()
-	completed := s.hub.Replayed() >= target
+	completed := s.hub.ProjectedSeq() >= target
 	s.readyMu.Unlock()
 	if !completed {
 		return
@@ -1655,12 +1761,20 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen uint64) {
 	for attempt := 0; ; attempt++ {
 		delay := 100 * time.Millisecond << min(attempt, 3)
-		timer := time.NewTimer(delay)
+		var waitCh <-chan time.Time
+		var stopTimer func()
+		if fn := s.replayRetryAfter.Load(); fn != nil && *fn != nil {
+			waitCh, stopTimer = (*fn)(delay)
+		} else {
+			timer := time.NewTimer(delay)
+			waitCh = timer.C
+			stopTimer = func() { timer.Stop() }
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			stopTimer()
 			return
-		case <-timer.C:
+		case <-waitCh:
 		}
 
 		s.readyMu.Lock()
@@ -1837,12 +1951,66 @@ func (s *Service) readCheckpoint(ctx context.Context) (uint64, error) {
 	return uint64(max(0, seq)), nil
 }
 
-const streamIdentityTableDDL = `CREATE TABLE IF NOT EXISTS projection_stream_identity (reactor_name TEXT PRIMARY KEY, created_ns INTEGER NOT NULL)`
+// liveStreamState reads the JetStream stream creation time and last sequence.
+func (s *Service) liveStreamState(ctx context.Context) (int64, uint64, error) {
+	if s.streamJS == nil {
+		return 0, 0, errStreamIdentityUnconfigured
+	}
+	stream, err := s.streamJS.Stream(ctx, s.streamName)
+	if err != nil {
+		return 0, 0, err
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	var lastSeq uint64
+	if info.State.Msgs > 0 {
+		lastSeq = info.State.LastSeq
+	}
+	return info.Created.UnixNano(), lastSeq, nil
+}
 
-func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, error) {
+// liveStreamCreatedNS reads the JetStream stream creation time, the source
+// identity that survives durable consumer recreation on the same stream.
+func (s *Service) liveStreamCreatedNS(ctx context.Context) (int64, error) {
+	createdNS, _, err := s.liveStreamState(ctx)
+	return createdNS, err
+}
+
+const (
+	streamIdentityVersion  = 2
+	streamIdentityTableDDL = `CREATE TABLE IF NOT EXISTS projection_stream_identity (reactor_name TEXT PRIMARY KEY, created_ns INTEGER NOT NULL, identity_version INTEGER NOT NULL DEFAULT 1)`
+)
+
+func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, int64, error) {
 	var createdNS int64
+	var version int64
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
-		stmt, err := tx.Prepare(`SELECT created_ns FROM projection_stream_identity WHERE reactor_name = ?`)
+		hasVersionCol := false
+		pragma, err := tx.Prepare(`PRAGMA table_info(projection_stream_identity)`)
+		if err != nil {
+			return err
+		}
+		defer pragma.Reset()
+		for {
+			row, stepErr := pragma.Step()
+			if stepErr != nil {
+				return stepErr
+			}
+			if !row {
+				break
+			}
+			if pragma.ColumnText(1) == "identity_version" {
+				hasVersionCol = true
+				break
+			}
+		}
+		query := `SELECT created_ns, 1 FROM projection_stream_identity WHERE reactor_name = ?`
+		if hasVersionCol {
+			query = `SELECT created_ns, identity_version FROM projection_stream_identity WHERE reactor_name = ?`
+		}
+		stmt, err := tx.Prepare(query)
 		if err != nil {
 			return err
 		}
@@ -1854,13 +2022,14 @@ func (s *Service) readStreamCreatedNS(ctx context.Context) (int64, error) {
 		}
 		if hasRow {
 			createdNS = stmt.ColumnInt64(0)
+			version = stmt.ColumnInt64(1)
 		}
 		return nil
 	})
 	if err != nil && strings.Contains(err.Error(), "no such table") {
-		return 0, nil
+		return 0, 0, nil
 	}
-	return createdNS, err
+	return createdNS, version, err
 }
 
 func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) error {
@@ -1870,17 +2039,41 @@ func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) erro
 		if _, err := ddl.Step(); err != nil {
 			return err
 		}
-		stmt := tx.Prep(`INSERT INTO projection_stream_identity (reactor_name, created_ns) VALUES (?, ?)
-			ON CONFLICT(reactor_name) DO UPDATE SET created_ns = excluded.created_ns`)
+		hasVersionCol := false
+		pragma := tx.Prep(`PRAGMA table_info(projection_stream_identity)`)
+		defer pragma.Reset()
+		for {
+			row, stepErr := pragma.Step()
+			if stepErr != nil {
+				return stepErr
+			}
+			if !row {
+				break
+			}
+			if pragma.ColumnText(1) == "identity_version" {
+				hasVersionCol = true
+				break
+			}
+		}
+		if !hasVersionCol {
+			alter := tx.Prep(`ALTER TABLE projection_stream_identity ADD COLUMN identity_version INTEGER NOT NULL DEFAULT 1`)
+			defer alter.Reset()
+			if _, err := alter.Step(); err != nil {
+				return err
+			}
+		}
+		stmt := tx.Prep(`INSERT INTO projection_stream_identity (reactor_name, created_ns, identity_version) VALUES (?, ?, ?)
+			ON CONFLICT(reactor_name) DO UPDATE SET created_ns = excluded.created_ns, identity_version = excluded.identity_version`)
 		defer stmt.Reset()
 		stmt.BindText(1, ReactorName)
 		stmt.BindInt64(2, createdNS)
+		stmt.BindInt64(3, streamIdentityVersion)
 		_, err := stmt.Step()
 		return err
 	})
 	if err == nil {
 		s.bindMu.Lock()
-		s.streamCreatedNS.Store(createdNS)
+		s.streamIdentityNS.Store(createdNS)
 		s.bindMu.Unlock()
 	}
 	return err

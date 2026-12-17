@@ -43,6 +43,16 @@ func syncDir(path string) error {
 	return nil
 }
 
+func syncStoreDirsAfterInit(storeDir string, syncFn func(string) error) error {
+	if err := syncFn(storeDir); err != nil {
+		return fmt.Errorf("sync store dir after NATS initialization: %w", err)
+	}
+	if err := syncFn(filepath.Join(storeDir, "jetstream")); err != nil {
+		return fmt.Errorf("sync jetstream dir after NATS initialization: %w", err)
+	}
+	return nil
+}
+
 // syncIntermediateSymlinkParents resolves path component by component and syncs
 // the parent directory chain of every symlink traversed (including chained
 // symlinks like a/link1 -> ../mid/link2 -> ../real). Target components are
@@ -164,19 +174,19 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		rawStoreDir = filepath.Join(os.TempDir(), "nats")
 	}
 	if rawStoreDir != "" {
+		volume := filepath.VolumeName(rawStoreDir)
+		parts := strings.FieldsFunc(rawStoreDir[len(volume):], isPathSeparator)
+		for _, part := range parts {
+			if part == ".." {
+				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+			}
+		}
 		if cfg.ClearData && explicitStoreDir {
-			volume := filepath.VolumeName(rawStoreDir)
-			parts := strings.FieldsFunc(rawStoreDir[len(volume):], isPathSeparator)
 			if volume != "" && len(parts) == 0 {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing volume-only reset target", rawStoreDir)
 			}
 			if len(parts) > 0 && parts[len(parts)-1] == "." {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove dot-directory target", rawStoreDir)
-			}
-			for _, part := range parts {
-				if part == ".." {
-					return nil, fmt.Errorf("clear NATS store dir %q: refusing ambiguous '..' reset path", rawStoreDir)
-				}
 			}
 		}
 		// Resolve to an absolute path first so ClearData, the ancestor walk,
@@ -190,10 +200,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		synced := make(map[string]struct{})
 		syncChain := func(dir string) error {
 			for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
-				if d == "/proc" || strings.HasPrefix(d, "/proc/") {
-					return nil
-				}
-				if resolved, err := filepath.EvalSymlinks(d); err == nil && (resolved == "/proc" || strings.HasPrefix(resolved, "/proc/")) {
+				if isProcFS(d) {
 					if parent := filepath.Dir(d); parent == d {
 						break
 					}
@@ -255,15 +262,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if err := os.MkdirAll(storeDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
 		}
-		if cfg.ClearData && explicitStoreDir {
-			// RemoveAll+MkdirAll changed the parent's entry for
-			// storeDir after the preflight cached it as synced:
-			// resync the parent uncached so the recreated entry is
-			// durable.
-			if err := syncDir(filepath.Dir(storeDir)); err != nil {
-				return nil, err
-			}
-		}
+		// Invalidate entries cached during preflight before RemoveAll+MkdirAll
+		// so the post-creation syncChain walks resync every modified ancestor
+		// (including existing parents above newly created intermediates and
+		// resolved symlink targets).
+		clear(synced)
 		// Sync storeDir and every ancestor on each startup (not only
 		// newly created components, so a failed first attempt that left
 		// the directory in place is retried here instead of silently
@@ -349,13 +352,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	if storeDir != "" {
 		// NATS initialization creates entries directly in storeDir (its
 		// jetstream subdirectory, via a plain MkdirAll on the default-limit
-		// path) whose parent sync our pre-start chain cannot cover: the
-		// synced creation path is then skipped because the directory
-		// already exists. Sync storeDir again, uncached, before callers
-		// can publish acknowledged events.
-		if err := syncDir(storeDir); err != nil {
+		// path) and may create or migrate account entries inside
+		// storeDir/jetstream without syncing those parent directories.
+		// Sync both directories again, uncached, before callers can
+		// publish acknowledged events.
+		if err := syncStoreDirsAfterInit(storeDir, syncDir); err != nil {
 			ns.Shutdown()
-			return nil, fmt.Errorf("sync store dir after NATS initialization: %w", err)
+			return nil, err
 		}
 	}
 

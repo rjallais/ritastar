@@ -195,3 +195,83 @@ func TestSyncDirSucceedsOnTempDir(t *testing.T) {
 		t.Fatalf("syncDir(tempdir): %v", err)
 	}
 }
+
+func TestIsProcFS(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	fakeProc := filepath.Join(tmp, "proc", "sub")
+	if err := os.MkdirAll(fakeProc, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", fakeProc, err)
+	}
+	if isProcFS(tmp) {
+		t.Fatalf("isProcFS(%q) = true, want false for temp dir", tmp)
+	}
+	if isProcFS(fakeProc) {
+		t.Fatalf("isProcFS(%q) = true, want false for non-procfs dir named proc", fakeProc)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if !isProcFS("/proc") {
+		t.Fatal(`isProcFS("/proc") = false on Linux, want true`)
+	}
+	alias := filepath.Join(tmp, "proc-alias")
+	if err := os.Symlink("/proc", alias); err != nil {
+		t.Fatalf("Symlink(/proc, %q): %v", alias, err)
+	}
+	if !isProcFS(alias) {
+		t.Fatalf("isProcFS(%q) = false, want true for symlink alias to procfs", alias)
+	}
+}
+
+func TestSyncStoreDirsAfterInit(t *testing.T) {
+	t.Parallel()
+
+	storeDir := filepath.Join(t.TempDir(), "nats")
+	jsDir := filepath.Join(storeDir, "jetstream")
+
+	var got []string
+	if err := syncStoreDirsAfterInit(storeDir, func(dir string) error {
+		got = append(got, dir)
+		return nil
+	}); err != nil {
+		t.Fatalf("syncStoreDirsAfterInit: %v", err)
+	}
+	if len(got) != 2 || got[0] != storeDir || got[1] != jsDir {
+		t.Fatalf("synced dirs = %v, want [%s %s]", got, storeDir, jsDir)
+	}
+
+	sentinel := errors.New("sync failed")
+	err := syncStoreDirsAfterInit(storeDir, func(dir string) error {
+		if dir == jsDir {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("jetstream sync failure err = %v, want wrapped %v", err, sentinel)
+	}
+}
+
+func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
+	// Not parallel: t.Chdir changes the process-wide working directory.
+	work := t.TempDir()
+	t.Chdir(work)
+
+	for _, dir := range []string{"x/..", "x/../y", "../x"} {
+		if _, err := Start(Config{StoreDir: dir, ClearData: false}); err == nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", dir)
+		}
+	}
+
+	srv, err := Start(Config{
+		StoreDir: filepath.Join("a", "nats"),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("Start(StoreDir=a/nats, ClearData=false): %v", err)
+	}
+	_ = srv.Close()
+}
