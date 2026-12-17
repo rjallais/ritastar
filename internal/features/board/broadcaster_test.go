@@ -308,7 +308,6 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	if seq, gen := sub.State(); seq != 0 || gen != 0 {
 		t.Fatalf("pre-close subscription State after Reopen = (%d, %d), want (0, 0)", seq, gen)
 	}
-	sub.Close()
 
 	// New subscriptions publish and wake normally after the reopen.
 	fresh := b.Subscribe(board.DefaultScope)
@@ -322,6 +321,10 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	if seq != 7 || gen != freshGen+1 {
 		t.Fatalf("fresh subscription waiter = (seq=%d, gen=%d), want (7, %d)", seq, gen, freshGen+1)
 	}
+	if seq, gen := sub.State(); seq != 0 || gen != 0 {
+		t.Fatalf("pre-close subscription State after fresh Publish(7) = (%d, %d), want (0, 0)", seq, gen)
+	}
+	sub.Close()
 }
 
 func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T) {
