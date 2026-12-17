@@ -423,7 +423,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (!draft || typeof draft !== &#39;object&#39; || rowEpoch === &#39;&#39; || String(draft.epoch ?? &#39;&#39;) !== rowEpoch) { if (hasBoard) delete el._renameDrafts[rid]; continue; }`,
 		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { delete h._renameDrafts[id]; }`,
 		`const draft = (rawDraft && typeof rawDraft === 'object' && rowEpochStr !== '' && String(rawDraft.epoch ?? '') === rowEpochStr) ? rawDraft : null;`,
-		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { const h = document.getElementById('board-stream-host'); if (h?._renameDrafts) delete h._renameDrafts[id]; const msg = 'The board was replaced or reset. Reload to see the current items.'; $_boardError = msg; $_renameErrors = { ...($_renameErrors || {}), [id]: msg }; return; }`,
+		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { const h = document.getElementById('board-stream-host'); if (h?._renameDrafts) delete h._renameDrafts[id]; const msg = 'The board was replaced or reset. Reload to see the current items.'; $_boardError = msg; $_renameErrors = { ...($_renameErrors || {}), [id]: { message: msg, epoch: rowEpoch } }; return; }`,
 		`if ($_deleteAcked && Object.hasOwn($_deleteAcked, delId) && $_deleteAcked[delId] != null)`,
 		`else if ($_deleteStale && Object.hasOwn($_deleteStale, delId) && $_deleteStale[delId])`,
 		`const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr;`,
@@ -432,7 +432,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`const isCurrent = !h || !h._itemsActiveReqId || !d.el._reqId || d.el._reqId === h._itemsActiveReqId;`,
 		`if ((t === 'finished' || t === 'error' || t === 'retries-failed') && isCurrent) { $_pendingDeleteId = ''; $_pendingItemId = ''; }`,
 		`else if (!d.el._delRejected) { if (isCurrent) $_boardError = 'Could not confirm the delete. Check the board or try again.'; }`,
-		`if (t === 'finished') { if ($_createAcked) $_statusNotice = 'Item appended.'; else if ($_error === '' && !$_submitConflict) $_boardError = 'Could not confirm the new item. Check the board or try again.'; $_createAcked = false; }`,
+		`if (h) h._renameAlertOwner = renameId;`,
+		`if (hasAck && h?._renameAlertOwner === renameId &&`,
+		`if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.';`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
@@ -802,6 +804,9 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 		}
 		if tc.wantExtra != "" && !strings.Contains(dsBody, tc.wantExtra) {
 			t.Fatalf("%s stale-epoch datastar body missing %s:\n%s", tc.name, tc.wantExtra, dsBody)
+		}
+		if tc.name == "rename" && !strings.Contains(dsBody, `"epoch":"0"`) {
+			t.Fatalf("stale-epoch rename must carry submitted epoch in _renameErrors:\n%s", dsBody)
 		}
 		if tc.name == "delete" && strings.Contains(dsBody, `"_deleteAcked"`) {
 			t.Fatalf("stale-epoch delete must not emit _deleteAcked:\n%s", dsBody)

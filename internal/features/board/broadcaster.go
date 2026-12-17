@@ -126,7 +126,13 @@ type Broadcaster struct {
 	// current replay epoch (0 after BeginReplay/Reset, the seeded
 	// checkpoint after Seed): redeliveries of events committed above
 	// it were already counted by the apply path in this epoch.
+	// liveAppliedFloor..liveAppliedSeq tracks the contiguous range of
+	// sequences applied live in this epoch when ordered delivery proves
+	// they were counted without retaining every sequence in
+	// recordedDeliveries.
 	replayBaseSeq      uint64
+	liveAppliedFloor   uint64
+	liveAppliedSeq     uint64
 	recordedDeliveries map[uint64]struct{}
 	suppressBroadcast bool
 	closed            bool
@@ -143,9 +149,11 @@ type Broadcaster struct {
 // NewBroadcaster constructs a ready Broadcaster seeded with the initial projected sequence.
 func NewBroadcaster(initialSeq uint64, opts ...BroadcasterOption) *Broadcaster {
 	b := &Broadcaster{
-		seq:           initialSeq,
-		replayBaseSeq: initialSeq,
-		closedCh:      make(chan struct{}),
+		seq:              initialSeq,
+		replayBaseSeq:    initialSeq,
+		liveAppliedFloor: initialSeq,
+		liveAppliedSeq:   initialSeq,
+		closedCh:         make(chan struct{}),
 		projected: make(chan struct{}),
 		scopes: map[string]*scopeState{
 			DefaultScope: {
@@ -229,7 +237,7 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 func (b *Broadcaster) RecordDelivery(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if seq > b.replayBaseSeq && seq <= b.seq {
+	if (seq > b.replayBaseSeq && seq <= b.seq) || (seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq) {
 		return
 	}
 	if _, seen := b.recordedDeliveries[seq]; seen {
@@ -307,8 +315,13 @@ func (b *Broadcaster) Seed(seq uint64) {
 	if b.closed {
 		return
 	}
-	advanced := seq > b.seq
+	prevSeq := b.seq
+	advanced := seq > prevSeq
 	if advanced {
+		if b.liveAppliedSeq == prevSeq {
+			b.liveAppliedFloor = seq
+			b.liveAppliedSeq = seq
+		}
 		b.seq = seq
 	}
 	if seq > b.replayBaseSeq {
@@ -390,6 +403,8 @@ func (b *Broadcaster) BeginReplay() {
 	b.rev++
 	b.replayed = 0
 	b.replayBaseSeq = 0
+	b.liveAppliedFloor = 0
+	b.liveAppliedSeq = 0
 	clear(b.recordedDeliveries)
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
@@ -410,6 +425,11 @@ func (b *Broadcaster) EndReplay() {
 	b.suppressBroadcast = false
 	b.rev++
 	b.gen++
+	for seq := range b.recordedDeliveries {
+		if seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq {
+			delete(b.recordedDeliveries, seq)
+		}
+	}
 	gen := b.gen
 	now := time.Now()
 	for _, s := range b.scopes {
@@ -433,13 +453,20 @@ func (b *Broadcaster) Publish(seq uint64) {
 func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if seq > b.seq {
+	prevSeq := b.seq
+	if seq > prevSeq && b.liveAppliedSeq == prevSeq {
 		b.seq = seq
+		b.liveAppliedSeq = seq
+		delete(b.recordedDeliveries, seq)
+	} else {
+		if seq > prevSeq {
+			b.seq = seq
+		}
+		if b.recordedDeliveries == nil {
+			b.recordedDeliveries = make(map[uint64]struct{})
+		}
+		b.recordedDeliveries[seq] = struct{}{}
 	}
-	if b.recordedDeliveries == nil {
-		b.recordedDeliveries = make(map[uint64]struct{})
-	}
-	b.recordedDeliveries[seq] = struct{}{}
 	b.rev++
 	b.replayed++
 	if b.closed {
@@ -528,6 +555,8 @@ func (b *Broadcaster) Reset() {
 	b.rev++
 	b.replayed = 0
 	b.replayBaseSeq = 0
+	b.liveAppliedFloor = 0
+	b.liveAppliedSeq = 0
 	clear(b.recordedDeliveries)
 	b.gen++
 	gen := b.gen

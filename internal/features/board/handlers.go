@@ -626,11 +626,11 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrStaleEpoch):
-			h.respondStaleEpochError(w, r, isDatastar, "", "")
+			h.respondStaleEpochError(w, r, isDatastar, "", "", nil)
 			return
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, "", "")
+				h.respondStaleItemError(w, r, "", "", nil)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -707,7 +707,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrStaleEpoch):
-			h.respondStaleEpochError(w, r, isDatastar, id, "")
+			h.respondStaleEpochError(w, r, isDatastar, id, "", expectedEpoch)
 			return
 		case errors.Is(err, ErrStaleTitle):
 			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, "That item was renamed elsewhere. Reload to see the current title.", epoch, true)
@@ -717,7 +717,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, id, "")
+				h.respondStaleItemError(w, r, id, "", expectedEpoch)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -1398,11 +1398,11 @@ func (h *Handlers) mutateItem(
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrStaleEpoch):
-			h.respondStaleEpochError(w, r, isDatastar, "", id)
+			h.respondStaleEpochError(w, r, isDatastar, "", id, nil)
 			return
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, "", id)
+				h.respondStaleItemError(w, r, "", id, nil)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -1447,7 +1447,7 @@ func respondFormPending(w http.ResponseWriter, msg string) {
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><body><p>%s</p><p><a href="/">Open the board</a></p></body></html>`, msg)
 }
 
-func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request, isDatastar bool, settledRenameID, staleDeleteID string) {
+func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request, isDatastar bool, settledRenameID, staleDeleteID string, expectedEpoch *uint64) {
 	if !isDatastar {
 		http.Error(w, staleEpochMessage, http.StatusConflict)
 		return
@@ -1465,13 +1465,22 @@ func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request
 		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
 	}
 	if settledRenameID != "" {
+		epochStr := ""
+		if expectedEpoch != nil {
+			epochStr = strconv.FormatUint(*expectedEpoch, 10)
+		}
 		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
-		patch["_renameErrors"] = map[string]string{settledRenameID: staleEpochMessage}
+		patch["_renameErrors"] = map[string]any{
+			settledRenameID: map[string]string{
+				"message": staleEpochMessage,
+				"epoch":   epochStr,
+			},
+		}
 	}
 	_ = sse.MarshalAndPatchSignals(patch)
 }
 
-func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID, staleDeleteID string) {
+func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request, settledRenameID, staleDeleteID string, expectedEpoch *uint64) {
 	sse := h.newOneShotSSE(w, r)
 	if sse == nil {
 		return
@@ -1489,12 +1498,21 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
 	}
 	if settledRenameID != "" {
+		epochStr := ""
+		if expectedEpoch != nil {
+			epochStr = strconv.FormatUint(*expectedEpoch, 10)
+		}
 		patch["_renameAcked"] = map[string]bool{settledRenameID: true}
 		// Settlement alone must not look like a successful save: the
 		// per-item error keeps the editor and its draft open for
 		// correction (the client only closes/discards on an ack
 		// without an error), while settlement still releases the lock.
-		patch["_renameErrors"] = map[string]string{settledRenameID: "That item was already deleted or no longer exists."}
+		patch["_renameErrors"] = map[string]any{
+			settledRenameID: map[string]string{
+				"message": "That item was already deleted or no longer exists.",
+				"epoch":   epochStr,
+			},
+		}
 	}
 	_ = sse.MarshalAndPatchSignals(patch)
 }
@@ -1572,7 +1590,12 @@ func (h *Handlers) respondRenameValidationError(
 		_ = sse.MarshalAndPatchSignals(map[string]any{
 			// Errors are keyed by item: this patch neither switches the
 			// active editor nor disturbs another item's stored error.
-			"_renameErrors": map[string]string{itemID: msg},
+			"_renameErrors": map[string]any{
+				itemID: map[string]string{
+					"message": msg,
+					"epoch":   strconv.FormatUint(decisionEpoch, 10),
+				},
+			},
 			"_renameAcked":  map[string]string{itemID: strconv.FormatUint(decisionEpoch, 10)},
 		})
 		return
@@ -1581,7 +1604,7 @@ func (h *Handlers) respondRenameValidationError(
 	rebuildGenBefore := h.service.rebuildGeneration()
 	epochBefore := h.service.streamEpoch.Load()
 	if decisionEpoch != epochBefore {
-		h.respondStaleEpochError(w, r, false, itemID, "")
+		h.respondStaleEpochError(w, r, false, itemID, "", &decisionEpoch)
 		return
 	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {

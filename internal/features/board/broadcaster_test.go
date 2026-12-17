@@ -834,4 +834,33 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	if got := b2.Replayed(); got != 2 {
 		t.Fatalf("Replayed on NewBroadcaster(10) after pre-seed + Publish(11) + Seed(11) + RecordDelivery(11) = %d, want 2", got)
 	}
+
+	// Seed followed by ordered live Publish + Seed(11) + RecordDelivery(11) also deduplicates.
+	b3 := board.NewBroadcaster(0)
+	defer b3.Close()
+	b3.Seed(10)
+	b3.Publish(11)
+	b3.Seed(11)
+	b3.RecordDelivery(11)
+	if got := b3.Replayed(); got != 1 {
+		t.Fatalf("Replayed after Seed(10) + Publish(11) + Seed(11) + RecordDelivery(11) = %d, want 1", got)
+	}
+
+	// When Seed jumps ahead of live-applied progress, pre-seed redeliveries in the gap still count once.
+	b3.Seed(15)
+	b3.RecordDelivery(13)
+	b3.RecordDelivery(13)
+	if got := b3.Replayed(); got != 2 {
+		t.Fatalf("Replayed after Seed(15) gap + repeated RecordDelivery(13) = %d, want 2", got)
+	}
+
+	// BeginReplay -> Publish -> EndReplay deduplicates replay sequences without counting them twice.
+	b3.BeginReplay()
+	b3.Publish(1)
+	b3.Publish(2)
+	b3.EndReplay()
+	b3.RecordDelivery(2)
+	if got := b3.Replayed(); got != 2 {
+		t.Fatalf("Replayed after BeginReplay + Publish(1,2) + EndReplay + RecordDelivery(2) = %d, want 2", got)
+	}
 }

@@ -252,9 +252,9 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Mark startup attempted before preflight so an initial Start that fails
-	// preflight keeps unverified reads closed, while an already-verified
-	// incumbent (verifiedComplete == true) stays readable.
+	// Mark startup attempted before preflight so an unverified service
+	// that fails history/provisioning preflight keeps reads closed, while
+	// an already-verified incumbent (verifiedComplete == true) stays readable.
 	s.startAttempted.Store(true)
 
 	// Preflight JetStream provisioning before draining an incumbent reactor
@@ -277,6 +277,21 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if needsFullHistory {
 		if err := s.verifyReplayHistory(ctx); err != nil {
 			return err
+		}
+	} else if histErr := s.verifyReplayHistory(ctx); histErr != nil {
+		covered, covErr := s.unappliedEventsCovered(ctx)
+		if covErr != nil {
+			return covErr
+		}
+		if !covered {
+			return histErr
+		}
+		recoverable, recErr := s.liveRowsRecoverable(ctx)
+		if recErr != nil {
+			return recErr
+		}
+		if !recoverable {
+			return histErr
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -479,6 +494,11 @@ func (s *Service) Replay(ctx context.Context) error {
 			}
 		}
 	}
+
+	// Mark startup attempted before preflight so an unverified service
+	// that fails history/provisioning preflight keeps reads closed, while
+	// an already-verified incumbent (verifiedComplete == true) stays readable.
+	s.startAttempted.Store(true)
 
 	// Preflight JetStream provisioning before draining an incumbent reactor
 	// so a transient provisioning failure leaves the running projector and
@@ -2074,6 +2094,77 @@ func (s *Service) canRetainCheckpoint(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+func (s *Service) unappliedEventsCovered(ctx context.Context) (bool, error) {
+	checkpoint, err := s.readCheckpoint(ctx)
+	if err != nil {
+		return false, err
+	}
+	if s.streamJS == nil {
+		return false, errStreamIdentityUnconfigured
+	}
+	stream, err := s.streamJS.Stream(ctx, s.streamName)
+	if err != nil {
+		return false, fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		return false, fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+	}
+	if info.State.LastSeq <= checkpoint {
+		return true, nil
+	}
+	if info.State.Msgs == 0 || info.State.FirstSeq > checkpoint+1 {
+		return false, nil
+	}
+	if info.State.Msgs == info.State.LastSeq-info.State.FirstSeq+1 {
+		return true, nil
+	}
+	for seq := checkpoint + 1; seq <= info.State.LastSeq; seq++ {
+		if _, err := stream.GetMsg(ctx, seq); err != nil {
+			if errors.Is(err, jetstream.ErrMsgNotFound) {
+				return false, nil
+			}
+			return false, fmt.Errorf("inspect stream %q seq %d: %w", s.streamName, seq, err)
+		}
+	}
+	return true, nil
+}
+
+func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
+	if s.db == nil || s.es == nil {
+		return false, nil
+	}
+	var ids []string
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		stmt := tx.Prep(`SELECT id FROM items`)
+		defer func() { _ = stmt.Finalize() }()
+		for {
+			hasRow, stepErr := stmt.Step()
+			if stepErr != nil {
+				return stepErr
+			}
+			if !hasRow {
+				break
+			}
+			ids = append(ids, stmt.ColumnText(0))
+		}
+		return nil
+	})
+	if err != nil {
+		return false, fmt.Errorf("read live item IDs: %w", err)
+	}
+	for _, id := range ids {
+		model := &ItemAggregate{}
+		if _, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(id))); err != nil {
+			return false, fmt.Errorf("verify command history for item %q: %w", id, err)
+		}
+		if !model.Exists || model.Deleted {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {
 		return errStreamIdentityUnconfigured
@@ -2320,8 +2411,20 @@ func (s *Service) adoptReplayMarkerGen(ctx context.Context, expected, gen uint64
 
 // clearReplayIncompleteGen deletes the marker only if it still carries
 // gen: a stale completion worker from a previous lifecycle must not
-// delete a newer lifecycle's marker.
+// delete a newer lifecycle's marker. When a rebuild marker is active and
+// streamJS is configured, verify stream history is still intact before
+// clearing the marker so mid-rebuild retention eviction cannot mark a
+// partial rebuild complete.
 func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) error {
+	if s.streamJS != nil {
+		if incomplete, err := s.replayIncomplete(ctx); err != nil {
+			return err
+		} else if incomplete {
+			if err := s.verifyReplayHistory(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
 			return err
@@ -2336,6 +2439,15 @@ func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) erro
 }
 
 func (s *Service) clearReplayIncomplete(ctx context.Context) error {
+	if s.streamJS != nil {
+		if incomplete, err := s.replayIncomplete(ctx); err != nil {
+			return err
+		} else if incomplete {
+			if err := s.verifyReplayHistory(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
 			return err
