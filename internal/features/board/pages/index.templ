@@ -240,7 +240,7 @@ templ Index(props IndexProps) {
 									if !props.HasSavedActor {
 										<span class="ui-end-text">Recorded as the event actor on JetStream events; without Datastar, item actions use a generated actor until Append Item saves a name.</span>
 									} else {
-										<span class="ui-end-text">Recorded as the event actor on JetStream events; without Datastar, item actions use the saved actor ({ props.Actor }) until Append Item submits a new name.</span>
+										<span class="ui-end-text">Recorded as the event actor on JetStream events; without Datastar, item actions use your saved actor preference.</span>
 									}
 								</div>
 							}
