@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -618,45 +619,56 @@ func TestServiceCloseStopsAndJoinsReplayRetry(t *testing.T) {
 
 type fakeReactor struct {
 	created time.Time
+	infoErr error
 }
 
 func (f *fakeReactor) Bind(_ context.Context, _ rita.ReactorHandler) error { return nil }
 func (f *fakeReactor) Unbind(_ context.Context) error                      { return nil }
 func (f *fakeReactor) Name() string                                        { return "fake" }
 func (f *fakeReactor) Info(_ context.Context) (*rita.ReactorInfo, error) {
+	if f.infoErr != nil {
+		return nil, f.infoErr
+	}
 	return &rita.ReactorInfo{Created: f.created}, nil
 }
 
-func TestReadyLatchesProjectorFailedOnConsumerReplacement(t *testing.T) {
+func TestReadyLatchesProjectorFailedUntilVerifiedRebind(t *testing.T) {
 	t.Parallel()
 
-	svc := NewService(nil, nil, nil)
+	svc := NewService(nil, nil, slog.New(slog.DiscardHandler))
 	svc.ready.Store(true)
 	expected := time.Unix(1_700_000_000, 0)
 	svc.streamCreatedNS.Store(expected.UnixNano())
-	fake := &fakeReactor{created: expected.Add(time.Hour)}
+	fake := &fakeReactor{created: expected, infoErr: errors.New("consumer unavailable")}
 	var reactor rita.Reactor = fake
 	svc.activeReactor.Store(&reactor)
 
 	if rebuilding, _ := svc.rebuildState(); rebuilding {
-		t.Fatal("precondition: read gate should be open before Ready detects replacement")
+		t.Fatal("precondition: read gate should be open before Ready detects consumer loss")
 	}
 	if err := svc.Ready(context.Background()); err == nil {
-		t.Fatal("Ready with replaced consumer succeeded, want error")
+		t.Fatal("Ready with unavailable consumer succeeded, want error")
 	}
 	if rebuilding, _ := svc.rebuildState(); !rebuilding {
-		t.Fatal("read gate should close after Ready detects consumer replacement")
+		t.Fatal("read gate should close after Ready detects consumer loss")
 	}
 
-	fake.created = expected
-	if rebuilding, _ := svc.rebuildState(); !rebuilding {
-		t.Fatal("precondition: read gate should still be closed before matching Ready")
-	}
-	// Ready reaches the DB check after the identity match (nil db here),
-	// but the matching identity must clear the latch.
+	// A later successful Info on the same handle is not proof that the
+	// consumer was recreated and rebound; the failure remains latched.
+	fake.infoErr = nil
 	_ = svc.Ready(context.Background())
+	if rebuilding, _ := svc.rebuildState(); !rebuilding {
+		t.Fatal("read gate reopened from Ready alone; want verified rebind to clear failure")
+	}
+
+	// Mirror the verified-bind publication path, which is the only path
+	// that clears projectorFailed after a replacement consumer passes its
+	// post-bind identity check.
+	svc.bindMu.Lock()
+	svc.projectorFailed.Store(false)
+	svc.bindMu.Unlock()
 	if rebuilding, _ := svc.rebuildState(); rebuilding {
-		t.Fatal("read gate should reopen after Ready sees the expected identity")
+		t.Fatal("read gate remained closed after verified-bind failure clear")
 	}
 }
 

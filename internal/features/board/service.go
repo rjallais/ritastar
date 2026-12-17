@@ -681,24 +681,35 @@ func (s *Service) Ready(ctx context.Context) error {
 	s.bindMu.Lock()
 	rPtr := s.activeReactor.Load()
 	expected := s.streamCreatedNS.Load()
-	s.bindMu.Unlock()
 	if rPtr == nil || *rPtr == nil {
+		s.projectorFailed.Store(true)
+		s.bindMu.Unlock()
 		return errors.New("board projector reactor is not bound")
 	}
+	if s.projectorFailed.Load() {
+		s.bindMu.Unlock()
+		return errors.New("board projector is unavailable pending a verified rebind")
+	}
+	s.bindMu.Unlock()
+
 	info, err := (*rPtr).Info(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			s.bindMu.Lock()
+			if s.activeReactor.Load() == rPtr && s.streamCreatedNS.Load() == expected {
+				s.projectorFailed.Store(true)
+			}
+			s.bindMu.Unlock()
+		}
 		return fmt.Errorf("board projector reactor info: %w", err)
 	}
-	if expected != 0 && info != nil {
+	if info != nil {
 		s.bindMu.Lock()
 		current := s.activeReactor.Load() == rPtr && s.streamCreatedNS.Load() == expected
-		if current && info.Created.UnixNano() != expected {
+		if current && expected != 0 && info.Created.UnixNano() != expected {
 			s.projectorFailed.Store(true)
 			s.bindMu.Unlock()
 			return errors.New("board projector reactor consumer was replaced")
-		}
-		if current {
-			s.projectorFailed.Store(false)
 		}
 		s.bindMu.Unlock()
 	}
