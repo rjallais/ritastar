@@ -746,17 +746,20 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 // CreateItem validates and records a new item through Rita, returning its
 // generated ID and whether the SQLite projection caught up within the bounded wait.
 func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, bool, error) {
-	id, synced, _, err := s.CreateItemWithID(ctx, "", title, actor)
+	id, synced, _, err := s.CreateItemWithID(ctx, "", title, actor, false)
 	return id, synced, err
 }
 
 // CreateItemWithID is like CreateItem, but uses clientID when it is a valid
 // item ID so retrying an unconfirmed submission returns the original item
-// instead of appending a duplicate. The third result reports whether this
-// call newly appended the item (false for an idempotent acknowledgment of
-// an existing item), so callers can avoid side effects such as saving the
+// instead of appending a duplicate. actorExplicit indicates whether the
+// actor was explicitly part of the submitted command: for an idempotent
+// retry, an implicit current preference reuses the original event actor,
+// while an explicit actor change conflicts. The third result reports
+// whether this call newly appended the item (false for an idempotent
+// acknowledgment), so callers can avoid side effects such as saving the
 // actor preference on a retry.
-func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string) (string, bool, bool, error) {
+func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string, actorExplicit bool) (string, bool, bool, error) {
 	id := uuid.New().String()
 	idempotent := false
 	if clientID != "" {
@@ -786,7 +789,8 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 			if _, loadErr := s.es.Evolve(ctx, rita.NewModel(agg), rita.WithFilters(EntityID(id))); loadErr != nil {
 				return "", false, false, fmt.Errorf("verify duplicate create %s: %w", id, loadErr)
 			}
-			if !agg.Deleted && agg.CreatedTitle == normTitle && agg.CreatedBy == normActor {
+			actorMatches := !actorExplicit || agg.CreatedBy == normActor
+			if !agg.Deleted && agg.CreatedTitle == normTitle && actorMatches {
 				waitSeq := cmp.Or(agg.CreatedSeq, seq)
 				return id, s.waitSynced(ctx, waitSeq, dupEpoch), false, nil
 			}

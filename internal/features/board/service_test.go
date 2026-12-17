@@ -85,6 +85,23 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 		}
 	}
 
+	// An idempotent retry with the same submission identity reuses the
+	// original actor when the actor was resolved from mutable preference,
+	// but an explicit actor/title change under that identity still conflicts.
+	const retryID = "client-retry-1"
+	if _, _, appended, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "alice", true); err != nil || !appended {
+		t.Fatalf("initial client-ID append = (appended=%t, err=%v), want (true, nil)", appended, err)
+	}
+	if id, _, appended, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", false); err != nil || appended || id != retryID {
+		t.Fatalf("retry with changed implicit preference = (%q, appended=%t, err=%v), want original id, false, nil", id, appended, err)
+	}
+	if _, _, _, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", true); !errors.Is(err, ErrItemAlreadyExists) {
+		t.Fatalf("retry with explicit actor change err = %v, want ErrItemAlreadyExists", err)
+	}
+	if _, _, _, err := svc.CreateItemWithID(ctx, retryID, "Changed title", "alice", false); !errors.Is(err, ErrItemAlreadyExists) {
+		t.Fatalf("retry with changed title err = %v, want ErrItemAlreadyExists", err)
+	}
+
 	// Deterministically gate reactor projection until Replay returns its catch-up timeout.
 	releaseProjection := make(chan struct{})
 	var releaseOnce sync.Once
@@ -116,12 +133,12 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap, snapErr := svc.Snapshot(ctx)
-		if snapErr == nil && len(snap.Items) == totalItems && svc.Ready(ctx) == nil {
+		if snapErr == nil && len(snap.Items) == totalItems+1 && svc.Ready(ctx) == nil {
 			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("expected late catch-up to restore readiness and %d items (readyErr=%v, snapErr=%v, items=%d)",
-				totalItems, svc.Ready(ctx), snapErr, len(snap.Items))
+				totalItems+1, svc.Ready(ctx), snapErr, len(snap.Items))
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
