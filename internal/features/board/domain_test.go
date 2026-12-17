@@ -2,8 +2,10 @@ package board
 
 import (
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/synadia-labs/rita"
 )
@@ -265,4 +267,236 @@ func TestNormalizeTitleReplacesEmbeddedNUL(t *testing.T) {
 	if err != nil || ordinary != "Ordinary title" {
 		t.Fatalf("NormalizeTitle(ordinary) = (%q, %v), want (%q, nil)", ordinary, err, "Ordinary title")
 	}
+}
+
+// TestIsValidItemIDCharsetBoundariesByClass probes the characters immediately
+// adjacent to each allowed range ('0'-'9', 'A'-'Z', 'a'-'z', '-', '_').
+// The existing TestIsValidItemID covers separators/controls/non-ASCII; these
+// neighbours catch range-comparison slips (e.g. '0' <= c && c < '9').
+func TestIsValidItemIDCharsetBoundariesByClass(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{"0", "9", "A", "Z", "a", "z", "-", "_"} {
+		if !IsValidItemID(valid) {
+			t.Fatalf("class=charset-boundary-valid: expected %q to be valid", valid)
+		}
+	}
+	// '/'=0x2F below '0'; ':'=0x3A above '9'; '@'=0x40 below 'A';
+	// '`'=0x60 below 'a'; '{'=0x7B above 'z'; DEL=0x7F above all ranges.
+	for _, invalid := range []string{"a/b", "a:b", "a@b", "a`b", "a{b", "a\x7fb"} {
+		if IsValidItemID(invalid) {
+			t.Fatalf("class=charset-boundary-invalid: expected %q to be invalid", invalid)
+		}
+	}
+}
+
+// TestNormalizeTitleBoundariesByClass pins the title partitions: length is
+// bounded in runes (MaxTitleRunes), so the exact-max class must hold for
+// multibyte input whose byte length exceeds the limit.
+func TestNormalizeTitleBoundariesByClass(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr error
+	}{
+		{name: "class=valid-exact-max-runes-ascii", raw: strings.Repeat("a", MaxTitleRunes), want: strings.Repeat("a", MaxTitleRunes)},
+		{name: "class=valid-exact-max-runes-multibyte", raw: strings.Repeat("é", MaxTitleRunes), want: strings.Repeat("é", MaxTitleRunes)},
+		{name: "class=invalid-above-max-runes", raw: strings.Repeat("a", MaxTitleRunes+1), wantErr: ErrTitleTooLong},
+		{name: "class=invalid-above-max-runes-multibyte", raw: strings.Repeat("é", MaxTitleRunes+1), wantErr: ErrTitleTooLong},
+		{name: "class=invalid-empty", raw: "", wantErr: ErrTitleEmpty},
+		{name: "class=invalid-whitespace-only", raw: "   ", wantErr: ErrTitleEmpty},
+		{name: "class=valid-surrounding-whitespace-trimmed", raw: "  Build ritastar  ", want: "Build ritastar"},
+		{name: "class=valid-newline-replaced-with-space", raw: "a\nb", want: "a b"},
+		{name: "class=valid-invalid-utf8-sanitised", raw: "\xff", want: "\uFFFD"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := NormalizeTitle(tc.raw)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("NormalizeTitle(%q) = (%q, %v), want %v", tc.raw, got, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil || got != tc.want {
+				t.Fatalf("NormalizeTitle(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+			}
+		})
+	}
+}
+
+// TestItemAggregateTitleLengthBoundary adds the exact-maximum side of the
+// title boundary at the Decide layer (the lifecycle test covers only +1).
+func TestItemAggregateTitleLengthBoundary(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	atMax := &ItemAggregate{ID: "item-1"}
+	if _, err := atMax.Decide(ctx, &rita.Command{Data: &CmdCreateItem{Title: strings.Repeat("é", MaxTitleRunes), Actor: "alice"}}); err != nil {
+		t.Fatalf("class=valid-exact-max-runes: Decide err = %v, want nil", err)
+	}
+
+	aboveMax := &ItemAggregate{ID: "item-1"}
+	if _, err := aboveMax.Decide(ctx, &rita.Command{Data: &CmdCreateItem{Title: strings.Repeat("é", MaxTitleRunes+1), Actor: "alice"}}); !errors.Is(err, ErrTitleTooLong) {
+		t.Fatalf("class=invalid-above-max-runes: Decide err = %v, want ErrTitleTooLong", err)
+	}
+}
+
+// TestNormalizeActorByClass covers the actor sanitiser: blank falls back to
+// "anonymous", and over-long input is truncated to 32 runes (then re-trimmed).
+func TestNormalizeActorByClass(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "class=empty-falls-back-to-anonymous", raw: "", want: "anonymous"},
+		{name: "class=whitespace-falls-back-to-anonymous", raw: "   ", want: "anonymous"},
+		{name: "class=valid-trimmed", raw: "  alice  ", want: "alice"},
+		{name: "class=valid-exact-32-runes", raw: strings.Repeat("é", 32), want: strings.Repeat("é", 32)},
+		{name: "class=truncated-above-32-runes", raw: strings.Repeat("é", 33), want: strings.Repeat("é", 32)},
+		{name: "class=truncation-retrims-trailing-space", raw: strings.Repeat("a", 31) + " xyz", want: strings.Repeat("a", 31)},
+		{name: "class=embedded-nul-sanitised", raw: "a\x00b", want: "a\uFFFDb"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := NormalizeActor(tc.raw); got != tc.want {
+				t.Fatalf("NormalizeActor(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestParseEntityIDByClass covers the "item.<id>" entity partition,
+// delegating ID validity to IsValidItemID.
+func TestParseEntityIDByClass(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		entity string
+		wantID string
+		wantOK bool
+	}{
+		{name: "class=valid-item-entity", entity: "item.item-1", wantID: "item-1", wantOK: true},
+		{name: "class=valid-charset-boundary-id", entity: "item.ABC_123-x", wantID: "ABC_123-x", wantOK: true},
+		{name: "class=invalid-empty", entity: "", wantOK: false},
+		{name: "class=invalid-missing-prefix", entity: "item-1", wantOK: false},
+		{name: "class=invalid-wrong-prefix", entity: "user.item-1", wantOK: false},
+		{name: "class=invalid-prefix-only", entity: "item.", wantOK: false},
+		{name: "class=invalid-extra-token", entity: "item.a.b", wantOK: false},
+		{name: "class=invalid-id-charset", entity: "item.a b", wantOK: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := ParseEntityID(tc.entity)
+			if got != tc.wantID || ok != tc.wantOK {
+				t.Fatalf("ParseEntityID(%q) = (%q, %v), want (%q, %v)", tc.entity, got, ok, tc.wantID, tc.wantOK)
+			}
+		})
+	}
+}
+
+// FuzzNormalizeTitle (Phase 2): a successful normalisation must satisfy
+// the documented title invariants — trimmed, valid UTF-8, at most
+// MaxTitleRunes runes, no NUL/CR/LF surviving — and failure must be one
+// of the two documented errors with an empty result.
+func FuzzNormalizeTitle(f *testing.F) {
+	f.Add("Build ritastar")
+	f.Add("")
+	f.Add("   ")
+	f.Add(strings.Repeat("a", MaxTitleRunes))
+	f.Add(strings.Repeat("a", MaxTitleRunes+1))
+	f.Add("a\x00b\r\nc")
+	f.Add("\xff\xfe")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		got, err := NormalizeTitle(raw)
+		got2, err2 := NormalizeTitle(raw)
+		if got != got2 || (err == nil) != (err2 == nil) {
+			t.Fatalf("NormalizeTitle(%q) nondeterministic: (%q, %v) then (%q, %v)", raw, got, err, got2, err2)
+		}
+		if err != nil {
+			if got != "" {
+				t.Fatalf("NormalizeTitle(%q) = (%q, %v), want empty result on error", raw, got, err)
+			}
+			if !errors.Is(err, ErrTitleEmpty) && !errors.Is(err, ErrTitleTooLong) {
+				t.Fatalf("NormalizeTitle(%q) err = %v, want ErrTitleEmpty or ErrTitleTooLong", raw, err)
+			}
+			return
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("NormalizeTitle(%q) = %q, want valid UTF-8", raw, got)
+		}
+		if strings.TrimSpace(got) != got {
+			t.Fatalf("NormalizeTitle(%q) = %q, want trimmed output", raw, got)
+		}
+		if n := utf8.RuneCountInString(got); n == 0 || n > MaxTitleRunes {
+			t.Fatalf("NormalizeTitle(%q) = %q (%d runes), want 1..%d runes", raw, got, n, MaxTitleRunes)
+		}
+		if strings.ContainsAny(got, "\x00\r\n") {
+			t.Fatalf("NormalizeTitle(%q) = %q, want NUL/CR/LF sanitised away", raw, got)
+		}
+	})
+}
+
+// FuzzIsValidItemID (Phase 2): validity must match the documented token
+// charset exactly. The oracle is an independently written regexp for
+// the spec in IsValidItemID's contract, not a second byte loop.
+func FuzzIsValidItemID(f *testing.F) {
+	f.Add("item-1")
+	f.Add("550e8400-e29b-41d4-a716-446655440000")
+	f.Add("")
+	f.Add("a.b")
+	f.Add("café")
+	f.Add("\xff\xfe")
+
+	oracle := regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+	f.Fuzz(func(t *testing.T, id string) {
+		if got, want := IsValidItemID(id), oracle.MatchString(id); got != want {
+			t.Fatalf("IsValidItemID(%q) = %v, want %v per charset ^[A-Za-z0-9_-]+$", id, got, want)
+		}
+	})
+}
+
+// FuzzNormalizeActor (Phase 2): the actor fallback must always produce a
+// usable display name — non-empty, trimmed, valid UTF-8, at most 32
+// runes, with NUL/CR/LF sanitised away.
+func FuzzNormalizeActor(f *testing.F) {
+	f.Add("alice")
+	f.Add("")
+	f.Add("   ")
+	f.Add(strings.Repeat("é", 40))
+	f.Add("a\x00b")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		got := NormalizeActor(raw)
+		if got == "" {
+			t.Fatalf("NormalizeActor(%q) = empty, want non-empty fallback", raw)
+		}
+		if !utf8.ValidString(got) {
+			t.Fatalf("NormalizeActor(%q) = %q, want valid UTF-8", raw, got)
+		}
+		if strings.TrimSpace(got) != got {
+			t.Fatalf("NormalizeActor(%q) = %q, want trimmed output", raw, got)
+		}
+		if n := utf8.RuneCountInString(got); n > 32 {
+			t.Fatalf("NormalizeActor(%q) = %q (%d runes), want at most 32 runes", raw, got, n)
+		}
+		if strings.ContainsAny(got, "\x00\r\n") {
+			t.Fatalf("NormalizeActor(%q) = %q, want NUL/CR/LF sanitised away", raw, got)
+		}
+		if again := NormalizeActor(raw); again != got {
+			t.Fatalf("NormalizeActor(%q) nondeterministic: %q then %q", raw, got, again)
+		}
+	})
 }

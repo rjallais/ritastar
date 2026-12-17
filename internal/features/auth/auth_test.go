@@ -642,53 +642,62 @@ func TestRegisterRenewTokenFailureOffersSignIn(t *testing.T) {
 	}
 }
 
-func TestRequirePolicy(t *testing.T) {
+// TestRequirePolicyDecisionTable is the decision table for RequirePolicy.
+// Rules, in evaluation order: authentication is decided first (guest HTML
+// -> 303 /login, guest otherwise -> 401), then authorisation (nil policy or
+// predicate false -> 403, predicate true -> next handler). See
+// docs/TEST_DESIGN.md.
+func TestRequirePolicyDecisionTable(t *testing.T) {
 	t.Parallel()
 
 	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	domainPolicy := func(u *auth.User) bool { return strings.HasSuffix(u.Email, "@corp.example") }
 
-	domainPolicy := auth.RequirePolicy(func(u *auth.User) bool {
-		return strings.HasSuffix(u.Email, "@corp.example")
-	})(okHandler)
+	member := func(email string) *auth.User { return &auth.User{Email: email, Role: auth.RoleMember} }
 
-	// Guest HTML request redirects to /login; API request returns 401.
-	guestHTML := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/reports", nil)
-	guestHTML.Header.Set("Accept", "text/html")
-	guestHTMLRec := httptest.NewRecorder()
-	domainPolicy.ServeHTTP(guestHTMLRec, guestHTML)
-	if guestHTMLRec.Code != http.StatusSeeOther || guestHTMLRec.Header().Get("Location") != "/login?next=%2Freports" {
-		t.Fatalf("guest HTML RequirePolicy = %d (%q), want 303 to /login?next=%%2Freports", guestHTMLRec.Code, guestHTMLRec.Header().Get("Location"))
+	tests := []struct {
+		name         string
+		user         *auth.User // nil = guest (no authenticated user in context)
+		nilPolicy    bool
+		accept       string
+		wantStatus   int
+		wantLocation string // asserted only when non-empty (303 rows)
+	}{
+		{name: "rule=guest-html-redirects-to-login", accept: "text/html", wantStatus: http.StatusSeeOther, wantLocation: "/login?next=%2Freports"},
+		{name: "rule=guest-api-is-401", accept: "application/json", wantStatus: http.StatusUnauthorized},
+		{name: "rule=guest-nil-policy-authentication-first", nilPolicy: true, accept: "text/html", wantStatus: http.StatusSeeOther, wantLocation: "/login?next=%2Freports"},
+		{name: "rule=signed-in-predicate-fail-403", user: member("user@gmail.com"), accept: "text/html", wantStatus: http.StatusForbidden},
+		{name: "rule=signed-in-nil-policy-403", user: member("user@gmail.com"), nilPolicy: true, accept: "text/html", wantStatus: http.StatusForbidden},
+		{name: "rule=signed-in-predicate-pass-200", user: member("ops@corp.example"), accept: "text/html", wantStatus: http.StatusOK},
 	}
 
-	guestAPI := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/reports", nil)
-	guestAPIRec := httptest.NewRecorder()
-	domainPolicy.ServeHTTP(guestAPIRec, guestAPI)
-	if guestAPIRec.Code != http.StatusUnauthorized {
-		t.Fatalf("guest API RequirePolicy = %d, want 401", guestAPIRec.Code)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 
-	// Signed-in user failing predicate or nil policy receives 403.
-	deniedReq := httptest.NewRequestWithContext(auth.WithUser(t.Context(), &auth.User{Email: "user@gmail.com", Role: auth.RoleMember}), http.MethodGet, "/reports", nil)
-	deniedRec := httptest.NewRecorder()
-	domainPolicy.ServeHTTP(deniedRec, deniedReq)
-	if deniedRec.Code != http.StatusForbidden {
-		t.Fatalf("denied user RequirePolicy = %d, want 403", deniedRec.Code)
-	}
+			ctx := t.Context()
+			if tc.user != nil {
+				ctx = auth.WithUser(ctx, tc.user)
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/reports", nil)
+			req.Header.Set("Accept", tc.accept)
 
-	nilPolicyRec := httptest.NewRecorder()
-	auth.RequirePolicy(nil)(okHandler).ServeHTTP(nilPolicyRec, deniedReq)
-	if nilPolicyRec.Code != http.StatusForbidden {
-		t.Fatalf("nil policy RequirePolicy = %d, want 403", nilPolicyRec.Code)
-	}
+			handler := auth.RequirePolicy(domainPolicy)(okHandler)
+			if tc.nilPolicy {
+				handler = auth.RequirePolicy(nil)(okHandler)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
 
-	// Matching predicate succeeds.
-	allowedReq := httptest.NewRequestWithContext(auth.WithUser(t.Context(), &auth.User{Email: "ops@corp.example", Role: auth.RoleMember}), http.MethodGet, "/reports", nil)
-	allowedRec := httptest.NewRecorder()
-	domainPolicy.ServeHTTP(allowedRec, allowedReq)
-	if allowedRec.Code != http.StatusOK {
-		t.Fatalf("allowed user RequirePolicy = %d, want 200", allowedRec.Code)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("RequirePolicy status = %d, want %d", rec.Code, tc.wantStatus)
+			}
+			if tc.wantLocation != "" && rec.Header().Get("Location") != tc.wantLocation {
+				t.Fatalf("RequirePolicy Location = %q, want %q", rec.Header().Get("Location"), tc.wantLocation)
+			}
+		})
 	}
 }
 
@@ -727,4 +736,112 @@ func TestEnsureAdminRejectsExistingMember(t *testing.T) {
 	if err != nil || created {
 		t.Fatalf("EnsureAdmin(repeat ops) = (created=%v, err=%v), want (false, nil)", created, err)
 	}
+}
+
+// TestCredentialValidationBoundariesByClass pins the equivalence classes and
+// boundary triples for the exported credential normalisers. Password length
+// is a pair of boundaries measured in different units: at least
+// MinPasswordRunes runes AND at most MaxPasswordBytes bytes (é = 1 rune,
+// 2 bytes, so the two bounds are independently testable). Display-name and
+// email bounds are likewise exact: 32 runes / 254 bytes. These helpers were
+// previously probed only indirectly through Register; see docs/TEST_DESIGN.md.
+func TestCredentialValidationBoundariesByClass(t *testing.T) {
+	t.Parallel()
+
+	t.Run("email", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			raw     string
+			want    string
+			wantErr bool
+		}{
+			{name: "class=valid-canonical", raw: "alice@example.com", want: "alice@example.com"},
+			{name: "class=valid-normalised-trim-and-lowercase", raw: " Alice@Example.COM ", want: "alice@example.com"},
+			{name: "class=valid-exact-max-bytes-254", raw: strings.Repeat("a", 242) + "@example.com", want: strings.Repeat("a", 242) + "@example.com"},
+			{name: "class=invalid-empty", raw: "", wantErr: true},
+			{name: "class=invalid-whitespace-only", raw: "   ", wantErr: true},
+			{name: "class=invalid-missing-at-sign", raw: "alice.example.com", wantErr: true},
+			{name: "class=invalid-domain-without-dot", raw: "alice@localhost", wantErr: true},
+			{name: "class=invalid-domain-leading-dot", raw: "alice@.example.com", wantErr: true},
+			{name: "class=invalid-domain-trailing-dot", raw: "alice@example.com.", wantErr: true},
+			{name: "class=invalid-display-name-form", raw: "Alice <alice@example.com>", wantErr: true},
+			{name: "class=invalid-above-max-bytes-255", raw: strings.Repeat("a", 243) + "@example.com", wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got, err := auth.NormalizeEmail(tc.raw)
+				if tc.wantErr {
+					if !errors.Is(err, auth.ErrInvalidEmail) {
+						t.Fatalf("NormalizeEmail(%q) = (%q, %v), want ErrInvalidEmail", tc.raw, got, err)
+					}
+					return
+				}
+				if err != nil || got != tc.want {
+					t.Fatalf("NormalizeEmail(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("display-name", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			raw     string
+			want    string
+			wantErr bool
+		}{
+			{name: "class=valid-single-rune-minimum", raw: "A", want: "A"},
+			{name: "class=valid-exact-max-runes-multibyte", raw: strings.Repeat("é", auth.MaxDisplayNameRunes), want: strings.Repeat("é", auth.MaxDisplayNameRunes)},
+			{name: "class=valid-trimmed", raw: "  Alice  ", want: "Alice"},
+			{name: "class=invalid-blank", raw: "   ", wantErr: true},
+			{name: "class=invalid-above-max-runes-multibyte", raw: strings.Repeat("é", auth.MaxDisplayNameRunes+1), wantErr: true},
+			{name: "class=invalid-embedded-newline", raw: "Al\nice", wantErr: true},
+			{name: "class=invalid-embedded-nul", raw: "Al\x00ice", wantErr: true},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				got, err := auth.NormalizeDisplayName(tc.raw)
+				if tc.wantErr {
+					if !errors.Is(err, auth.ErrInvalidDisplayName) {
+						t.Fatalf("NormalizeDisplayName(%q) = (%q, %v), want ErrInvalidDisplayName", tc.raw, got, err)
+					}
+					return
+				}
+				if err != nil || got != tc.want {
+					t.Fatalf("NormalizeDisplayName(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("password", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			raw     string
+			wantErr error // nil = valid
+		}{
+			{name: "class=invalid-empty", raw: "", wantErr: auth.ErrPasswordTooShort},
+			{name: "class=invalid-below-min-runes-multibyte-7", raw: strings.Repeat("é", auth.MinPasswordRunes-1), wantErr: auth.ErrPasswordTooShort},
+			{name: "class=valid-exact-min-runes-multibyte-8", raw: strings.Repeat("é", auth.MinPasswordRunes)},
+			{name: "class=valid-exact-max-bytes-128-multibyte", raw: strings.Repeat("é", auth.MaxPasswordBytes/2)},
+			{name: "class=invalid-above-max-bytes-129", raw: strings.Repeat("é", auth.MaxPasswordBytes/2) + "a", wantErr: auth.ErrPasswordTooLong},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				err := auth.ValidatePassword(tc.raw)
+				if tc.wantErr == nil {
+					if err != nil {
+						t.Fatalf("ValidatePassword(%d bytes) = %v, want nil", len(tc.raw), err)
+					}
+					return
+				}
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ValidatePassword(%d bytes) = %v, want %v", len(tc.raw), err, tc.wantErr)
+				}
+			})
+		}
+	})
 }

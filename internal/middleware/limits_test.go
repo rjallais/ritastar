@@ -69,10 +69,15 @@ func TestTokenBucketBurstRefillAndSweep(t *testing.T) {
 func TestTokenBucketDisabledAndConcurrent(t *testing.T) {
 	t.Parallel()
 
+	// Disabled classes: rate <= 0 (at/below the boundary) and burst < 1
+	// (at/below the boundary); the enabled side of both boundaries follows.
 	for _, tc := range []struct{ rate, burst float64 }{{0, 10}, {-1, 10}, {10, 0}, {10, 0.5}} {
 		if b := newTokenBuckets(tc.rate, tc.burst); b != nil {
-			t.Fatalf("newTokenBuckets(%v, %v) != nil", tc.rate, tc.burst)
+			t.Fatalf("class=disabled: newTokenBuckets(%v, %v) != nil", tc.rate, tc.burst)
 		}
+	}
+	if b := newTokenBuckets(1, 1); b == nil {
+		t.Fatal("class=enabled-minimum: newTokenBuckets(1, 1) == nil, want enabled at burst=1")
 	}
 	var nilBucket *tokenBuckets
 	if ok, _ := nilBucket.allow("a", 0); !ok {
@@ -152,11 +157,33 @@ func TestClientIPAndHostParsing(t *testing.T) {
 		t.Fatalf("malformed XFF clientIP = %q, want fallback 10.0.0.7", got)
 	}
 
+	// Rate-limit key normalisation classes: IPv6 keys collapse to their
+	// /64 (so address rotation inside one subnet shares a bucket), and
+	// IPv4-mapped IPv6 unmaps to the plain IPv4 key.
+	req6 := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+	req6.RemoteAddr = "[2001:db8:1:2:3:4:5:6]:1234"
+	if got := strict.clientIP(req6); got != "2001:db8:1:2::/64" {
+		t.Fatalf("IPv6 clientIP = %q, want masked 2001:db8:1:2::/64", got)
+	}
+	reqMapped := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+	reqMapped.RemoteAddr = "[::ffff:1.2.3.4]:1234"
+	if got := strict.clientIP(reqMapped); got != "1.2.3.4" {
+		t.Fatalf("IPv4-mapped clientIP = %q, want unmapped 1.2.3.4", got)
+	}
+
+	// hostOf lexical classes: host:port (IPv4, bracketed IPv6, zoned IPv6,
+	// hostname), bare addresses (IPv4, IPv6, bracketed IPv6), padded input,
+	// and the unparseable/empty fallthrough (returned trimmed, as-is).
 	for _, tc := range []struct{ in, want string }{
 		{"1.2.3.4:5678", "1.2.3.4"},
 		{"[::1]:5678", "::1"},
 		{"[fe80::1%eth0]:80", "fe80::1%eth0"},
+		{"example.com:8080", "example.com"},
 		{"1.2.3.4", "1.2.3.4"},
+		{"::1", "::1"},
+		{"[::1]", "::1"},
+		{" 1.2.3.4:5678 ", "1.2.3.4"},
+		{"not-an-addr", "not-an-addr"},
 		{"", ""},
 	} {
 		if got := hostOf(tc.in); got != tc.want {
@@ -168,6 +195,10 @@ func TestClientIPAndHostParsing(t *testing.T) {
 func TestClassifyRoute(t *testing.T) {
 	t.Parallel()
 
+	// Equivalence classes are the RequestClass outcomes, crossed with the
+	// lexical classes that must not change them (HEAD≈GET, one trailing
+	// slash) and the catch-all exempt class (unknown route, wrong method
+	// for a known path, malformed item-mutation path). See docs/TEST_DESIGN.md.
 	tests := []struct {
 		method, path string
 		want         RequestClass
@@ -200,6 +231,13 @@ func TestClassifyRoute(t *testing.T) {
 		{http.MethodPost, "/board/items//toggle", ClassExempt},
 		{http.MethodPost, "/board/items/abc/toggle/extra", ClassExempt},
 		{http.MethodGet, "/board/items", ClassExempt},
+		// Boundary/normalisation classes: method must match the route's
+		// method set, and a single trailing slash is insignificant.
+		{http.MethodPut, "/login", ClassExempt},
+		{http.MethodDelete, "/board/items/abc/toggle", ClassExempt},
+		{http.MethodGet, "/board/stream/", ClassStream},
+		{http.MethodPost, "/board/items/", ClassWrite},
+		{http.MethodPost, "/board/items/abc/toggle/", ClassWrite},
 	}
 	for _, tc := range tests {
 		req := httptest.NewRequest(tc.method, tc.path, nil)

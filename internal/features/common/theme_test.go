@@ -98,3 +98,151 @@ func TestSessionThemeRoutes(t *testing.T) {
 		t.Fatalf("invalid theme status = %d, want 400", badRec.Code)
 	}
 }
+
+// TestParseThemeByClass pins the theme equivalence classes: the three exact
+// canonical values (with surrounding whitespace trimmed) are valid;
+// everything else — including case variants and altered internal spacing
+// in the two-word auto value — is invalid. See docs/TEST_DESIGN.md.
+func TestParseThemeByClass(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+		ok   bool
+	}{
+		{name: "class=valid-dark", raw: "dark", want: common.ThemeDark, ok: true},
+		{name: "class=valid-light", raw: "light", want: common.ThemeLight, ok: true},
+		{name: "class=valid-auto-two-word", raw: "light dark", want: common.ThemeAuto, ok: true},
+		{name: "class=valid-surrounding-whitespace-trimmed", raw: " dark ", want: common.ThemeDark, ok: true},
+		{name: "class=invalid-empty", raw: ""},
+		{name: "class=invalid-unknown-value", raw: "sepia"},
+		{name: "class=invalid-case-variant", raw: "Dark"},
+		{name: "class=invalid-auto-altered-spacing", raw: "light  dark"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := common.ParseTheme(tc.raw)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("ParseTheme(%q) = (%q, %v), want (%q, %v)", tc.raw, got, ok, tc.want, tc.ok)
+			}
+			// NormalizeThemeOrDefault: valid values pass through, all
+			// invalid classes fall back to auto.
+			wantDefault := tc.want
+			if !tc.ok {
+				wantDefault = common.ThemeAuto
+			}
+			if got := common.NormalizeThemeOrDefault(tc.raw); got != wantDefault {
+				t.Fatalf("NormalizeThemeOrDefault(%q) = %q, want %q", tc.raw, got, wantDefault)
+			}
+		})
+	}
+}
+
+// TestSafeRedirectPathByClass pins the open-redirect guard classes: only
+// same-site absolute paths (optionally with a query) survive; absolute
+// URLs, protocol-relative URLs, backslash tricks, and control characters
+// all collapse to "/".
+func TestSafeRedirectPathByClass(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "class=valid-relative-path", raw: "/reports", want: "/reports"},
+		{name: "class=valid-root", raw: "/", want: "/"},
+		{name: "class=valid-path-with-query", raw: "/login?next=%2Freports", want: "/login?next=%2Freports"},
+		{name: "class=valid-surrounding-whitespace-trimmed", raw: "  /reports  ", want: "/reports"},
+		{name: "class=invalid-empty", raw: "", want: "/"},
+		{name: "class=invalid-absolute-url", raw: "https://evil.example/phish", want: "/"},
+		{name: "class=invalid-protocol-relative-url", raw: "//evil.example/phish", want: "/"},
+		{name: "class=invalid-backslash-after-slash", raw: `/\evil.example`, want: "/"},
+		{name: "class=invalid-backslash-only", raw: `\evil.example`, want: "/"},
+		{name: "class=invalid-embedded-newline", raw: "/\nevils", want: "/"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := common.SafeRedirectPath(tc.raw); got != tc.want {
+				t.Fatalf("SafeRedirectPath(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+// FuzzParseTheme (Phase 2): acceptance must be exactly the canonical
+// values — an accepted result equals the trimmed input and is one of
+// the three themes; rejection yields "" from ParseTheme and the auto
+// fallback from NormalizeThemeOrDefault.
+func FuzzParseTheme(f *testing.F) {
+	f.Add("dark")
+	f.Add("light")
+	f.Add("light dark")
+	f.Add(" dark ")
+	f.Add("")
+	f.Add("sepia")
+	f.Add("Dark")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		got, ok := common.ParseTheme(raw)
+		if ok {
+			switch got {
+			case common.ThemeDark, common.ThemeLight, common.ThemeAuto:
+			default:
+				t.Fatalf("ParseTheme(%q) = %q, want a canonical theme", raw, got)
+			}
+			if got != strings.TrimSpace(raw) {
+				t.Fatalf("ParseTheme(%q) = %q, want canonical trimmed form %q", raw, got, strings.TrimSpace(raw))
+			}
+		} else if got != "" {
+			t.Fatalf("ParseTheme(%q) = (%q, false), want empty result on rejection", raw, got)
+		}
+
+		wantDefault := got
+		if !ok {
+			wantDefault = common.ThemeAuto
+		}
+		if dflt := common.NormalizeThemeOrDefault(raw); dflt != wantDefault {
+			t.Fatalf("NormalizeThemeOrDefault(%q) = %q, want %q", raw, dflt, wantDefault)
+		}
+	})
+}
+
+// FuzzSafeRedirectPath (Phase 2): every result must be a same-site
+// absolute path — never protocol-relative, never carrying a scheme or
+// host, never containing backslash/control characters — and the
+// sanitiser must be idempotent (its own output is always acceptable).
+func FuzzSafeRedirectPath(f *testing.F) {
+	f.Add("/reports")
+	f.Add("/login?next=%2Freports")
+	f.Add("")
+	f.Add("https://evil.example/phish")
+	f.Add("//evil.example/phish")
+	f.Add("/\\evil.example")
+	f.Add("/\n/evil")
+
+	f.Fuzz(func(t *testing.T, raw string) {
+		got := common.SafeRedirectPath(raw)
+
+		if !strings.HasPrefix(got, "/") || strings.HasPrefix(got, "//") {
+			t.Fatalf("SafeRedirectPath(%q) = %q, want a single-slash absolute path", raw, got)
+		}
+		if strings.ContainsAny(got, "\\\r\n\x00") {
+			t.Fatalf("SafeRedirectPath(%q) = %q, want no backslash/control characters", raw, got)
+		}
+		u, err := url.Parse(got)
+		if err != nil {
+			t.Fatalf("SafeRedirectPath(%q) = %q, want a parseable URL path: %v", raw, got, err)
+		}
+		if u.Scheme != "" || u.Host != "" || u.User != nil {
+			t.Fatalf("SafeRedirectPath(%q) = %q, want no scheme/host/user", raw, got)
+		}
+		if again := common.SafeRedirectPath(got); again != got {
+			t.Fatalf("SafeRedirectPath not idempotent: SafeRedirectPath(%q) = %q, then %q", raw, got, again)
+		}
+	})
+}

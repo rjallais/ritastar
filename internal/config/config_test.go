@@ -108,3 +108,101 @@ func TestParseBootstrapAdminCredentials(t *testing.T) {
 		t.Fatalf("unexpected admin config: email=%q", cfg.AdminEmail)
 	}
 }
+
+// TestParsePrecedenceDecisionTable covers the precedence interactions that
+// single-input partitions miss: flag > env > built-in default, per setting,
+// further crossed with dev/prod mode defaults for log level/format and
+// telemetry. Each row is one decision rule; see docs/TEST_DESIGN.md.
+func TestParsePrecedenceDecisionTable(t *testing.T) {
+	tests := []struct {
+		name        string
+		env         map[string]string
+		args        []string
+		wantDev     bool
+		wantPort    int
+		wantTelem   bool
+		wantLevel   string
+		wantFormat  string
+		wantErrPart string // substring of expected error; "" means success
+	}{
+		{
+			name: "rule=default-mode-is-dev", wantDev: true, wantPort: 8080,
+			wantTelem: true, wantLevel: "debug", wantFormat: "text",
+		},
+		{
+			name: "rule=env-selects-prod", env: map[string]string{"RITA_ENV": "prod"},
+			wantDev: false, wantPort: 8080, wantTelem: false, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name: "rule=env-sets-port-when-no-flag", env: map[string]string{"RITA_ENV": "prod", "RITA_PORT": "9090"},
+			wantDev: false, wantPort: 9090, wantTelem: false, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name: "rule=flag-port-beats-env-port", env: map[string]string{"RITA_ENV": "prod", "RITA_PORT": "9090"},
+			args:    []string{"--port=4321"},
+			wantDev: false, wantPort: 4321, wantTelem: false, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name: "rule=flag-env-beats-env-env", env: map[string]string{"RITA_ENV": "dev"},
+			args:    []string{"--env=prod"},
+			wantDev: false, wantPort: 8080, wantTelem: false, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name: "rule=prod-flag-telemetry-beats-mode-default", env: map[string]string{"RITA_ENV": "prod"},
+			args:    []string{"--telemetry"},
+			wantDev: false, wantPort: 8080, wantTelem: true, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name:    "rule=dev-flag-telemetry-off-beats-mode-default",
+			args:    []string{"--telemetry=false"},
+			wantDev: true, wantPort: 8080, wantTelem: false, wantLevel: "debug", wantFormat: "text",
+		},
+		{
+			name: "rule=env-telemetry-on-in-prod", env: map[string]string{"RITA_ENV": "prod", "RITA_TELEMETRY": "true"},
+			wantDev: false, wantPort: 8080, wantTelem: true, wantLevel: "info", wantFormat: "json",
+		},
+		{
+			name: "rule=env-telemetry-off-in-dev", env: map[string]string{"RITA_TELEMETRY": "false"},
+			wantDev: true, wantPort: 8080, wantTelem: false, wantLevel: "debug", wantFormat: "text",
+		},
+		{
+			name: "rule=explicit-log-settings-beat-mode-defaults", env: map[string]string{"RITA_ENV": "prod"},
+			args:    []string{"--log-level=warn", "--log-format=text"},
+			wantDev: false, wantPort: 8080, wantTelem: false, wantLevel: "warn", wantFormat: "text",
+		},
+		{
+			name: "rule=invalid-env-port-rejected", env: map[string]string{"RITA_PORT": "not-a-port"},
+			wantErrPart: "parse configuration",
+		},
+		{
+			name: "rule=invalid-env-value-rejected", env: map[string]string{"RITA_ENV": "staging"},
+			wantErrPart: "parse configuration",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			clearRitaEnv(t)
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			cfg, err := Parse(tc.args)
+			if tc.wantErrPart != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+					t.Fatalf("Parse(%v) err = %v, want error containing %q", tc.args, err, tc.wantErrPart)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Parse(%v): %v", tc.args, err)
+			}
+			if cfg.IsDev() != tc.wantDev || cfg.Port != tc.wantPort || cfg.Telemetry != tc.wantTelem ||
+				cfg.LogLevel != tc.wantLevel || cfg.LogFormat != tc.wantFormat {
+				t.Fatalf("Parse(%v) = dev=%v port=%d telemetry=%v log=%s/%s, want dev=%v port=%d telemetry=%v log=%s/%s",
+					tc.args, cfg.IsDev(), cfg.Port, cfg.Telemetry, cfg.LogLevel, cfg.LogFormat,
+					tc.wantDev, tc.wantPort, tc.wantTelem, tc.wantLevel, tc.wantFormat)
+			}
+		})
+	}
+}
