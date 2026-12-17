@@ -488,6 +488,10 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
 	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
 	actorExplicit := !h.admittedAuthEnabled(ctx) && strings.TrimSpace(sigs.Actor) != ""
 	_, synced, appended, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor, actorExplicit)
@@ -590,6 +594,10 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isDatastar && !responseWriterSupportsFlush(w) {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
 		// A saved toggle can still need an SSE pending notice when the
 		// projection lags. Without flush support that notice would be
 		// undeliverable, leaving the saved command unconfirmed and a
@@ -686,6 +694,10 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 	if isDatastar && !datastarstream.Acceptable(r) {
 		datastarstream.VaryAcceptEncoding(w.Header())
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 	actor, _ := h.resolveActor(r, sigs.Actor, "")
@@ -1216,6 +1228,14 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 	select {
 	case h.lookupSem <- struct{}{}:
 		defer func() { <-h.lookupSem }()
+		// Retire lk from the coalescing map BEFORE querying the session
+		// store so any revalidation check that starts after this Load
+		// begins (e.g. after a concurrent logout) cannot reuse this result.
+		h.sessionLookupMu.Lock()
+		if h.sessionLookups[lk.token] == lk {
+			delete(h.sessionLookups, lk.token)
+		}
+		h.sessionLookupMu.Unlock()
 		freshCtx, err := h.session.Load(loadCtx, lk.token)
 		if err != nil {
 			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
@@ -1234,14 +1254,14 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 		}
 	case <-loadCtx.Done():
 		valid = false
+		h.sessionLookupMu.Lock()
+		if h.sessionLookups[lk.token] == lk {
+			delete(h.sessionLookups, lk.token)
+		}
+		h.sessionLookupMu.Unlock()
 	}
 
 	lk.valid = valid
-	h.sessionLookupMu.Lock()
-	if h.sessionLookups[lk.token] == lk {
-		delete(h.sessionLookups, lk.token)
-	}
-	h.sessionLookupMu.Unlock()
 	close(lk.done)
 }
 
@@ -1359,6 +1379,10 @@ func (h *Handlers) mutateItem(
 	if isDatastar && !datastarstream.Acceptable(r) {
 		datastarstream.VaryAcceptEncoding(w.Header())
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 	if isDatastar && !responseWriterSupportsFlush(w) {
