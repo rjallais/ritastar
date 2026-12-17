@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -485,6 +486,20 @@ func TestReplayRejectsTruncatedStreamHistory(t *testing.T) {
 		t.Fatalf("CreateItem 2: %v", err)
 	}
 
+	var baseline Snapshot
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 2 {
+			baseline = snap
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for both items to project (last len=%d, err=%v)", len(snap.Items), snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
 	// Discard sequence 1 from the stream so JetStream no longer has full history.
 	js, err := jetstream.New(natsSrv.Conn())
 	if err != nil {
@@ -499,8 +514,8 @@ func TestReplayRejectsTruncatedStreamHistory(t *testing.T) {
 	}
 
 	err = svc.Replay(ctx)
-	if err == nil || !strings.Contains(err.Error(), "stream history truncated") {
-		t.Fatalf("Replay with truncated history err = %v, want stream history truncated error", err)
+	if err == nil || !strings.Contains(err.Error(), "stream history") {
+		t.Fatalf("Replay with truncated history err = %v, want stream history error", err)
 	}
 	if err := svc.Ready(ctx); err != nil {
 		t.Fatalf("Ready after rejected Replay = %v, want incumbent projector intact", err)
@@ -509,8 +524,154 @@ func TestReplayRejectsTruncatedStreamHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot after rejected Replay: %v", err)
 	}
-	if len(snap.Items) != 2 {
-		t.Fatalf("len(snap.Items) = %d, want both items preserved", len(snap.Items))
+	if !reflect.DeepEqual(snap, baseline) {
+		t.Fatalf("Snapshot after rejected Replay = %+v, want unchanged baseline %+v", snap, baseline)
+	}
+
+	// Forced Start must also reject truncated history without disturbing the incumbent.
+	err = svc.Start(ctx, true)
+	if err == nil || !strings.Contains(err.Error(), "stream history") {
+		t.Fatalf("Start(true) with truncated history err = %v, want stream history error", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after rejected Start(true) = %v, want incumbent projector intact", err)
+	}
+	snapDuringIncumbent, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after rejected Start(true) = %v, want incumbent readable", err)
+	}
+	if !reflect.DeepEqual(snapDuringIncumbent, baseline) {
+		t.Fatalf("Snapshot after rejected Start(true) = %+v, want unchanged baseline %+v", snapDuringIncumbent, baseline)
+	}
+
+	// Retained Start must succeed with truncated history because the checkpoint is valid.
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("Start(false) with valid retained checkpoint and truncated history err = %v, want nil", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after retained Start(false) = %v, want nil", err)
+	}
+	snapAfterStart, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after retained Start(false): %v", err)
+	}
+	if !reflect.DeepEqual(snapAfterStart, baseline) {
+		t.Fatalf("Snapshot after retained Start(false) = %+v, want unchanged baseline %+v", snapAfterStart, baseline)
+	}
+}
+
+func TestReplayRejectsNonContiguousStreamHistory(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-gap-replay",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-gap-replay"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	for _, title := range []string{"Item 1", "Item 2", "Item 3"} {
+		if _, _, err := svc.CreateItem(ctx, title, "alice"); err != nil {
+			t.Fatalf("CreateItem %s: %v", title, err)
+		}
+	}
+
+	var baseline Snapshot
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 3 {
+			baseline = snap
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for 3 items to project (last len=%d, err=%v)", len(snap.Items), snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Delete interior sequence 2 so FirstSeq remains 1 while Msgs < LastSeq.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-gap-replay")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.DeleteMsg(ctx, 2); err != nil {
+		t.Fatalf("stream.DeleteMsg(2): %v", err)
+	}
+
+	err = svc.Replay(ctx)
+	if err == nil || !strings.Contains(err.Error(), "stream history incomplete") {
+		t.Fatalf("Replay with non-contiguous history err = %v, want stream history incomplete error", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after rejected Replay = %v, want incumbent projector intact", err)
+	}
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after rejected Replay: %v", err)
+	}
+	if !reflect.DeepEqual(snap, baseline) {
+		t.Fatalf("Snapshot after rejected Replay = %+v, want unchanged baseline %+v", snap, baseline)
+	}
+}
+
+func TestInitialStartPreflightFailureClosesReads(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	if err := svc.Start(t.Context(), false); err == nil {
+		t.Fatal("Start(false) without stream config unexpectedly succeeded")
+	}
+	rebuilding, _ := svc.rebuildState()
+	if !rebuilding {
+		t.Fatal("rebuildState() = false after initial Start preflight failure, want true to keep unverified reads closed")
 	}
 }
 

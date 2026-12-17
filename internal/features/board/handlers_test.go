@@ -431,11 +431,13 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (rowEpochStr !== '' && savedEpochStr === rowEpochStr && projSeq < Number(saved.seq || 0))`,
 		`const isCurrent = !h || !h._itemsActiveReqId || !d.el._reqId || d.el._reqId === h._itemsActiveReqId;`,
 		`if ((t === 'finished' || t === 'error' || t === 'retries-failed') && isCurrent) { $_pendingDeleteId = ''; $_pendingItemId = ''; }`,
-		`if (t === 'finished') { if ($_createAcked) $_statusNotice = 'Item appended.'; $_createAcked = false; }`,
+		`else if (!d.el._delRejected) { if (isCurrent) $_boardError = 'Could not confirm the delete. Check the board or try again.'; }`,
+		`if (t === 'finished') { if ($_createAcked) $_statusNotice = 'Item appended.'; else if ($_error === '' && !$_submitConflict) $_boardError = 'Could not confirm the new item. Check the board or try again.'; $_createAcked = false; }`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
-		`if (el._conflictKey === k) return; el._conflictKey = undefined;`,
-		`if (f._conflictKey !== undefined) { f._pendingSubmits?.delete(f._conflictKey); } f._conflictKey = undefined;`,
+		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
+		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
+		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; } $_submitConflict = false; $_error = ''; f?.requestSubmit();`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
@@ -907,7 +909,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/board/items/item-1/rename", nil)
 	rec := httptest.NewRecorder()
-	h.respondRenameValidationError(rec, req, false, "item-1", "alice", "", "Alpha", "title is required", 2)
+	h.respondRenameValidationError(rec, req, false, "item-1", "alice", "", "Alpha", "title is required", 2, false)
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("mid-snapshot epoch change status = %d, want 422", rec.Code)
 	}
@@ -920,7 +922,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 
 	// 1b. Source epoch changed between command rejection and snapshot -> reload message (409), no draft recovery.
 	recMismatch := httptest.NewRecorder()
-	h.respondRenameValidationError(recMismatch, req, false, "item-1", "alice", "Stale Draft", "Alpha", "title is required", 2)
+	h.respondRenameValidationError(recMismatch, req, false, "item-1", "alice", "Stale Draft", "Alpha", "title is required", 2, false)
 	if recMismatch.Code != http.StatusConflict || !strings.Contains(recMismatch.Body.String(), "Reload") {
 		t.Fatalf("decision/snapshot epoch mismatch = (%d, %q), want 409 reload message", recMismatch.Code, recMismatch.Body.String())
 	}
@@ -931,7 +933,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 		return snap, nil
 	}
 	rec2 := httptest.NewRecorder()
-	h.respondRenameValidationError(rec2, req, false, "item-1", "alice", "New Draft", "Original Base", "title is required", 3)
+	h.respondRenameValidationError(rec2, req, false, "item-1", "alice", "New Draft", "Original Base", "title is required", 3, false)
 	if rec2.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("stable-epoch status = %d, want 422", rec2.Code)
 	}
@@ -944,6 +946,23 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	}
 	if !strings.Contains(body2, `<input type="hidden" name="baseTitle" value="Original Base">`) {
 		t.Fatalf("validation form did not preserve submitted baseTitle:\n%s", body2)
+	}
+	if strings.Contains(body2, "Reload current board") {
+		t.Fatalf("ordinary validation error unexpectedly rendered stale reload link:\n%s", body2)
+	}
+
+	// 2b. Stale title conflict -> renders HTML 422 with GET reload link while preserving submitted baseTitle.
+	recStale := httptest.NewRecorder()
+	h.respondRenameValidationError(recStale, req, false, "item-1", "alice", "New Draft", "Original Base", "That item was renamed elsewhere. Reload to see the current title.", 3, true)
+	if recStale.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("stale-title status = %d, want 422", recStale.Code)
+	}
+	bodyStale := recStale.Body.String()
+	if !strings.Contains(bodyStale, `<a href="/">Reload current board</a>`) {
+		t.Fatalf("stale-title HTML missing GET reload link:\n%s", bodyStale)
+	}
+	if !strings.Contains(bodyStale, `<input type="hidden" name="baseTitle" value="Original Base">`) {
+		t.Fatalf("stale-title HTML did not preserve submitted baseTitle:\n%s", bodyStale)
 	}
 
 	// 3. Source epoch changes after verification -> buildIndexProps keeps the

@@ -143,8 +143,9 @@ type Broadcaster struct {
 // NewBroadcaster constructs a ready Broadcaster seeded with the initial projected sequence.
 func NewBroadcaster(initialSeq uint64, opts ...BroadcasterOption) *Broadcaster {
 	b := &Broadcaster{
-		seq:       initialSeq,
-		closedCh:  make(chan struct{}),
+		seq:           initialSeq,
+		replayBaseSeq: initialSeq,
+		closedCh:      make(chan struct{}),
 		projected: make(chan struct{}),
 		scopes: map[string]*scopeState{
 			DefaultScope: {
@@ -435,6 +436,10 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	if seq > b.seq {
 		b.seq = seq
 	}
+	if b.recordedDeliveries == nil {
+		b.recordedDeliveries = make(map[uint64]struct{})
+	}
+	b.recordedDeliveries[seq] = struct{}{}
 	b.rev++
 	b.replayed++
 	if b.closed {

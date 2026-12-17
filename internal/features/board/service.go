@@ -252,6 +252,10 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Mark startup attempted before preflight so an initial Start that fails
+	// preflight keeps unverified reads closed, while an already-verified
+	// incumbent (verifiedComplete == true) stays readable.
+	s.startAttempted.Store(true)
 
 	// Preflight JetStream provisioning before draining an incumbent reactor
 	// so a transient provisioning failure leaves the running projector and
@@ -260,8 +264,22 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		return err
 	}
 	// Verify JetStream still retains full history from sequence 1 before
-	// unbinding the incumbent or clearing the working SQLite projection.
-	if err := s.verifyReplayHistory(ctx); err != nil {
+	// unbinding the incumbent or clearing the working SQLite projection
+	// whenever startup cannot retain the existing checkpoint.
+	needsFullHistory := forceReplay
+	if !needsFullHistory {
+		retainable, err := s.canRetainCheckpoint(ctx)
+		if err != nil {
+			return err
+		}
+		needsFullHistory = !retainable
+	}
+	if needsFullHistory {
+		if err := s.verifyReplayHistory(ctx); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -471,6 +489,9 @@ func (s *Service) Replay(ctx context.Context) error {
 	// Verify JetStream still retains full history from sequence 1 before
 	// unbinding the incumbent or clearing the working SQLite projection.
 	if err := s.verifyReplayHistory(ctx); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -898,7 +919,9 @@ func (s *Service) preflightIncumbentRestart(ctx context.Context) error {
 	if _, err := preflight.Info(ctx); err != nil {
 		return fmt.Errorf("inspect reactor %q: %w", ReactorName, err)
 	}
-	if _, _, err := s.liveStreamState(ctx, false); err != nil {
+	// Exercise the same filter-subject tail lookup startLocked uses so
+	// missing message-get permissions fail before unbinding the incumbent.
+	if _, _, err := s.liveStreamState(ctx, true); err != nil {
 		return fmt.Errorf("inspect stream %q: %w", s.streamName, err)
 	}
 	return ctx.Err()
@@ -987,6 +1010,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 
 	rebuilt := false
 	if forceReplay || checkpoint == 0 {
+		if err := s.verifyReplayHistory(ctx); err != nil {
+			return 0, false, err
+		}
 		s.verifiedComplete.Store(false)
 		if err := s.resetReactorCursor(ctx); err != nil {
 			return 0, false, err
@@ -1026,6 +1052,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			return 0, false, fmt.Errorf("inspect stream %q: %w", s.streamName, liveErr)
 		}
 		if liveNS != streamNS {
+			if err := s.verifyReplayHistory(ctx); err != nil {
+				return 0, false, err
+			}
 			s.verifiedComplete.Store(false)
 			s.streamEpoch.Store(uint64(liveNS))
 			if err := s.resetReactorCursor(ctx); err != nil {
@@ -2006,6 +2035,45 @@ func reactorConsumerFilterSubjects(info *jetstream.ConsumerInfo) []string {
 	return nil
 }
 
+func (s *Service) canRetainCheckpoint(ctx context.Context) (bool, error) {
+	checkpoint, err := s.readCheckpoint(ctx)
+	if err != nil {
+		return false, err
+	}
+	if checkpoint == 0 {
+		return false, nil
+	}
+	incomplete, err := s.replayIncomplete(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read replay incomplete marker: %w", err)
+	}
+	if incomplete {
+		return false, nil
+	}
+	savedStreamNS, savedStreamVersion, err := s.readStreamCreatedNS(ctx)
+	if err != nil {
+		return false, fmt.Errorf("read stream identity: %w", err)
+	}
+	streamNS, _, err := s.liveStreamState(ctx, false)
+	if err != nil {
+		return false, fmt.Errorf("inspect stream %q: %w", s.streamName, err)
+	}
+	if savedStreamVersion < streamIdentityVersion && savedStreamNS != 0 {
+		stream, err := s.streamJS.Stream(ctx, s.streamName)
+		if err == nil {
+			if consumer, err := stream.Consumer(ctx, ReactorName); err == nil {
+				if info, err := consumer.Info(ctx); err == nil && info != nil && info.Created.UnixNano() == savedStreamNS {
+					return true, nil
+				}
+			}
+		}
+	}
+	if savedStreamNS == 0 || streamNS != savedStreamNS {
+		return false, nil
+	}
+	return true, nil
+}
+
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {
 		return errStreamIdentityUnconfigured
@@ -2018,8 +2086,8 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("inspect stream %q: %w", s.streamName, err)
 	}
-	if (info.State.Msgs > 0 && info.State.FirstSeq > 1) || (info.State.Msgs == 0 && info.State.LastSeq > 0) {
-		return fmt.Errorf("cannot replay %q: stream history truncated (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
+	if !(info.State.Msgs == 0 && info.State.LastSeq == 0) && (info.State.FirstSeq != 1 || info.State.Msgs != info.State.LastSeq) {
+		return fmt.Errorf("cannot replay %q: stream history incomplete (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
 	}
 	return nil
 }

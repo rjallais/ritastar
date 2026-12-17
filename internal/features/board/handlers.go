@@ -595,10 +595,6 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isDatastar && !responseWriterSupportsFlush(w) {
-		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		return
-	}
-	if isDatastar && !responseWriterSupportsFlush(w) {
 		// A saved toggle can still need an SSE pending notice when the
 		// projection lags. Without flush support that notice would be
 		// undeliverable, leaving the saved command unconfirmed and a
@@ -714,9 +710,9 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			h.respondStaleEpochError(w, r, isDatastar, id, "")
 			return
 		case errors.Is(err, ErrStaleTitle):
-			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, "That item was renamed elsewhere. Reload to see the current title.", epoch)
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, "That item was renamed elsewhere. Reload to see the current title.", epoch, true)
 		case errors.Is(err, ErrTitleEmpty), errors.Is(err, ErrTitleTooLong):
-			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, err.Error(), epoch)
+			h.respondRenameValidationError(w, r, isDatastar, id, actor, sigs.Title, sigs.BaseTitle, err.Error(), epoch, false)
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrItemNotFound):
@@ -1383,10 +1379,6 @@ func (h *Handlers) mutateItem(
 		return
 	}
 	if isDatastar && !responseWriterSupportsFlush(w) {
-		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		return
-	}
-	if isDatastar && !responseWriterSupportsFlush(w) {
 		// The delete ack is delivered over SSE after dispatch: without
 		// flush support up the writer chain it could commit with no
 		// acknowledgment (empty 200). Reject before changing the board.
@@ -1569,6 +1561,7 @@ func (h *Handlers) respondRenameValidationError(
 	isDatastar bool,
 	itemID, actor, title, baseTitle, msg string,
 	decisionEpoch uint64,
+	stale bool,
 ) {
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
@@ -1634,6 +1627,7 @@ func (h *Handlers) respondRenameValidationError(
 		renameTitle:     strings.ToValidUTF8(title, "\uFFFD"),
 		renameBaseTitle: strings.ToValidUTF8(baseTitle, "\uFFFD"),
 		renameError:     msg,
+		renameStale:     stale,
 		status:          http.StatusUnprocessableEntity,
 		hasAuthSnap:     true,
 		authEnabled:     authEnabled,
@@ -1652,6 +1646,7 @@ type indexRenderOpts struct {
 	renameTitle     string
 	renameBaseTitle string
 	renameError     string
+	renameStale     bool
 	status         int
 	hasAuthSnap    bool
 	authEnabled    bool
@@ -1692,6 +1687,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	view.RenameTitle = opts.renameTitle
 	view.RenameBaseTitle = opts.renameBaseTitle
 	view.RenameError = opts.renameError
+	view.RenameStale = opts.renameStale
 
 	var boardHTML, boardDigest string
 	switch {
@@ -1977,12 +1973,6 @@ func (h *Handlers) newOneShotSSE(w http.ResponseWriter, r *http.Request) *datast
 func responseWriterSupportsFlush(w http.ResponseWriter) bool {
 	for w != nil {
 		if _, ok := w.(http.Flusher); ok {
-			return true
-		}
-		if _, ok := w.(interface{ FlushError() error }); ok {
-			return true
-		}
-		if _, ok := w.(interface{ FlushError() error }); ok {
 			return true
 		}
 		if _, ok := w.(interface{ FlushError() error }); ok {

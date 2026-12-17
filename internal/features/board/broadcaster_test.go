@@ -823,4 +823,15 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	if got := b.Replayed(); got != 1 {
 		t.Fatalf("Replayed after Reset + Seed = %d, want 1", got)
 	}
+
+	// NewBroadcaster(initialSeq) also initializes replayBaseSeq to initialSeq.
+	b2 := board.NewBroadcaster(10)
+	defer b2.Close()
+	b2.RecordDelivery(5)
+	b2.Publish(11)
+	b2.Seed(11)
+	b2.RecordDelivery(11)
+	if got := b2.Replayed(); got != 2 {
+		t.Fatalf("Replayed on NewBroadcaster(10) after pre-seed + Publish(11) + Seed(11) + RecordDelivery(11) = %d, want 2", got)
+	}
 }
