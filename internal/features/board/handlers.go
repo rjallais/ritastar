@@ -880,12 +880,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		defer h.guestStreams.Add(-1)
 	}
 
-	// A stopped projector (Close with no verified replacement binding)
-	// must not admit live streams: report unavailable instead of
-	// announcing "live" and sending heartbeats with no board frames.
-	// Streams waiting through an active replay are unaffected (the
-	// projector is not stopped then).
-	if h.service.ProjectorStopped() {
+	// A stopped or failed projector (Close or Ready failure with no verified
+	// replacement binding) must not admit live streams: report unavailable
+	// instead of announcing "live" and sending heartbeats with no board frames.
+	// Streams waiting through an active replay are unaffected (neither flag
+	// is set then).
+	if h.service.ProjectorUnavailable() {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
@@ -1003,6 +1003,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 	if streamCanceled() {
 		exitReason = cancelExitReason()
+		return
+	}
+	if _, _, subClosed := sub.StateWithStatus(); subClosed {
+		exitReason = "subscription_closed"
 		return
 	}
 	sd.setFrame(defaultSSEWriteTimeout)

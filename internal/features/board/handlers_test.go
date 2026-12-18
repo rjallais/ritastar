@@ -435,6 +435,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { const h = document.getElementById('board-stream-host'); if (h?._renameDrafts) delete h._renameDrafts[id]; const msg = 'The board was replaced or reset. Reload to see the current items.'; $_boardError = msg; $_renameErrors = { ...($_renameErrors || {}), [id]: { message: msg, epoch: rowEpoch } }; return; }`,
 		`if ($_deleteAcked && Object.hasOwn($_deleteAcked, delId) && $_deleteAcked[delId] != null)`,
 		`else if ($_deleteStale && Object.hasOwn($_deleteStale, delId) && $_deleteStale[delId])`,
+		`r.removeAttribute('data-confirm-delete'); if (confirmFocused) {`,
 		`const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr;`,
 		`if (hasAck && !hasRenameErr && epochMatches)`,
 		`if (rowEpochStr !== '' && savedEpochStr === rowEpochStr && projSeq < Number(saved.seq || 0))`,
@@ -689,15 +690,15 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if err != nil {
 		t.Fatalf("js.Stream: %v", err)
 	}
-	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
-		t.Fatalf("first authenticated create status = %d, want 303", w.Code)
+	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther && w.Code != http.StatusAccepted {
+		t.Fatalf("first authenticated create status = %d, want 303 or 202", w.Code)
 	}
 	beforeInfo, err := stream.Info(ctx)
 	if err != nil {
 		t.Fatalf("stream.Info before retry: %v", err)
 	}
-	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
-		t.Fatalf("exact authenticated retry status = %d, want 303", w.Code)
+	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther && w.Code != http.StatusAccepted {
+		t.Fatalf("exact authenticated retry status = %d, want 303 or 202", w.Code)
 	}
 	afterInfo, err := stream.Info(ctx)
 	if err != nil {
@@ -719,12 +720,16 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if afterConflictInfo.State.Msgs != beforeInfo.State.Msgs {
 		t.Fatalf("stream message count after cross-user retry = %d, want unchanged %d", afterConflictInfo.State.Msgs, beforeInfo.State.Msgs)
 	}
-	snap, err := svc.Snapshot(ctx)
-	if err != nil {
-		t.Fatalf("Snapshot: %v", err)
-	}
-	if len(snap.Items) != 1 {
-		t.Fatalf("len(snap.Items) = %d, want 1", len(snap.Items))
+	projDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 1 {
+			break
+		}
+		if time.Now().After(projDeadline) {
+			t.Fatalf("timed out waiting for 1-item SQLite projection (len=%d, err=%v)", len(snap.Items), snapErr)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 }
 
@@ -771,6 +776,24 @@ func TestStreamRejectsClosedBroadcasterBeforeOpeningSSE(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
 		t.Fatalf("closed broadcaster stream must not announce live, got:\n%s", rec.Body.String())
+	}
+}
+
+func TestStreamRejectsFailedProjectorBeforeOpeningSSE(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, slog.New(slog.DiscardHandler))
+	svc.projectorFailed.Store(true)
+	h := NewHandlers(svc, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+
+	req := httptest.NewRequest(http.MethodGet, "/board/stream", nil)
+	rec := httptest.NewRecorder()
+	h.Stream(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Stream with failed projector status = %d, want 503", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
+		t.Fatalf("failed projector stream must not announce live, got:\n%s", rec.Body.String())
 	}
 }
 

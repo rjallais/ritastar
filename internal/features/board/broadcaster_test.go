@@ -878,6 +878,20 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 		t.Fatalf("Replayed after Publish(16,17) + Seed(17) + RecordDelivery(16) = %d, want 4", got)
 	}
 
+	// A non-adjacent Publish(12) starts a new range (11,12] without marking
+	// skipped sequence 11 as counted, so RecordDelivery(11) still counts once
+	// after Seed(14) while RecordDelivery(12) remains deduplicated.
+	b5 := board.NewBroadcaster(0)
+	defer b5.Close()
+	b5.Publish(12)
+	b5.Seed(14)
+	b5.RecordDelivery(12)
+	b5.RecordDelivery(11)
+	b5.RecordDelivery(11)
+	if got := b5.Replayed(); got != 2 {
+		t.Fatalf("Replayed after Publish(12) + Seed(14) + RecordDelivery(12,11,11) = %d, want 2", got)
+	}
+
 	// BeginReplay -> Publish -> EndReplay deduplicates replay sequences without counting them twice.
 	b3.BeginReplay()
 	b3.Publish(1)

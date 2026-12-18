@@ -480,6 +480,15 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	defer b.mu.Unlock()
 	prevSeq := b.seq
 	if seq > prevSeq && b.liveAppliedSeq == prevSeq {
+		if seq > prevSeq+1 {
+			if b.liveAppliedSeq > b.liveAppliedFloor {
+				b.priorAppliedRanges = append(b.priorAppliedRanges, seqRange{
+					floor: b.liveAppliedFloor,
+					seq:   b.liveAppliedSeq,
+				})
+			}
+			b.liveAppliedFloor = seq - 1
+		}
 		b.seq = seq
 		b.liveAppliedSeq = seq
 		delete(b.recordedDeliveries, seq)

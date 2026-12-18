@@ -1502,6 +1502,62 @@ func TestRebindRetrySkipsWhenExplicitRecoveryRestoredProjector(t *testing.T) {
 	if !done {
 		t.Fatal("tryRebindRetryAttempt = false, want true (skip retry after explicit recovery)")
 	}
+
+	// A non-nil unverified cleanup handle (s.reactor != nil with activeReactor == nil)
+	// must NOT suppress rebind retries.
+	type stubReactor struct{ rita.Reactor }
+	svc2 := NewService(nil, nil, nil)
+	failedGen2 := svc2.rebindLifecycleGen.Add(1)
+	svc2.reactor = stubReactor{}
+	done2, err2 := svc2.tryRebindRetryAttempt(t.Context(), failedGen2)
+	if done2 || err2 == nil {
+		t.Fatalf("tryRebindRetryAttempt without verified activeReactor = (%v, %v), want (false, preflight err)", done2, err2)
+	}
+
+	// An explicit Start/Replay that fails preflight must NOT advance rebindLifecycleGen,
+	// so the queued retry remains eligible.
+	if err := svc2.Start(t.Context(), false); err == nil {
+		t.Fatal("Start without stream config unexpectedly succeeded")
+	}
+	if err := svc2.Replay(t.Context()); err == nil {
+		t.Fatal("Replay without stream config unexpectedly succeeded")
+	}
+	if gotGen := svc2.rebindLifecycleGen.Load(); gotGen != failedGen2 {
+		t.Fatalf("rebindLifecycleGen after preflight failures = %d, want unchanged %d", gotGen, failedGen2)
+	}
+
+	// When a newer generation fails and calls launchRebindRetry while an older
+	// worker is still active, it must supersede the old worker and take over.
+	svc3 := NewService(nil, nil, nil)
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc3.Close(cctx)
+	})
+	gen1 := svc3.rebindLifecycleGen.Add(1)
+	svc3.launchRebindRetry()
+	gen2 := svc3.rebindLifecycleGen.Add(1)
+	svc3.launchRebindRetry()
+	svc3.rebindRetryMu.Lock()
+	active := svc3.rebindRetryActive
+	curGen := svc3.rebindRetryGen
+	svc3.rebindRetryMu.Unlock()
+	if !active || curGen != gen2 || curGen == gen1 {
+		t.Fatalf("launchRebindRetry successor state = (active=%v, gen=%d), want (true, %d)", active, curGen, gen2)
+	}
+
+	// An already-canceled Close must not disable or cancel an active rebind worker.
+	canceledCtx, cancelCanceled := context.WithCancel(t.Context())
+	cancelCanceled()
+	if err := svc3.Close(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Close with already-canceled ctx err = %v, want context.Canceled", err)
+	}
+	svc3.rebindRetryMu.Lock()
+	stillActive := svc3.rebindRetryActive && !svc3.rebindRetryClosed
+	svc3.rebindRetryMu.Unlock()
+	if !stillActive {
+		t.Fatal("already-canceled Close disabled or stopped active rebind worker")
+	}
 }
 
 func TestClearReplayIncompleteRejectsReplacedStreamDuringReplay(t *testing.T) {
