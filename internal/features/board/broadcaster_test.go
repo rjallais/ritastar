@@ -892,6 +892,22 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 		t.Fatalf("Replayed after Publish(12) + Seed(14) + RecordDelivery(12,11,11) = %d, want 2", got)
 	}
 
+	// Skipped sequence 11 after Publish(12) must also count once if delivered
+	// before Seed(14), without being double-counted after Seed(14).
+	b6 := board.NewBroadcaster(0)
+	defer b6.Close()
+	b6.Publish(12)
+	b6.RecordDelivery(11)
+	if got := b6.Replayed(); got != 2 {
+		t.Fatalf("Replayed after Publish(12) + RecordDelivery(11) before Seed(14) = %d, want 2", got)
+	}
+	b6.Seed(14)
+	b6.RecordDelivery(11)
+	b6.RecordDelivery(12)
+	if got := b6.Replayed(); got != 2 {
+		t.Fatalf("Replayed after Seed(14) + RecordDelivery(11,12) = %d, want 2", got)
+	}
+
 	// BeginReplay -> Publish -> EndReplay deduplicates replay sequences without counting them twice.
 	b3.BeginReplay()
 	b3.Publish(1)
@@ -900,5 +916,31 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	b3.RecordDelivery(2)
 	if got := b3.Replayed(); got != 2 {
 		t.Fatalf("Replayed after BeginReplay + Publish(1,2) + EndReplay + RecordDelivery(2) = %d, want 2", got)
+	}
+
+	// Many non-adjacent publishes bound priorAppliedRanges while keeping recent
+	// applied sequences deduplicated and gaps distinct from applied events.
+	b7 := board.NewBroadcaster(0)
+	defer b7.Close()
+	for i := 1; i <= 300; i++ {
+		b7.Publish(uint64(i * 2))
+	}
+	if got := b7.Replayed(); got != 300 {
+		t.Fatalf("Replayed after 300 gapped publishes = %d, want 300", got)
+	}
+	b7.RecordDelivery(600)
+	b7.RecordDelivery(598)
+	if got := b7.Replayed(); got != 300 {
+		t.Fatalf("Replayed after recent redeliveries (600,598) = %d, want 300", got)
+	}
+	b7.RecordDelivery(599)
+	b7.RecordDelivery(599)
+	if got := b7.Replayed(); got != 301 {
+		t.Fatalf("Replayed after gap redelivery (599) x2 = %d, want 301", got)
+	}
+	// Oldest range beyond the 256-range redelivery window was retired.
+	b7.RecordDelivery(2)
+	if got := b7.Replayed(); got != 302 {
+		t.Fatalf("Replayed after retired range redelivery (2) = %d, want 302", got)
 	}
 }

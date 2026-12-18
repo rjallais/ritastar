@@ -1558,6 +1558,26 @@ func TestRebindRetrySkipsWhenExplicitRecoveryRestoredProjector(t *testing.T) {
 	if !stillActive {
 		t.Fatal("already-canceled Close disabled or stopped active rebind worker")
 	}
+
+	// A Close that expires waiting for the lifecycle gate must also leave
+	// the active rebind worker uncanceled.
+	releaseGate, err := svc3.lockLifecycle(t.Context())
+	if err != nil {
+		t.Fatalf("lockLifecycle: %v", err)
+	}
+	waitGateCtx, cancelWaitGate := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	closeErr := svc3.Close(waitGateCtx)
+	cancelWaitGate()
+	releaseGate()
+	if !errors.Is(closeErr, context.DeadlineExceeded) {
+		t.Fatalf("Close waiting on lifecycle gate err = %v, want context.DeadlineExceeded", closeErr)
+	}
+	svc3.rebindRetryMu.Lock()
+	stillActiveAfterGateTimeout := svc3.rebindRetryActive && !svc3.rebindRetryClosed && svc3.rebindRetryCancel != nil
+	svc3.rebindRetryMu.Unlock()
+	if !stillActiveAfterGateTimeout {
+		t.Fatal("abandoned Close canceled active rebind worker before taking lifecycle ownership")
+	}
 }
 
 func TestClearReplayIncompleteRejectsReplacedStreamDuringReplay(t *testing.T) {

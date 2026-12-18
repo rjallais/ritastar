@@ -87,8 +87,9 @@ func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
 	fixture := filepath.Join(tmp, "fixture")
 	work := filepath.Join(fixture, "work")
 	xDir := filepath.Join(work, "x")
+	yDir := filepath.Join(work, "y")
 	fixtureX := filepath.Join(fixture, "x")
-	for _, dir := range []string{work, xDir, fixtureX} {
+	for _, dir := range []string{work, xDir, yDir, fixtureX} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatalf("MkdirAll %q: %v", dir, err)
 		}
@@ -98,6 +99,7 @@ func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
 		filepath.Join(fixture, "sentinel.txt"):  "fixture",
 		filepath.Join(work, "sentinel.txt"):     "work",
 		filepath.Join(xDir, "sentinel.txt"):     "x",
+		filepath.Join(yDir, "sentinel.txt"):     "y",
 		filepath.Join(fixtureX, "sentinel.txt"): "fixture-x",
 	}
 	for path, content := range sentinels {

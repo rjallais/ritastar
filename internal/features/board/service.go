@@ -336,17 +336,9 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 	}
 	s.readyMu.Unlock()
 
-	hadIncumbent := s.reactor != nil
-	if hadIncumbent {
-		s.stoppedDuringReplay.Store(true)
-		s.activeReactor.Store(nil)
-		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := s.reactor.Unbind(unbindCtx)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("unbind existing reactor before start: %w", err)
-		}
-		s.reactor = nil
+	hadIncumbent, err := s.unbindIncumbent(ctx, "unbind existing reactor before start")
+	if err != nil {
+		return err
 	}
 	// Reopen publishing: every Start advances the render revision so
 	// pre-restart renders are never served, and a Start after Close also
@@ -592,17 +584,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.replayTarget.Store(0)
 	s.readyMu.Unlock()
 
-	hadIncumbent := s.reactor != nil
-	if hadIncumbent {
-		s.stoppedDuringReplay.Store(true)
-		s.activeReactor.Store(nil)
-		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		err := s.reactor.Unbind(unbindCtx)
-		cancel()
-		if err != nil {
-			return fmt.Errorf("unbind reactor for replay: %w", err)
-		}
-		s.reactor = nil
+	if _, err := s.unbindIncumbent(ctx, "unbind reactor for replay"); err != nil {
+		return err
 	}
 
 	// Same reopen contract as Start: a Replay after Close must publish again.
@@ -725,16 +708,6 @@ func (s *Service) Close(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Wake any in-flight rebind worker so it releases the lifecycle lock
-	// promptly, then take lifecycle ownership and close retry admission
-	// together so no queued worker can restart the service after Close.
-	s.rebindRetryMu.Lock()
-	earlyCancel := s.rebindRetryCancel
-	s.rebindRetryMu.Unlock()
-	if earlyCancel != nil {
-		earlyCancel()
-	}
-
 	release, err := s.lockLifecycle(ctx)
 	if err != nil {
 		return err
@@ -880,6 +853,17 @@ func (s *Service) Ready(ctx context.Context) error {
 	}
 	if err := s.db.Ping(ctx); err != nil {
 		return fmt.Errorf("board read store ping: %w", err)
+	}
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if !s.ready.Load() {
+		return errors.New("board projector reactor is not ready")
+	}
+	if s.activeReactor.Load() != rPtr || s.consumerCreatedNS.Load() != expected {
+		return errors.New("board projector reactor binding changed")
+	}
+	if s.projectorFailed.Load() {
+		return errors.New("board projector is unavailable pending a verified rebind")
 	}
 	return nil
 }
@@ -1991,6 +1975,23 @@ func (s *Service) tryRebindRetryAttempt(ctx context.Context, failedGen uint64) (
 	if err := s.startWithLifecycleLock(ctx, false, false); err != nil {
 		return false, err
 	}
+	return true, nil
+}
+
+func (s *Service) unbindIncumbent(ctx context.Context, op string) (bool, error) {
+	if s.reactor == nil {
+		return false, nil
+	}
+	s.stoppedDuringReplay.Store(true)
+	s.activeReactor.Store(nil)
+	unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := s.reactor.Unbind(unbindCtx)
+	cancel()
+	if err != nil {
+		s.launchRebindRetry()
+		return true, fmt.Errorf("%s: %w", op, err)
+	}
+	s.reactor = nil
 	return true, nil
 }
 

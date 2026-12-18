@@ -1175,11 +1175,28 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			// Idle boards must still notice a destroyed session instead of
-			// heartbeating a revoked connection indefinitely.
+			// Idle boards must still notice a destroyed session or terminal
+			// projector failure instead of heartbeating indefinitely.
+			if h.service.ProjectorUnavailable() {
+				exitReason = "projector_unavailable"
+				return
+			}
 			if rebuilding {
 				if stillRebuilding, _ := h.service.rebuildState(); !stillRebuilding {
 					break
+				}
+			} else {
+				readyCtx, cancelReady := context.WithTimeout(streamCtx, defaultSSEWriteTimeout)
+				readyErr := h.service.Ready(readyCtx)
+				cancelReady()
+				if readyErr != nil {
+					if h.service.ProjectorUnavailable() {
+						exitReason = "projector_unavailable"
+						return
+					}
+					if stillRebuilding, _ := h.service.rebuildState(); stillRebuilding {
+						rebuilding = true
+					}
 				}
 			}
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
@@ -1916,7 +1933,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
 	}
-	if len(r.PostForm["completed"]) > 1 || len(r.PostForm["epoch"]) > 1 {
+	if len(r.PostForm["completed"]) > 1 || len(r.PostForm["epoch"]) > 1 || len(r.PostForm["clientId"]) > 1 {
 		return sigs, errUnsupportedCommandBody
 	}
 	sigs.Title = r.PostFormValue("title")
@@ -2019,6 +2036,7 @@ func validateJSONCommandFields(raw []byte) error {
 	}
 	completedCount := 0
 	epochCount := 0
+	clientIDCount := 0
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
@@ -2041,6 +2059,12 @@ func validateJSONCommandFields(raw []byte) error {
 		if strings.EqualFold(key, "epoch") {
 			epochCount++
 			if epochCount > 1 || bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+				return errUnsupportedCommandBody
+			}
+		}
+		if strings.EqualFold(key, "clientId") {
+			clientIDCount++
+			if clientIDCount > 1 {
 				return errUnsupportedCommandBody
 			}
 		}

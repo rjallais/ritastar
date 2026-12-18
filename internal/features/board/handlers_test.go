@@ -395,6 +395,100 @@ readyForAuthFlip:
 	if !strings.Contains(rec4.Body.String(), `"_accessMismatch":false`) {
 		t.Fatalf("expected _accessMismatch:false when SSR auth mode matches for same admin user, got:\n%s", rec4.Body.String())
 	}
+
+	t.Run("auth flip exits before heartbeat", func(t *testing.T) {
+		const (
+			longKeepalive = 10 * time.Second
+			exitDeadline  = 2 * time.Second
+		)
+		h2 := NewHandlers(svc, nil, log, false, "test-boot")
+		h2.SetKeepaliveInterval(longKeepalive)
+
+		enteredWait := make(chan struct{})
+		var waitOnce sync.Once
+		onWait2 := func() { waitOnce.Do(func() { close(enteredWait) }) }
+		h2.onStreamWait.Store(&onWait2)
+
+		exitReason2Ch := make(chan string, 4)
+		onExit2 := func(reason string) {
+			select {
+			case exitReason2Ch <- reason:
+			default:
+			}
+		}
+		h2.onStreamExit.Store(&onExit2)
+
+		r2 := chi.NewRouter()
+		RegisterRoutes(r2, h2)
+		srv2 := httptest.NewServer(r2)
+		defer srv2.Close()
+
+		reqAuthCtx, cancelAuthReq := context.WithTimeout(ctx, longKeepalive)
+		defer cancelAuthReq()
+		reqAuth, err := http.NewRequestWithContext(reqAuthCtx, http.MethodGet, srv2.URL+"/board/stream?a=admin&u=&auth=0", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		respAuth, err := srv2.Client().Do(reqAuth)
+		if err != nil {
+			t.Fatalf("GET /board/stream: %v", err)
+		}
+		defer respAuth.Body.Close()
+
+		liveAuthCh := make(chan struct{})
+		var sawKeepalive atomic.Bool
+		doneAuthCh := make(chan error, 1)
+		go func() {
+			scanner := bufio.NewScanner(respAuth.Body)
+			signaledLive := false
+			for scanner.Scan() {
+				line := scanner.Text()
+				if !signaledLive && strings.Contains(line, `"_accessMismatch":false`) {
+					signaledLive = true
+					close(liveAuthCh)
+				}
+				if strings.HasPrefix(line, ": keepalive") {
+					sawKeepalive.Store(true)
+				}
+			}
+			doneAuthCh <- scanner.Err()
+		}()
+
+		select {
+		case <-liveAuthCh:
+		case <-time.After(exitDeadline):
+			t.Fatal("timed out waiting for initial SSE live signal")
+		}
+		select {
+		case <-enteredWait:
+		case scanErr := <-doneAuthCh:
+			t.Fatalf("stream exited before entering subscription wait: %v", scanErr)
+		case <-time.After(exitDeadline):
+			t.Fatal("timed out waiting for stream to enter subscription wait")
+		}
+
+		h2.SetAuthEnabled(true)
+
+		select {
+		case scanErr := <-doneAuthCh:
+			if scanErr != nil {
+				t.Fatalf("stream read error after SetAuthEnabled(true): %v", scanErr)
+			}
+		case <-time.After(exitDeadline):
+			t.Fatal("stream did not exit before keepalive interval after SetAuthEnabled(true)")
+		}
+		if sawKeepalive.Load() {
+			t.Fatal("stream emitted keepalive heartbeat before exiting on auth flip")
+		}
+		select {
+		case gotReason := <-exitReason2Ch:
+			if gotReason != "auth_mode_changed" {
+				t.Fatalf("stream exit reason = %q, want %q", gotReason, "auth_mode_changed")
+			}
+		case <-time.After(exitDeadline):
+			t.Fatal("timed out waiting for recorded stream exit reason")
+		}
+	})
 }
 
 func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
@@ -797,6 +891,183 @@ func TestStreamRejectsFailedProjectorBeforeOpeningSSE(t *testing.T) {
 	}
 }
 
+func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "stream-ready.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const storeName = "ritastar-stream-ready"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), storeName))
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	h.SetKeepaliveInterval(20 * time.Millisecond)
+
+	waitCh := make(chan struct{}, 16)
+	onWait := func() {
+		select {
+		case waitCh <- struct{}{}:
+		default:
+		}
+	}
+	h.onStreamWait.Store(&onWait)
+	exitReasonCh := make(chan string, 4)
+	onExit := func(reason string) {
+		select {
+		case exitReasonCh <- reason:
+		default:
+		}
+	}
+	h.onStreamExit.Store(&onExit)
+
+	r := chi.NewRouter()
+	RegisterRoutes(r, h)
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	reqCtx, cancelReq := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.URL+"/board/stream", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET /board/stream: %v", err)
+	}
+	defer resp.Body.Close()
+
+	liveCh := make(chan struct{})
+	keepaliveCh := make(chan struct{}, 16)
+	doneCh := make(chan error, 1)
+	go func() {
+		scanner := bufio.NewScanner(resp.Body)
+		signaledLive := false
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !signaledLive && strings.Contains(line, `"_streamState":"live"`) {
+				signaledLive = true
+				close(liveCh)
+			}
+			if signaledLive && strings.HasPrefix(line, ": keepalive") {
+				select {
+				case keepaliveCh <- struct{}{}:
+				default:
+				}
+			}
+		}
+		doneCh <- scanner.Err()
+	}()
+
+	select {
+	case <-liveCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial SSE live signal")
+	}
+	select {
+	case <-waitCh:
+	case scanErr := <-doneCh:
+		t.Fatalf("stream exited before entering wait: %v", scanErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream wait")
+	}
+
+	// Recoverable replay must keep the open stream alive across keepalive ticks.
+	svc.ready.Store(false)
+	svc.hub.BeginReplay()
+	select {
+	case <-keepaliveCh:
+	case scanErr := <-doneCh:
+		t.Fatalf("stream closed during recoverable replay: %v", scanErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for keepalive during recoverable replay")
+	}
+	svc.hub.EndReplay()
+	svc.ready.Store(true)
+
+	// Deleting the durable consumer causes Ready() to latch projectorFailed on
+	// the next idle tick, closing the stream instead of heartbeating forever.
+	rPtr := svc.activeReactor.Load()
+	if rPtr == nil || *rPtr == nil {
+		t.Fatal("expected active reactor")
+	}
+	info, err := (*rPtr).Info(ctx)
+	if err != nil {
+		t.Fatalf("reactor.Info: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.DeleteConsumer(ctx, info.Name); err != nil {
+		t.Fatalf("stream.DeleteConsumer: %v", err)
+	}
+
+	select {
+	case scanErr := <-doneCh:
+		if scanErr != nil {
+			t.Fatalf("stream read error after consumer delete: %v", scanErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream to close after durable consumer failure")
+	}
+	select {
+	case gotReason := <-exitReasonCh:
+		if gotReason != "projector_unavailable" {
+			t.Fatalf("stream exit reason = %q, want %q", gotReason, "projector_unavailable")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for stream exit reason")
+	}
+}
+
 func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	t.Parallel()
 
@@ -974,9 +1245,20 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 		t.Fatalf("same-epoch stale-baseTitle rename status = %d, want 422; body=%q", rec.Code, rec.Body.String())
 	}
 	// 2b. Rename with matching epoch=2 and baseTitle=Alpha emits decision epoch in both _renameAcked and _renameSaved.
+	beforeRenameInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info before rename: %v", err)
+	}
 	renRec := postForm("/board/items/"+itemID+"/rename", "title=Beta&baseTitle=Alpha&actor=alice&epoch=2", true)
 	if renRec.Code != http.StatusOK {
 		t.Fatalf("same-epoch rename status = %d, want 200; body=%q", renRec.Code, renRec.Body.String())
+	}
+	afterRenameInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after rename: %v", err)
+	}
+	if afterRenameInfo.State.LastSeq <= beforeRenameInfo.State.LastSeq {
+		t.Fatalf("stream LastSeq after rename = %d, want > %d", afterRenameInfo.State.LastSeq, beforeRenameInfo.State.LastSeq)
 	}
 	var renamePatch struct {
 		RenameAcked map[string]string `json:"_renameAcked"`
@@ -1008,12 +1290,16 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing _renameSaved[%q] in patch: %+v", itemID, renamePatch.RenameSaved)
 	}
-	if saved.Title != "Beta" || saved.Seq == 0 || saved.Epoch != "2" {
-		t.Fatalf("_renameSaved[%q] = %+v, want {Title:Beta Seq:>0 Epoch:2}", itemID, saved)
+	if saved.Title != "Beta" || saved.Seq != afterRenameInfo.State.LastSeq || saved.Epoch != "2" {
+		t.Fatalf("_renameSaved[%q] = %+v, want {Title:Beta Seq:%d Epoch:2}", itemID, saved, afterRenameInfo.State.LastSeq)
 	}
 
 	// Bounded decide timeout must abort Evolve even when the caller context
 	// has a longer deadline, return 504 at the HTTP layer, and release the lifecycle gate.
+	beforeTimeoutInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info before decideTimeout: %v", err)
+	}
 	svc.decideTimeout = time.Nanosecond
 	toggleCtx, toggleCancel := context.WithTimeout(ctx, 2*time.Second)
 	defer toggleCancel()
@@ -1023,16 +1309,51 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	if toggleCtx.Err() != nil {
 		t.Fatalf("caller context expired before internal decideTimeout: %v", toggleCtx.Err())
 	}
+	afterDirectTimeoutInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after direct decideTimeout: %v", err)
+	}
+	if afterDirectTimeoutInfo.State.LastSeq != beforeTimeoutInfo.State.LastSeq {
+		t.Fatalf("stream LastSeq after direct decideTimeout = %d, want unchanged %d", afterDirectTimeoutInfo.State.LastSeq, beforeTimeoutInfo.State.LastSeq)
+	}
 	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=true&actor=alice&epoch=2", false); rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("toggle with expired decideTimeout status = %d, want 504; body=%q", rec.Code, rec.Body.String())
+	}
+	afterHTTPTimeoutInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after HTTP decideTimeout: %v", err)
+	}
+	if afterHTTPTimeoutInfo.State.LastSeq != beforeTimeoutInfo.State.LastSeq {
+		t.Fatalf("stream LastSeq after HTTP decideTimeout = %d, want unchanged %d", afterHTTPTimeoutInfo.State.LastSeq, beforeTimeoutInfo.State.LastSeq)
 	}
 	svc.decideTimeout = defaultDecideTimeout
 
 	// 3. Delete with matching epoch=2 succeeds (proving lifecycle gate was
 	// released after the timeout) and emits _deleteAcked.
 	delRec := postForm("/board/items/"+itemID+"/delete", "actor=alice&epoch=2", true)
-	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"_deleteAcked"`) {
-		t.Fatalf("same-epoch delete = (%d, %q), want 200 SSE with _deleteAcked", delRec.Code, delRec.Body.String())
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("same-epoch delete status = %d, want 200; body=%q", delRec.Code, delRec.Body.String())
+	}
+	var deletePatch struct {
+		DeleteAcked map[string]string `json:"_deleteAcked"`
+	}
+	var decodedDeletePatch bool
+	for line := range strings.SplitSeq(delRec.Body.String(), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: signals ")
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal([]byte(payload), &deletePatch); err != nil {
+			t.Fatalf("decode delete SSE signals %q: %v", payload, err)
+		}
+		decodedDeletePatch = true
+		break
+	}
+	if !decodedDeletePatch {
+		t.Fatalf("same-epoch delete SSE missing signals line:\n%s", delRec.Body.String())
+	}
+	if got := deletePatch.DeleteAcked[itemID]; got != "2" {
+		t.Fatalf("_deleteAcked[%q] = %q, want %q", itemID, got, "2")
 	}
 }
 
@@ -1145,5 +1466,47 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 		if !strings.Contains(buf.String(), wantAttr) || !strings.Contains(buf.String(), wantInput) {
 			t.Fatalf("rendered validation page missing captured epoch %d", captured)
 		}
+	}
+}
+
+func TestReadCommandInputRejectsRepeatedClientID(t *testing.T) {
+	t.Parallel()
+
+	h := &Handlers{}
+
+	// Form request with repeated clientId is rejected.
+	formReq := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title=Alpha&clientId=first&clientId=second"))
+	formReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := h.readCommandInput(httptest.NewRecorder(), formReq, false); !errors.Is(err, errUnsupportedCommandBody) {
+		t.Fatalf("repeated form clientId err = %v, want errUnsupportedCommandBody", err)
+	}
+
+	// Datastar JSON request with case-variant repeated clientId is rejected.
+	jsonReq := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader(`{"title":"Alpha","clientId":"first","clientid":"second"}`))
+	jsonReq.Header.Set("Content-Type", "application/json")
+	if _, err := h.readCommandInput(httptest.NewRecorder(), jsonReq, true); !errors.Is(err, errUnsupportedCommandBody) {
+		t.Fatalf("repeated JSON clientId err = %v, want errUnsupportedCommandBody", err)
+	}
+
+	// Single clientId and omitted clientId remain valid in both modes.
+	singleForm := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title=Alpha&clientId=id-1"))
+	singleForm.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	sigs, err := h.readCommandInput(httptest.NewRecorder(), singleForm, false)
+	if err != nil || sigs.ClientID != "id-1" {
+		t.Fatalf("single form clientId = (%+v, %v), want ClientID=id-1", sigs, err)
+	}
+
+	singleJSON := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader(`{"title":"Alpha","clientId":"id-2"}`))
+	singleJSON.Header.Set("Content-Type", "application/json")
+	sigs, err = h.readCommandInput(httptest.NewRecorder(), singleJSON, true)
+	if err != nil || sigs.ClientID != "id-2" {
+		t.Fatalf("single JSON clientId = (%+v, %v), want ClientID=id-2", sigs, err)
+	}
+
+	omittedJSON := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader(`{"title":"Alpha"}`))
+	omittedJSON.Header.Set("Content-Type", "application/json")
+	sigs, err = h.readCommandInput(httptest.NewRecorder(), omittedJSON, true)
+	if err != nil || sigs.ClientID != "" {
+		t.Fatalf("omitted JSON clientId = (%+v, %v), want ClientID=\"\"", sigs, err)
 	}
 }

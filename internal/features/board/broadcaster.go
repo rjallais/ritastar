@@ -232,6 +232,12 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 	return b.suppressBroadcast
 }
 
+const (
+	// maxPriorAppliedRanges bounds the number of non-adjacent applied sequence
+	// ranges retained for redelivery deduplication within an epoch.
+	maxPriorAppliedRanges = 256
+)
+
 // RecordDelivery counts a redelivered, already-checkpointed event toward
 // replay progress: it was applied in an earlier epoch so it must not
 // publish (no revision or scope change), but startup catch-up targets
@@ -240,6 +246,15 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 // already committed in the current epoch (seq above the epoch baseline
 // and at or below the projected sequence) was already counted by the
 // apply path, so it must not count again toward the sampled backlog.
+func (b *Broadcaster) appendPriorAppliedRangeLocked(r seqRange) {
+	if len(b.priorAppliedRanges) >= maxPriorAppliedRanges {
+		copy(b.priorAppliedRanges, b.priorAppliedRanges[1:])
+		b.priorAppliedRanges[len(b.priorAppliedRanges)-1] = r
+		return
+	}
+	b.priorAppliedRanges = append(b.priorAppliedRanges, r)
+}
+
 func (b *Broadcaster) inAppliedRangesLocked(seq uint64) bool {
 	if seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq {
 		return true
@@ -255,7 +270,7 @@ func (b *Broadcaster) inAppliedRangesLocked(seq uint64) bool {
 func (b *Broadcaster) RecordDelivery(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if (seq > b.replayBaseSeq && seq <= b.seq) || b.inAppliedRangesLocked(seq) {
+	if b.inAppliedRangesLocked(seq) {
 		return
 	}
 	if _, seen := b.recordedDeliveries[seq]; seen {
@@ -338,7 +353,7 @@ func (b *Broadcaster) Seed(seq uint64) {
 	if advanced {
 		if b.liveAppliedSeq == prevSeq {
 			if b.liveAppliedSeq > b.liveAppliedFloor {
-				b.priorAppliedRanges = append(b.priorAppliedRanges, seqRange{
+				b.appendPriorAppliedRangeLocked(seqRange{
 					floor: b.liveAppliedFloor,
 					seq:   b.liveAppliedSeq,
 				})
@@ -482,7 +497,7 @@ func (b *Broadcaster) PublishScopes(seq uint64, scopes ...string) {
 	if seq > prevSeq && b.liveAppliedSeq == prevSeq {
 		if seq > prevSeq+1 {
 			if b.liveAppliedSeq > b.liveAppliedFloor {
-				b.priorAppliedRanges = append(b.priorAppliedRanges, seqRange{
+				b.appendPriorAppliedRangeLocked(seqRange{
 					floor: b.liveAppliedFloor,
 					seq:   b.liveAppliedSeq,
 				})
