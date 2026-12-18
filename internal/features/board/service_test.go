@@ -956,6 +956,10 @@ func TestCreateItemWithIDRejectsPrunedDeletedID(t *testing.T) {
 	if _, _, _, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true); !errors.Is(err, ErrItemAlreadyExists) {
 		t.Fatalf("CreateItemWithID(pruned deleted-client-id) err = %v, want ErrItemAlreadyExists", err)
 	}
+	// A genuinely fresh client ID must still be accepted after the same purge.
+	if id, _, appended, err := svc.CreateItemWithID(ctx, "fresh-client-id", "Fresh Item", "alice", true); err != nil || !appended || id != "fresh-client-id" {
+		t.Fatalf("CreateItemWithID(fresh-client-id) after purge = (%q, %v, %v), want created", id, appended, err)
+	}
 	snap, err := svc.Snapshot(ctx)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
@@ -1277,6 +1281,94 @@ func TestReplayRejectsEvictingStreamRetention(t *testing.T) {
 	}
 	if err := svc.Ready(ctx); err != nil {
 		t.Fatalf("Ready after rejected Replay = %v, want incumbent intact", err)
+	}
+}
+
+func TestClearReplayIncompleteRejectsReplacedStreamDuringReplay(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-replaced-completion",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-replaced-completion"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Simulate active rebuild marker bound to original streamIdentityNS,
+	// then delete and recreate the stream before marker cleanup.
+	if err := svc.resetReactorCursor(ctx); err != nil {
+		t.Fatalf("resetReactorCursor: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	if err := js.DeleteStream(ctx, "ES_ritastar-replaced-completion"); err != nil {
+		t.Fatalf("js.DeleteStream: %v", err)
+	}
+	if _, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-replaced-completion",
+		Storage: jetstream.MemoryStorage,
+	}); err != nil {
+		t.Fatalf("recreate EnsureEventStore: %v", err)
+	}
+
+	err = svc.clearReplayIncomplete(ctx)
+	if err == nil || !strings.Contains(err.Error(), "stream replaced during replay") {
+		t.Fatalf("clearReplayIncomplete after stream replacement err = %v, want stream replaced during replay", err)
+	}
+	incomplete, err := svc.replayIncomplete(ctx)
+	if err != nil {
+		t.Fatalf("replayIncomplete: %v", err)
+	}
+	if !incomplete {
+		t.Fatal("incomplete marker was cleared despite stream replacement during replay")
 	}
 }
 

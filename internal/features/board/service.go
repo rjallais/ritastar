@@ -314,7 +314,8 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	}
 	s.readyMu.Unlock()
 
-	if s.reactor != nil {
+	hadIncumbent := s.reactor != nil
+	if hadIncumbent {
 		s.stoppedDuringReplay.Store(true)
 		s.activeReactor.Store(nil)
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -349,6 +350,35 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// does not apply there.
 	streamLastSeq, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
+		if hadIncumbent && ctx.Err() == nil {
+			if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
+				s.readyMu.Lock()
+				s.bound.Store(true)
+				complete := fbTarget == 0 || s.hub.ProjectedSeq() >= fbTarget
+				if !complete {
+					s.replayTarget.Store(fbTarget)
+				}
+				s.readyMu.Unlock()
+				if complete {
+					if clearErr := s.clearReplayIncomplete(ctx); clearErr == nil {
+						s.verifiedComplete.Store(true)
+						if s.hub.suppressingBroadcast() {
+							s.hub.EndReplay()
+						} else {
+							s.hub.NotifyAllScopes()
+						}
+						s.readyMu.Lock()
+						s.replayTarget.Store(0)
+						s.ready.Store(true)
+						s.readyMu.Unlock()
+					} else {
+						s.launchReplayRetry(0, s.replayGen.Load())
+					}
+				} else if !fbRebuilt {
+					s.launchReplayRetry(fbTarget, s.replayGen.Load())
+				}
+			}
+		}
 		return err
 	}
 	waitTarget := streamLastSeq
@@ -548,7 +578,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.replayTarget.Store(0)
 	s.readyMu.Unlock()
 
-	if s.reactor != nil {
+	hadIncumbent := s.reactor != nil
+	if hadIncumbent {
 		s.stoppedDuringReplay.Store(true)
 		s.activeReactor.Store(nil)
 		unbindCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -725,7 +756,8 @@ func (s *Service) Close(ctx context.Context) error {
 	s.cancelReplayRetry(true)
 	s.hub.Close()
 
-	if s.reactor != nil {
+	hadIncumbent := s.reactor != nil
+	if hadIncumbent {
 		if err := s.reactor.Unbind(ctx); err != nil {
 			// Retain the reactor handle and outstanding retry join so a
 			// later Close can finish draining them.
@@ -1475,12 +1507,13 @@ func (s *Service) decideWithDuplicateCreate(
 			return 0, false, sourceEpoch, false, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
-		if idempotentCreate && !agg.Exists && s.streamJS != nil {
-			if histErr := s.verifyReplayHistory(decideCtx); histErr != nil {
-				if errors.Is(histErr, errStreamHistoryIncomplete) {
-					return 0, false, sourceEpoch, false, ErrItemAlreadyExists
-				}
-				return 0, false, sourceEpoch, false, histErr
+		if idempotentCreate && !agg.Exists && s.db != nil {
+			used, usedErr := s.isUsedItemID(decideCtx, itemID)
+			if usedErr != nil {
+				return 0, false, sourceEpoch, false, usedErr
+			}
+			if used {
+				return 0, false, sourceEpoch, false, ErrItemAlreadyExists
 			}
 		}
 
@@ -1508,6 +1541,11 @@ func (s *Service) decideWithDuplicateCreate(
 			}
 		}
 		if err == nil {
+			if _, isCreate := payload.(*CmdCreateItem); isCreate && s.db != nil {
+				if recErr := s.recordUsedItemID(decideCtx, itemID); recErr != nil {
+					s.log.WarnContext(decideCtx, "record used item ID", slog.String("id", itemID), slog.Any("error", recErr))
+				}
+			}
 			// Append is fenced by the gate + epoch precondition above:
 			// release before the projection wait so other commands and
 			// Close are not blocked for the wait's duration. waitSynced
@@ -1621,6 +1659,9 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 
 		summary, err := applyEventProjection(tx, itemID, int64(seq), actor, occurredAt, e)
 		if err != nil {
+			return err
+		}
+		if err := markUsedItemIDTx(tx, itemID); err != nil {
 			return err
 		}
 
@@ -2374,6 +2415,54 @@ func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) erro
 	return err
 }
 
+const usedItemIDsTableDDL = `CREATE TABLE IF NOT EXISTS projection_used_item_ids (item_id TEXT PRIMARY KEY)`
+
+func execUsedItemIDsDDL(tx *sqlite.Conn) error {
+	stmt := tx.Prep(usedItemIDsTableDDL)
+	defer func() { _ = stmt.Finalize() }()
+	_, err := stmt.Step()
+	return err
+}
+
+func markUsedItemIDTx(tx *sqlite.Conn, itemID string) error {
+	if err := execUsedItemIDsDDL(tx); err != nil {
+		return err
+	}
+	stmt := tx.Prep(`INSERT OR IGNORE INTO projection_used_item_ids (item_id) VALUES (?)`)
+	defer func() { _ = stmt.Finalize() }()
+	stmt.BindText(1, itemID)
+	_, err := stmt.Step()
+	return err
+}
+
+func (s *Service) recordUsedItemID(ctx context.Context, itemID string) error {
+	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		return markUsedItemIDTx(tx, itemID)
+	})
+}
+
+func (s *Service) isUsedItemID(ctx context.Context, itemID string) (bool, error) {
+	var used bool
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_used_item_ids'`)
+		defer func() { _ = tblStmt.Finalize() }()
+		hasTbl, err := tblStmt.Step()
+		if err != nil || !hasTbl {
+			return err
+		}
+		stmt := tx.Prep(`SELECT 1 FROM projection_used_item_ids WHERE item_id = ?`)
+		defer func() { _ = stmt.Finalize() }()
+		stmt.BindText(1, itemID)
+		hasRow, err := stmt.Step()
+		if err != nil {
+			return err
+		}
+		used = hasRow
+		return nil
+	})
+	return used, err
+}
+
 const rebuildStateTableDDL = `CREATE TABLE IF NOT EXISTS projection_rebuild_state (reactor_name TEXT PRIMARY KEY, incomplete INTEGER NOT NULL)`
 
 func execRebuildStateDDL(tx *sqlite.Conn) error {
@@ -2447,6 +2536,40 @@ func (s *Service) adoptReplayMarkerGen(ctx context.Context, expected, gen uint64
 	return adopted, err
 }
 
+// verifyReplayCompletionSource checks that an active rebuild's stream history
+// is still intact and still belongs to the validated stream identity recorded
+// in streamIdentityNS before clearing the incomplete marker.
+func (s *Service) verifyReplayCompletionSource(ctx context.Context) error {
+	if s.streamJS == nil {
+		return nil
+	}
+	incomplete, err := s.replayIncomplete(ctx)
+	if err != nil {
+		return err
+	}
+	if !incomplete {
+		return nil
+	}
+	if err := s.verifyReplayHistory(ctx); err != nil {
+		return err
+	}
+	if expectedNS := s.streamIdentityNS.Load(); expectedNS != 0 {
+		liveNS, err := s.liveStreamCreatedNS(ctx)
+		if err != nil {
+			return fmt.Errorf("verify replay stream %q: %w", s.streamName, err)
+		}
+		if liveNS != expectedNS {
+			s.bindMu.Lock()
+			if s.streamIdentityNS.Load() == expectedNS {
+				s.projectorFailed.Store(true)
+			}
+			s.bindMu.Unlock()
+			return fmt.Errorf("cannot complete replay %q: stream replaced during replay", s.streamName)
+		}
+	}
+	return nil
+}
+
 // clearReplayIncompleteGen deletes the marker only if it still carries
 // gen: a stale completion worker from a previous lifecycle must not
 // delete a newer lifecycle's marker. When a rebuild marker is active and
@@ -2454,14 +2577,8 @@ func (s *Service) adoptReplayMarkerGen(ctx context.Context, expected, gen uint64
 // clearing the marker so mid-rebuild retention eviction cannot mark a
 // partial rebuild complete.
 func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) error {
-	if s.streamJS != nil {
-		if incomplete, err := s.replayIncomplete(ctx); err != nil {
-			return err
-		} else if incomplete {
-			if err := s.verifyReplayHistory(ctx); err != nil {
-				return err
-			}
-		}
+	if err := s.verifyReplayCompletionSource(ctx); err != nil {
+		return err
 	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
@@ -2477,14 +2594,8 @@ func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) erro
 }
 
 func (s *Service) clearReplayIncomplete(ctx context.Context) error {
-	if s.streamJS != nil {
-		if incomplete, err := s.replayIncomplete(ctx); err != nil {
-			return err
-		} else if incomplete {
-			if err := s.verifyReplayHistory(ctx); err != nil {
-				return err
-			}
-		}
+	if err := s.verifyReplayCompletionSource(ctx); err != nil {
+		return err
 	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
 		if err := execRebuildStateDDL(tx); err != nil {
