@@ -1618,6 +1618,32 @@ func (s *Service) decideWithDuplicateCreate(
 				waitSeq := cmp.Or(agg.CreatedSeq, evolveSeq)
 				releaseGate()
 				synced := s.waitSynced(ctx, waitSeq, sourceEpoch)
+				if synced && s.db != nil {
+					var checkpoint int64
+					var found bool
+					readErr := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+						cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+						if err != nil {
+							return err
+						}
+						checkpoint = cp
+						stmt := tx.Prep(`SELECT 1 FROM items WHERE id = ?`)
+						defer func() { _ = stmt.Finalize() }()
+						stmt.BindText(1, itemID)
+						hasRow, err := stmt.Step()
+						if err != nil {
+							return err
+						}
+						found = hasRow
+						return nil
+					})
+					if readErr != nil {
+						return waitSeq, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
+					}
+					if checkpoint >= int64(waitSeq) && !found {
+						return evolveSeq, false, sourceEpoch, false, ErrItemAlreadyExists
+					}
+				}
 				return waitSeq, synced, sourceEpoch, false, nil
 			}
 			return evolveSeq, false, sourceEpoch, false, ErrItemAlreadyExists
@@ -1667,8 +1693,8 @@ func (s *Service) decideWithDuplicateCreate(
 				if readErr != nil {
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
 				}
-				if checkpoint >= int64(evolveSeq) {
-					if !found || projTitle != agg.Title || projCompleted != agg.Completed || projLastSeq != int64(evolveSeq) {
+				if checkpoint >= int64(evolveSeq) && found && projLastSeq == int64(evolveSeq) {
+					if projTitle != agg.Title || projCompleted != agg.Completed {
 						return evolveSeq, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
 					}
 				}

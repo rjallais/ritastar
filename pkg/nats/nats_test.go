@@ -54,7 +54,7 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 
 	linkPath := filepath.Join(aDir, "link")
-	if err := syncIntermediateSymlinkParents(linkPath, syncChain); err != nil {
+	if _, err := syncIntermediateSymlinkParents(linkPath, syncChain); err != nil {
 		t.Fatalf("syncIntermediateSymlinkParents: %v", err)
 	}
 	if _, ok := synced[aDir]; !ok {
@@ -70,7 +70,7 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 
 	clear(synced)
 	nestedLinkPath := filepath.Join(aDir, "nested-link")
-	if err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain); err != nil {
+	if _, err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain); err != nil {
 		t.Fatalf("syncIntermediateSymlinkParents(nested-link): %v", err)
 	}
 	if _, ok := synced[xDeep]; !ok {

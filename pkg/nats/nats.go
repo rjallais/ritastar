@@ -58,7 +58,11 @@ func syncStoreDirsAfterInit(storeDir string, syncFn func(string) error) error {
 // symlinks like a/link1 -> ../mid/link2 -> ../real). Target components are
 // processed in order so each symlink is followed before applying any
 // subsequent "..".
-func syncIntermediateSymlinkParents(path string, syncChain func(string) error) error {
+func syncIntermediateSymlinkParents(path string, syncChain func(string) error) (string, error) {
+	return walkSymlinkPath(path, syncChain, false)
+}
+
+func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuffix bool) (string, error) {
 	const maxSymlinks = 255
 	vol := filepath.VolumeName(path)
 	rest := path[len(vol):]
@@ -70,7 +74,7 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 		prefix = vol
 	}
 	if rest == "" {
-		return nil
+		return prefix, nil
 	}
 
 	parts := strings.Split(rest, string(filepath.Separator))
@@ -90,8 +94,10 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 				// of: the configured symlink path still depends on that entry
 				// existing even though it is outside the final ancestor chain.
 				parent := filepath.Dir(prefix)
-				if err := syncChain(parent); err != nil {
-					return err
+				if syncChain != nil {
+					if err := syncChain(parent); err != nil {
+						return "", err
+					}
 				}
 				prefix = parent
 			}
@@ -101,19 +107,34 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 		next := filepath.Join(prefix, part)
 		fi, err := os.Lstat(next)
 		if err != nil {
-			return fmt.Errorf("lstat nats store path %q: %w", next, err)
+			if allowMissingSuffix && errors.Is(err, os.ErrNotExist) {
+				prefix = next
+				for _, rem := range parts {
+					if rem == "" || rem == "." {
+						continue
+					}
+					if rem == ".." {
+						return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+					}
+					prefix = filepath.Join(prefix, rem)
+				}
+				return prefix, nil
+			}
+			return "", fmt.Errorf("lstat nats store path %q: %w", next, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			linksFollowed++
 			if linksFollowed > maxSymlinks {
-				return fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+				return "", fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
 			}
-			if err := syncChain(filepath.Dir(next)); err != nil {
-				return err
+			if syncChain != nil {
+				if err := syncChain(filepath.Dir(next)); err != nil {
+					return "", err
+				}
 			}
 			target, err := os.Readlink(next)
 			if err != nil {
-				return fmt.Errorf("readlink nats store path %q: %w", next, err)
+				return "", fmt.Errorf("readlink nats store path %q: %w", next, err)
 			}
 			tVol := filepath.VolumeName(target)
 			tRest := target[len(tVol):]
@@ -128,9 +149,12 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) e
 			parts = append(tParts, parts...)
 			continue
 		}
+		if len(parts) > 0 && !fi.IsDir() {
+			return "", fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, next)
+		}
 		prefix = next
 	}
-	return nil
+	return prefix, nil
 }
 
 // Config controls the embedded NATS JetStream server.
@@ -186,10 +210,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		ambiguousDotDot := false
 		for _, part := range parts {
 			if part == ".." {
-				if resetting {
+				if resetting || (isRooted && !sawNamed) {
 					return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
 				}
-				if sawNamed || isRooted {
+				if sawNamed {
 					ambiguousDotDot = true
 				}
 				continue
@@ -199,9 +223,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 		}
 		if ambiguousDotDot {
-			resolved, err := filepath.EvalSymlinks(rawStoreDir)
+			resolved, err := walkSymlinkPath(rawStoreDir, nil, true)
 			if err != nil {
-				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path: %w", rawStoreDir, err)
 			}
 			rawStoreDir = resolved
 			volume = filepath.VolumeName(rawStoreDir)
@@ -295,13 +319,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if err := syncChain(existing); err != nil {
 				return nil, err
 			}
-			if err := syncIntermediateSymlinkParents(existing, syncChain); err != nil {
+			resolvedExisting, err := syncIntermediateSymlinkParents(existing, syncChain)
+			if err != nil {
 				return nil, err
 			}
-			if resolvedExisting, err := filepath.EvalSymlinks(existing); err == nil {
-				if err := syncChain(resolvedExisting); err != nil {
-					return nil, err
-				}
+			if err := syncChain(resolvedExisting); err != nil {
+				return nil, err
 			}
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
@@ -332,13 +355,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			return nil, err
 		}
 		// Walk symlinks hop-by-hop so intermediate symlink parent directories
-		// (e.g. a/link1 -> ../mid/link2 -> ../real) are also synced.
-		if err := syncIntermediateSymlinkParents(storeDir, syncChain); err != nil {
-			return nil, err
-		}
-		resolvedDir, err := filepath.EvalSymlinks(storeDir)
+		// (e.g. a/link1 -> ../mid/link2 -> ../real) are also synced, and use
+		// the walker's physical path (preserving the link's volume on Windows
+		// for volume-less rooted targets).
+		resolvedDir, err := syncIntermediateSymlinkParents(storeDir, syncChain)
 		if err != nil {
-			return nil, fmt.Errorf("resolve nats store dir %q: %w", storeDir, err)
+			return nil, err
 		}
 		if err := syncChain(resolvedDir); err != nil {
 			return nil, err
@@ -360,12 +382,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// If the jetstream child is (or contains) a symlink, sync the
 		// resolved ancestor chain too: the entry that must be durable
 		// may live in the redirect target's parent, not in storeDir.
-		if err := syncIntermediateSymlinkParents(jetstreamDir, syncChain); err != nil {
-			return nil, err
-		}
-		resolvedJetstreamDir, err := filepath.EvalSymlinks(jetstreamDir)
+		resolvedJetstreamDir, err := syncIntermediateSymlinkParents(jetstreamDir, syncChain)
 		if err != nil {
-			return nil, fmt.Errorf("resolve jetstream store dir %q: %w", jetstreamDir, err)
+			return nil, err
 		}
 		if err := syncChain(resolvedJetstreamDir); err != nil {
 			return nil, err

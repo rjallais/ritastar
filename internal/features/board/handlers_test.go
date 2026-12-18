@@ -541,7 +541,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch`,
 		`const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid);`,
 		`if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.';`,
-		`if (t === 'error' && (st === '409' || st === '413')) $_boardError = '';`,
+		`if (!(t === 'error' && (st === '409' || st === '413'))) $_boardError = 'Could not confirm the new item. Check the board or try again.';`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
