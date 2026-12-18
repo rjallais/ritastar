@@ -67,9 +67,9 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 	vol := filepath.VolumeName(path)
 	rest := path[len(vol):]
 	var prefix string
-	if strings.HasPrefix(rest, string(filepath.Separator)) {
+	if len(rest) > 0 && isPathSeparator(rune(rest[0])) {
 		prefix = vol + string(filepath.Separator)
-		rest = strings.TrimLeft(rest, string(filepath.Separator))
+		rest = strings.TrimLeftFunc(rest, isPathSeparator)
 	} else {
 		prefix = vol
 	}
@@ -77,7 +77,7 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 		return prefix, nil
 	}
 
-	parts := strings.Split(rest, string(filepath.Separator))
+	parts := strings.FieldsFunc(rest, isPathSeparator)
 	linksFollowed := 0
 
 	for len(parts) > 0 {
@@ -138,14 +138,14 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 			}
 			tVol := filepath.VolumeName(target)
 			tRest := target[len(tVol):]
-			if filepath.IsAbs(target) || strings.HasPrefix(tRest, string(filepath.Separator)) {
+			if filepath.IsAbs(target) || (len(tRest) > 0 && isPathSeparator(rune(tRest[0]))) {
 				if tVol == "" {
 					tVol = filepath.VolumeName(next)
 				}
 				prefix = tVol + string(filepath.Separator)
-				tRest = strings.TrimLeft(tRest, string(filepath.Separator))
+				tRest = strings.TrimLeftFunc(tRest, isPathSeparator)
 			}
-			tParts := strings.Split(tRest, string(filepath.Separator))
+			tParts := strings.FieldsFunc(tRest, isPathSeparator)
 			parts = append(tParts, parts...)
 			continue
 		}
@@ -222,8 +222,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				sawNamed = true
 			}
 		}
+		var traversedParents []string
 		if ambiguousDotDot {
-			resolved, err := walkSymlinkPath(rawStoreDir, nil, true)
+			recordParent := func(dir string) error {
+				abs, err := filepath.Abs(dir)
+				if err != nil {
+					return err
+				}
+				traversedParents = append(traversedParents, abs)
+				return nil
+			}
+			resolved, err := walkSymlinkPath(rawStoreDir, recordParent, true)
 			if err != nil {
 				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path: %w", rawStoreDir, err)
 			}
@@ -364,6 +373,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 		if err := syncChain(resolvedDir); err != nil {
 			return nil, err
+		}
+		for _, p := range traversedParents {
+			if err := syncChain(p); err != nil {
+				return nil, err
+			}
 		}
 		// Create the jetstream child NATS will use and sync its parent
 		// entry before the listener opens: NATS otherwise creates it via

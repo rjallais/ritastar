@@ -1693,8 +1693,11 @@ func (s *Service) decideWithDuplicateCreate(
 				if readErr != nil {
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
 				}
-				if checkpoint >= int64(evolveSeq) && found && projLastSeq == int64(evolveSeq) {
-					if projTitle != agg.Title || projCompleted != agg.Completed {
+				if checkpoint >= int64(evolveSeq) {
+					if !found {
+						return evolveSeq, false, sourceEpoch, false, ErrItemNotFound
+					}
+					if projLastSeq == int64(evolveSeq) && (projTitle != agg.Title || projCompleted != agg.Completed) {
 						return evolveSeq, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
 					}
 				}
