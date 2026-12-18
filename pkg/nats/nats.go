@@ -224,15 +224,25 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 		var traversedParents []string
 		if ambiguousDotDot {
-			recordParent := func(dir string) error {
-				abs, err := filepath.Abs(dir)
+			walkTarget := rawStoreDir
+			if !isRooted && volume == "" {
+				wd, err := os.Getwd()
 				if err != nil {
-					return err
+					return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
 				}
-				traversedParents = append(traversedParents, abs)
+				physWD, err := filepath.EvalSymlinks(wd)
+				if err != nil {
+					return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
+				}
+				// Preserve raw ".." components so walkSymlinkPath follows each
+				// symlink before applying parent traversal.
+				walkTarget = physWD + string(filepath.Separator) + rawStoreDir
+			}
+			recordParent := func(dir string) error {
+				traversedParents = append(traversedParents, filepath.Clean(dir))
 				return nil
 			}
-			resolved, err := walkSymlinkPath(rawStoreDir, recordParent, true)
+			resolved, err := walkSymlinkPath(walkTarget, recordParent, true)
 			if err != nil {
 				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path: %w", rawStoreDir, err)
 			}

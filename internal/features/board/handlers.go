@@ -957,6 +957,16 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	var lastSentSeq uint64
 	var lastSentGen uint64
 	var hasSent bool
+	var hasSSRBaseline bool
+	if sStr, gStr := strings.TrimSpace(r.URL.Query().Get("s")), strings.TrimSpace(r.URL.Query().Get("g")); sStr != "" && gStr != "" {
+		if sVal, errS := strconv.ParseUint(sStr, 10, 64); errS == nil {
+			if gVal, errG := strconv.ParseUint(gStr, 10, 64); errG == nil {
+				lastSentSeq = sVal
+				lastSentGen = gVal
+				hasSSRBaseline = true
+			}
+		}
+	}
 
 	// The stream URL carries the access tier the page was rendered with.
 	// If it no longer matches this connection's tier (e.g. the session was
@@ -1102,7 +1112,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			// still suppressed by digest.
 			firstRender := primedPending
 			primedPending = false
-			if hasSent && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
+			if (hasSent || hasSSRBaseline) && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
 				// Older frame within the same rebuild generation (a
 				// delayed render racing a newer cached frame): skip it
 				// so frames never move backward. The baseline resets
@@ -1186,11 +1196,18 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if fn := h.onStreamIdleCheck.Load(); fn != nil && *fn != nil {
 				(*fn)()
 			}
-			if h.service.ProjectorUnavailable() || (h.service.stoppedDuringReplay.Load() && !h.service.isRebuilding()) {
+			if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load()) && !h.service.isRebuilding() {
 				exitReason = "projector_unavailable"
 				return
 			}
 			if rebuilding {
+				probeCtx, cancelProbe := context.WithTimeout(streamCtx, defaultSSEWriteTimeout)
+				missingErr := h.service.probeActiveConsumer(probeCtx)
+				cancelProbe()
+				if missingErr != nil {
+					exitReason = "projector_unavailable"
+					return
+				}
 				if stillRebuilding, _ := h.service.rebuildState(); !stillRebuilding {
 					break
 				}
@@ -1841,6 +1858,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		Board:       view,
 		BoardHTML:   boardHTML,
 		BoardDigest: boardDigest,
+		BoardGen:    h.service.rebuildGeneration(),
 		AuthEnabled: authEnabled,
 		CanMutate:     access >= boardAccessMember,
 		Actor:         opts.actor,

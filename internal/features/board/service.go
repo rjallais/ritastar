@@ -786,6 +786,39 @@ func (s *Service) Close(ctx context.Context) error {
 	}
 }
 
+// probeActiveConsumer checks whether the currently bound durable consumer still
+// exists during an active replay rebuild, latching projectorFailed when missing.
+func (s *Service) probeActiveConsumer(ctx context.Context) error {
+	s.bindMu.Lock()
+	rPtr := s.activeReactor.Load()
+	expected := s.consumerCreatedNS.Load()
+	s.bindMu.Unlock()
+	if rPtr == nil || *rPtr == nil {
+		return nil
+	}
+	info, err := (*rPtr).Info(ctx)
+	if err != nil {
+		if errors.Is(err, rita.ErrReactorNotFound) || errors.Is(err, jetstream.ErrConsumerNotFound) {
+			s.bindMu.Lock()
+			if s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected {
+				s.projectorFailed.Store(true)
+			}
+			s.bindMu.Unlock()
+			return fmt.Errorf("board projector reactor missing during replay: %w", err)
+		}
+		return nil
+	}
+	if info != nil && expected != 0 && info.Created.UnixNano() != expected {
+		s.bindMu.Lock()
+		if s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected {
+			s.projectorFailed.Store(true)
+		}
+		s.bindMu.Unlock()
+		return errors.New("board projector reactor consumer was replaced during replay")
+	}
+	return nil
+}
+
 // Ready reports whether the board projector reactor is bound and its backing SQLite store responds.
 func (s *Service) Ready(ctx context.Context) error {
 	if s == nil {
@@ -1282,6 +1315,13 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 			if coverageErr == nil && !covered {
 				retainedUncovered = true
 			}
+			if coverageErr == nil && !retainedUncovered {
+				var recoverable bool
+				recoverable, coverageErr = s.liveRowsRecoverable(ctx)
+				if coverageErr == nil && !recoverable {
+					retainedUncovered = true
+				}
+			}
 		}
 		if err != nil || streamErr != nil || coverageErr != nil || consumerReplaced || streamReplaced || retainedUncovered {
 			// Open the callback gate as rejected before Unbind so any
@@ -1616,6 +1656,7 @@ func (s *Service) decideWithDuplicateCreate(
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && actorMatches {
 				waitSeq := cmp.Or(agg.CreatedSeq, evolveSeq)
+				genBefore := s.rebuildGeneration()
 				releaseGate()
 				synced := s.waitSynced(ctx, waitSeq, sourceEpoch)
 				if synced && s.db != nil {
@@ -1640,7 +1681,10 @@ func (s *Service) decideWithDuplicateCreate(
 					if readErr != nil {
 						return waitSeq, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
 					}
-					if checkpoint >= int64(waitSeq) && !found {
+					if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genBefore || checkpoint < int64(waitSeq) {
+						return waitSeq, false, sourceEpoch, false, nil
+					}
+					if !found {
 						return evolveSeq, false, sourceEpoch, false, ErrItemAlreadyExists
 					}
 				}
@@ -1663,6 +1707,7 @@ func (s *Service) decideWithDuplicateCreate(
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
 			// Release the gate before that wait (see append path).
+			genBefore := s.rebuildGeneration()
 			releaseGate()
 			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
 			if synced && s.db != nil {
@@ -1693,13 +1738,14 @@ func (s *Service) decideWithDuplicateCreate(
 				if readErr != nil {
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
 				}
-				if checkpoint >= int64(evolveSeq) {
-					if !found {
-						return evolveSeq, false, sourceEpoch, false, ErrItemNotFound
-					}
-					if projLastSeq == int64(evolveSeq) && (projTitle != agg.Title || projCompleted != agg.Completed) {
-						return evolveSeq, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
-					}
+				if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genBefore || checkpoint < int64(evolveSeq) {
+					return evolveSeq, false, sourceEpoch, false, nil
+				}
+				if !found {
+					return evolveSeq, false, sourceEpoch, false, ErrItemNotFound
+				}
+				if projLastSeq == int64(evolveSeq) && (projTitle != agg.Title || projCompleted != agg.Completed) {
+					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
 				}
 			}
 			return evolveSeq, synced, sourceEpoch, false, nil
