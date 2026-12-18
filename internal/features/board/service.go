@@ -1274,7 +1274,16 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 		}
 		consumerReplaced := postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS
 		streamReplaced := streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
-		if err != nil || streamErr != nil || consumerReplaced || streamReplaced {
+		var coverageErr error
+		retainedUncovered := false
+		if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && expectedCreatedNS != 0 {
+			var covered bool
+			covered, coverageErr = s.unappliedEventsCovered(ctx)
+			if coverageErr == nil && !covered {
+				retainedUncovered = true
+			}
+		}
+		if err != nil || streamErr != nil || coverageErr != nil || consumerReplaced || streamReplaced || retainedUncovered {
 			// Open the callback gate as rejected before Unbind so any
 			// delivery already waiting on it returns an error without
 			// mutating the projection.
@@ -1290,6 +1299,10 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 				lastErr = fmt.Errorf("verify reactor %q after bind: %w", ReactorName, err)
 			} else if streamErr != nil {
 				lastErr = fmt.Errorf("verify stream %q after bind: %w", s.streamName, streamErr)
+			} else if coverageErr != nil {
+				return nil, 0, 0, 0, fmt.Errorf("verify retained history after bind: %w", coverageErr)
+			} else if retainedUncovered {
+				return nil, 0, 0, 0, fmt.Errorf("unapplied events missing after bind: %w", errStreamHistoryIncomplete)
 			} else if streamReplaced {
 				return nil, 0, 0, 0, fmt.Errorf("stream %q replaced during bind: %w", s.streamName, errReactorIdentityMismatch)
 			} else if expectedCreatedNS != 0 {
@@ -1626,6 +1639,40 @@ func (s *Service) decideWithDuplicateCreate(
 			// Release the gate before that wait (see append path).
 			releaseGate()
 			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
+			if synced && s.db != nil {
+				var checkpoint int64
+				var found bool
+				var projTitle string
+				var projCompleted bool
+				var projLastSeq int64
+				readErr := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+					cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+					if err != nil {
+						return err
+					}
+					checkpoint = cp
+					stmt := tx.Prep(`SELECT title, completed, last_seq FROM items WHERE id = ?`)
+					defer func() { _ = stmt.Finalize() }()
+					stmt.BindText(1, itemID)
+					hasRow, err := stmt.Step()
+					if err != nil || !hasRow {
+						return err
+					}
+					found = true
+					projTitle = stmt.ColumnText(0)
+					projCompleted = stmt.ColumnInt64(1) != 0
+					projLastSeq = stmt.ColumnInt64(2)
+					return nil
+				})
+				if readErr != nil {
+					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
+				}
+				if checkpoint >= int64(evolveSeq) {
+					if !found || projTitle != agg.Title || projCompleted != agg.Completed || projLastSeq != int64(evolveSeq) {
+						return evolveSeq, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
+					}
+				}
+			}
 			return evolveSeq, synced, sourceEpoch, false, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {

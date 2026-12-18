@@ -1092,6 +1092,12 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("js.Stream: %v", err)
 	}
+	var releaseIdleCheckOnce sync.Once
+	releaseIdleCheck := func() {
+		releaseIdleCheckOnce.Do(func() { close(releaseIdleCheckCh) })
+	}
+	defer releaseIdleCheck()
+
 	// Pause the handler deterministically right before its next readiness
 	// check, delete the durable consumer, enable post-deletion counting,
 	// then release the handler so valid pre-delete heartbeats cannot be
@@ -1105,11 +1111,11 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 		t.Fatal("timed out waiting for idle check before consumer delete")
 	}
 	if err := stream.DeleteConsumer(ctx, info.Name); err != nil {
-		close(releaseIdleCheckCh)
+		releaseIdleCheck()
 		t.Fatalf("stream.DeleteConsumer: %v", err)
 	}
 	deletePhase.Store(true)
-	close(releaseIdleCheckCh)
+	releaseIdleCheck()
 
 	select {
 	case scanErr := <-doneCh:

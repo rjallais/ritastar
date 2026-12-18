@@ -183,16 +183,31 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		isRooted := filepath.IsAbs(rawStoreDir) || (len(rest) > 0 && isPathSeparator(rune(rest[0])))
 		resetting := cfg.ClearData && explicitStoreDir
 		sawNamed := false
+		ambiguousDotDot := false
 		for _, part := range parts {
 			if part == ".." {
-				if resetting || sawNamed || isRooted {
+				if resetting {
 					return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+				}
+				if sawNamed || isRooted {
+					ambiguousDotDot = true
 				}
 				continue
 			}
 			if part != "." {
 				sawNamed = true
 			}
+		}
+		if ambiguousDotDot {
+			resolved, err := filepath.EvalSymlinks(rawStoreDir)
+			if err != nil {
+				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+			}
+			rawStoreDir = resolved
+			volume = filepath.VolumeName(rawStoreDir)
+			rest = rawStoreDir[len(volume):]
+			parts = strings.FieldsFunc(rest, isPathSeparator)
+			isRooted = filepath.IsAbs(rawStoreDir) || (len(rest) > 0 && isPathSeparator(rune(rest[0])))
 		}
 		if resetting {
 			if volume != "" && len(parts) == 0 {

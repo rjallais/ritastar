@@ -882,12 +882,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		defer h.guestStreams.Add(-1)
 	}
 
-	// A stopped or failed projector (Close or Ready failure with no verified
-	// replacement binding) must not admit live streams: report unavailable
-	// instead of announcing "live" and sending heartbeats with no board frames.
-	// Streams waiting through an active replay are unaffected (neither flag
-	// is set then).
-	if h.service.ProjectorUnavailable() && !h.service.isRebuilding() {
+	// A stopped, failed, or unverified-after-startup projector with no active
+	// rebuild must not admit live streams: report unavailable instead of
+	// announcing "live" and sending heartbeats with no board frames.
+	// Streams waiting through an active replay are unaffected.
+	if (h.service.ProjectorUnavailable() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.isRebuilding() {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
@@ -1485,11 +1484,11 @@ func (h *Handlers) mutateItem(
 		case errors.Is(err, ErrInvalidItemID):
 			http.Error(w, err.Error(), http.StatusBadRequest)
 		case errors.Is(err, ErrStaleEpoch):
-			h.respondStaleEpochError(w, r, isDatastar, "", id, nil)
+			h.respondStaleEpochError(w, r, isDatastar, "", id, expectedEpoch)
 			return
 		case errors.Is(err, ErrItemNotFound):
 			if isDatastar {
-				h.respondStaleItemError(w, r, "", id, nil)
+				h.respondStaleItemError(w, r, "", id, expectedEpoch)
 				return
 			}
 			http.Error(w, err.Error(), http.StatusNotFound)
@@ -1549,7 +1548,11 @@ func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request
 		"_boardError": staleEpochMessage,
 	}
 	if staleDeleteID != "" {
-		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
+		if expectedEpoch != nil {
+			patch["_deleteStale"] = map[string]string{staleDeleteID: strconv.FormatUint(*expectedEpoch, 10)}
+		} else {
+			patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
+		}
 	}
 	if settledRenameID != "" {
 		epochStr := ""
@@ -1582,7 +1585,11 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 		"_boardError": "That item was already deleted or no longer exists.",
 	}
 	if staleDeleteID != "" {
-		patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
+		if expectedEpoch != nil {
+			patch["_deleteStale"] = map[string]string{staleDeleteID: strconv.FormatUint(*expectedEpoch, 10)}
+		} else {
+			patch["_deleteStale"] = map[string]bool{staleDeleteID: true}
+		}
 	}
 	if settledRenameID != "" {
 		epochStr := ""
