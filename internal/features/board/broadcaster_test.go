@@ -870,6 +870,13 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	if got := b4.Replayed(); got != 2 {
 		t.Fatalf("Replayed after gap RecordDelivery(13) x2 = %d, want 2", got)
 	}
+	b4.Publish(16)
+	b4.Publish(17)
+	b4.Seed(17)
+	b4.RecordDelivery(16)
+	if got := b4.Replayed(); got != 4 {
+		t.Fatalf("Replayed after Publish(16,17) + Seed(17) + RecordDelivery(16) = %d, want 4", got)
+	}
 
 	// BeginReplay -> Publish -> EndReplay deduplicates replay sequences without counting them twice.
 	b3.BeginReplay()

@@ -183,6 +183,14 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 		}
 	}
 	h.onStreamWait.Store(&onWait)
+	exitReasonCh := make(chan string, 4)
+	onExit := func(reason string) {
+		select {
+		case exitReasonCh <- reason:
+		default:
+		}
+	}
+	h.onStreamExit.Store(&onExit)
 	firstHandlerDone := make(chan struct{})
 	var firstStream atomic.Bool
 	r := chi.NewRouter()
@@ -290,14 +298,15 @@ readyForAuthFlip:
 	if err := reqCtx.Err(); err != nil {
 		t.Fatalf("client request context unexpectedly ended before auth-cancel exit: %v", err)
 	}
-	// The original handler itself must have reached its auth-cancellation
-	// exit path and emitted telemetry, not merely closed for another reason.
-	logs := logBuf.String()
-	if !strings.Contains(logs, "board stream auth mode changed; closing stream") {
-		t.Fatalf("expected auth-cancellation exit log from original handler, got:\n%s", logs)
-	}
-	if !strings.Contains(logs, "board sse telemetry") {
-		t.Fatalf("expected handler telemetry log on auth-cancel exit, got:\n%s", logs)
+	// The original handler itself must have recorded auth_mode_changed as its
+	// selected exit reason, rather than closing for another reason.
+	select {
+	case gotReason := <-exitReasonCh:
+		if gotReason != "auth_mode_changed" {
+			t.Fatalf("first stream exit reason = %q, want %q", gotReason, "auth_mode_changed")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for recorded stream exit reason")
 	}
 
 	// Reconnecting as an unauthenticated viewer with the stale ?a=admin
@@ -437,6 +446,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch`,
 		`const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid);`,
 		`if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.';`,
+		`if (t === 'error' && (st === '409' || st === '413')) $_boardError = '';`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
@@ -657,9 +667,11 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 		t.Fatalf("signed-in Index Cache-Control = %q, want %q", got, "private, no-store")
 	}
 
-	// Authenticated CreateItem retries: same user succeeds idempotently without
-	// appending a duplicate; different user with the same clientId gets 409.
+	// Authenticated CreateItem retries: same account succeeds idempotently without
+	// appending a duplicate; different accounts (even with the same display name)
+	// with the same clientId get 409.
 	alice := &auth.User{ID: "u-alice", DisplayName: "Alice", Role: auth.RoleMember}
+	aliceSameName := &auth.User{ID: "u-alice-2", DisplayName: "Alice", Role: auth.RoleMember}
 	bob := &auth.User{ID: "u-bob", DisplayName: "Bob", Role: auth.RoleMember}
 	postAuthCreate := func(u *auth.User, clientID, title string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+title+"&clientId="+clientID)).
@@ -669,14 +681,43 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 		h.CreateItem(w, r)
 		return w
 	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-utf8-err")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
 	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
 		t.Fatalf("first authenticated create status = %d, want 303", w.Code)
+	}
+	beforeInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info before retry: %v", err)
 	}
 	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
 		t.Fatalf("exact authenticated retry status = %d, want 303", w.Code)
 	}
+	afterInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after retry: %v", err)
+	}
+	if afterInfo.State.Msgs != beforeInfo.State.Msgs {
+		t.Fatalf("stream message count after exact retry = %d, want unchanged %d", afterInfo.State.Msgs, beforeInfo.State.Msgs)
+	}
+	if w := postAuthCreate(aliceSameName, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusConflict {
+		t.Fatalf("distinct account sharing display name retry status = %d, want 409", w.Code)
+	}
 	if w := postAuthCreate(bob, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusConflict {
 		t.Fatalf("cross-user authenticated retry status = %d, want 409", w.Code)
+	}
+	afterConflictInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after cross-user retry: %v", err)
+	}
+	if afterConflictInfo.State.Msgs != beforeInfo.State.Msgs {
+		t.Fatalf("stream message count after cross-user retry = %d, want unchanged %d", afterConflictInfo.State.Msgs, beforeInfo.State.Msgs)
 	}
 	snap, err := svc.Snapshot(ctx)
 	if err != nil {
@@ -698,6 +739,20 @@ func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
 	h.Replay(rec, req)
 	if rec.Code < 400 {
 		t.Fatalf("Replay with canceled context status = %d, want >= 400", rec.Code)
+	}
+}
+
+func TestReplayDatastarRequiresFlushCapability(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(nil, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	req := httptest.NewRequest(http.MethodPost, "/board/replay", nil).WithContext(t.Context())
+	req.Header.Set("Datastar-Request", "true")
+	rec := httptest.NewRecorder()
+	nonFlushing := struct{ http.ResponseWriter }{ResponseWriter: rec}
+	h.Replay(nonFlushing, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Replay without flush capability status = %d, want 503", rec.Code)
 	}
 }
 
@@ -795,7 +850,9 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	RegisterRoutes(r, h)
 
 	postForm := func(path, body string, datastarReq bool) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		reqCtx, reqCancel := context.WithTimeout(ctx, 30*time.Second)
+		defer reqCancel()
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(reqCtx)
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		if datastarReq {
 			req.Header.Set("Datastar-Request", "true")
@@ -860,8 +917,34 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 
 	// Matching epoch=2 preserves existing same-epoch stale-view behavior:
 	// 1. Toggle with already-current completed=false is an idempotent no-op.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	beforeToggleInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info before no-op toggle: %v", err)
+	}
 	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=false&actor=alice&epoch=2", true); rec.Code != http.StatusNoContent {
 		t.Fatalf("same-epoch no-op toggle status = %d, want 204; body=%q", rec.Code, rec.Body.String())
+	}
+	afterToggleSnap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after no-op toggle: %v", err)
+	}
+	if len(afterToggleSnap.Items) != 1 || afterToggleSnap.Items[0].Completed != 0 {
+		t.Fatalf("item after no-op toggle = %+v, want Completed=0", afterToggleSnap.Items)
+	}
+	afterToggleInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after no-op toggle: %v", err)
+	}
+	if afterToggleInfo.State.LastSeq != beforeToggleInfo.State.LastSeq {
+		t.Fatalf("stream LastSeq after no-op toggle = %d, want unchanged %d", afterToggleInfo.State.LastSeq, beforeToggleInfo.State.LastSeq)
 	}
 	// 2. Rename with mismatched baseTitle in same epoch returns ErrStaleTitle (422).
 	if rec := postForm("/board/items/"+itemID+"/rename", "title=Beta&baseTitle=WrongBase&actor=alice&epoch=2", false); rec.Code != http.StatusUnprocessableEntity {
@@ -906,11 +989,16 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 		t.Fatalf("_renameSaved[%q] = %+v, want {Title:Beta Seq:>0 Epoch:2}", itemID, saved)
 	}
 
-	// Bounded decide timeout must abort Evolve even with an unbounded caller
-	// context, return 504 at the HTTP layer, and release the lifecycle gate.
+	// Bounded decide timeout must abort Evolve even when the caller context
+	// has a longer deadline, return 504 at the HTTP layer, and release the lifecycle gate.
 	svc.decideTimeout = time.Nanosecond
-	if _, err := svc.ToggleItem(context.Background(), itemID, new(true), "alice", new(uint64(2))); !errors.Is(err, context.DeadlineExceeded) {
+	toggleCtx, toggleCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer toggleCancel()
+	if _, err := svc.ToggleItem(toggleCtx, itemID, new(true), "alice", new(uint64(2))); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ToggleItem with expired decideTimeout err = %v, want context.DeadlineExceeded", err)
+	}
+	if toggleCtx.Err() != nil {
+		t.Fatalf("caller context expired before internal decideTimeout: %v", toggleCtx.Err())
 	}
 	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=true&actor=alice&epoch=2", false); rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("toggle with expired decideTimeout status = %d, want 504; body=%q", rec.Code, rec.Body.String())
@@ -983,11 +1071,12 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	if !strings.Contains(body2, `<input type="hidden" name="baseTitle" value="Original Base">`) {
 		t.Fatalf("validation form did not preserve submitted baseTitle:\n%s", body2)
 	}
-	if strings.Contains(body2, "Reload current board") {
-		t.Fatalf("ordinary validation error unexpectedly rendered stale reload link:\n%s", body2)
+	if !strings.Contains(body2, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale`) ||
+		!strings.Contains(body2, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale &amp;&amp; String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch" style="display: none"`) {
+		t.Fatalf("ordinary validation error did not hide stale reload link:\n%s", body2)
 	}
 
-	// 2b. Stale title conflict -> renders HTML 422 with GET reload link while preserving submitted baseTitle.
+	// 2b. Stale title conflict -> renders HTML 422 with visible GET reload link while preserving submitted baseTitle.
 	recStale := httptest.NewRecorder()
 	h.respondRenameValidationError(recStale, req, false, "item-1", "alice", "New Draft", "Original Base", "That item was renamed elsewhere. Reload to see the current title.", 3, true)
 	if recStale.Code != http.StatusUnprocessableEntity {
@@ -996,6 +1085,9 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	bodyStale := recStale.Body.String()
 	if !strings.Contains(bodyStale, `<a href="/">Reload current board</a>`) {
 		t.Fatalf("stale-title HTML missing GET reload link:\n%s", bodyStale)
+	}
+	if strings.Contains(bodyStale, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale &amp;&amp; String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch" style="display: none"`) {
+		t.Fatalf("stale-title HTML unexpectedly hid GET reload link:\n%s", bodyStale)
 	}
 	if !strings.Contains(bodyStale, `<input type="hidden" name="baseTitle" value="Original Base">`) {
 		t.Fatalf("stale-title HTML did not preserve submitted baseTitle:\n%s", bodyStale)

@@ -41,9 +41,10 @@ var (
 
 // ItemCreated records that a new item was added to the board.
 type ItemCreated struct {
-	ID        string `json:"id"`
-	Title     string `json:"title"`
-	CreatedBy string `json:"created_by"`
+	ID                 string `json:"id"`
+	Title              string `json:"title"`
+	CreatedBy          string `json:"created_by"`
+	CreatedByAccountID string `json:"created_by_account_id,omitempty"`
 }
 
 // ItemToggled records a completion-state change on an item.
@@ -65,8 +66,9 @@ type ItemDeleted struct {
 
 // CmdCreateItem requests creating a new item.
 type CmdCreateItem struct {
-	Title string
-	Actor string
+	Title     string
+	Actor     string
+	AccountID string
 }
 
 // CmdToggleItem requests changing the completion state of an existing
@@ -170,8 +172,9 @@ type ItemAggregate struct {
 	ID           string
 	Title        string
 	CreatedTitle string
-	CreatedBy    string
-	CreatedSeq   uint64
+	CreatedBy          string
+	CreatedByAccountID string
+	CreatedSeq         uint64
 	DeletedSeq   uint64
 	Completed    bool
 	Exists       bool
@@ -194,6 +197,7 @@ func (a *ItemAggregate) Evolve(_ context.Context, e *rita.Event) error {
 		a.Title = ev.Title
 		a.CreatedTitle = ev.Title
 		a.CreatedBy = ev.CreatedBy
+		a.CreatedByAccountID = ev.CreatedByAccountID
 		a.CreatedSeq = e.Sequence()
 		a.Completed = false
 		a.Exists = true
@@ -231,9 +235,10 @@ func (a *ItemAggregate) Decide(_ context.Context, cmd *rita.Command) ([]*rita.Ev
 			ID:     eventID(cmd, 0),
 			Entity: entity,
 			Data: &ItemCreated{
-				ID:        a.ID,
-				Title:     title,
-				CreatedBy: actor,
+				ID:                 a.ID,
+				Title:              title,
+				CreatedBy:          actor,
+				CreatedByAccountID: c.AccountID,
 			},
 			Meta: eventMeta(cmd, actor),
 		}}, nil

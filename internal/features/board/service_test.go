@@ -1268,6 +1268,19 @@ func TestReplayRejectsEvictingStreamRetention(t *testing.T) {
 	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		info, infoErr := svc.reactor.Info(ctx)
+		if snapErr == nil && snap.CheckpointSeq >= 1 && len(snap.Items) == 1 &&
+			infoErr == nil && info != nil && info.NumPending == 0 && info.NumAckPending == 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for Item 1 projection+ack (snapErr=%v, infoErr=%v)", snapErr, infoErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Reconfigure stream with MaxAge so events can expire mid-replay.
 	js, err := jetstream.New(natsSrv.Conn())
@@ -1351,6 +1364,19 @@ func TestReplayReturnsErrReplayPendingWhileCleanupWorkerActive(t *testing.T) {
 	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
 		t.Fatalf("CreateItem: %v", err)
 	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		info, infoErr := svc.reactor.Info(ctx)
+		if snapErr == nil && snap.CheckpointSeq >= 1 && len(snap.Items) == 1 &&
+			infoErr == nil && info != nil && info.NumPending == 0 && info.NumAckPending == 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for Item 1 projection+ack (snapErr=%v, infoErr=%v)", snapErr, infoErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	// Simulate caught-up projection (NumPending == 0, NumAckPending == 0) with
 	// an active marker-cleanup retry worker in backoff.
@@ -1390,6 +1416,91 @@ func TestReplayReturnsErrReplayPendingWhileCleanupWorkerActive(t *testing.T) {
 	svc.replayRetryMu.Unlock()
 	if !stillActive {
 		t.Fatal("cleanup worker was canceled despite returning ErrReplayPending")
+	}
+
+	// If the backing stream is replaced, Replay must take ownership and rebuild
+	// instead of remaining stuck returning ErrReplayPending.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	if err := js.DeleteStream(ctx, "ES_ritastar-cleanup-pending"); err != nil {
+		t.Fatalf("js.DeleteStream: %v", err)
+	}
+	if _, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-cleanup-pending",
+		Storage: jetstream.MemoryStorage,
+	}); err != nil {
+		t.Fatalf("recreate EnsureEventStore: %v", err)
+	}
+	if err := svc.Replay(ctx); err != nil {
+		t.Fatalf("Replay after stream replacement err = %v, want nil", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after replacement Replay = %v, want nil", err)
+	}
+}
+
+func TestCloseHonorsContextAndRetainsRebindRetryJoin(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	workerStarted := make(chan struct{})
+	releaseWorker := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseWorker) })
+	t.Cleanup(releaseOnce)
+
+	svc.rebindRetryMu.Lock()
+	svc.rebindRetryActive = true
+	svc.rebindRetryWG.Go(func() {
+		close(workerStarted)
+		<-releaseWorker
+	})
+	svc.rebindRetryMu.Unlock()
+
+	<-workerStarted
+
+	ctx1, cancel1 := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel1()
+	if err := svc.Close(ctx1); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first Close with held rebind worker err = %v, want context.DeadlineExceeded", err)
+	}
+
+	releaseOnce()
+
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel2()
+	if err := svc.Close(ctx2); err != nil {
+		t.Fatalf("second Close after rebind worker exit err = %v, want nil", err)
+	}
+	if err := svc.reopenRebindRetry(t.Context()); err != nil {
+		t.Fatalf("reopenRebindRetry after Close err = %v, want nil", err)
+	}
+	svc.rebindRetryMu.Lock()
+	reopened := !svc.rebindRetryClosed && svc.rebindRetryJoin == nil
+	svc.rebindRetryMu.Unlock()
+	if !reopened {
+		t.Fatal("rebind retry admission was not reopened after prior worker joined")
+	}
+}
+
+func TestRebindRetrySkipsWhenExplicitRecoveryRestoredProjector(t *testing.T) {
+	t.Parallel()
+
+	svc := NewService(nil, nil, nil)
+	failedGen := svc.rebindLifecycleGen.Add(1)
+
+	// Simulate an explicit Start/Replay advancing the lifecycle generation
+	// and restoring bound state before the rebind retry attempt executes.
+	svc.rebindLifecycleGen.Add(1)
+	svc.bound.Store(true)
+
+	done, err := svc.tryRebindRetryAttempt(t.Context(), failedGen)
+	if err != nil {
+		t.Fatalf("tryRebindRetryAttempt after explicit recovery err = %v, want nil", err)
+	}
+	if !done {
+		t.Fatal("tryRebindRetryAttempt = false, want true (skip retry after explicit recovery)")
 	}
 }
 
@@ -1447,6 +1558,19 @@ func TestClearReplayIncompleteRejectsReplacedStreamDuringReplay(t *testing.T) {
 	}
 	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
 		t.Fatalf("CreateItem: %v", err)
+	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		info, infoErr := svc.reactor.Info(ctx)
+		if snapErr == nil && snap.CheckpointSeq >= 1 && len(snap.Items) == 1 &&
+			infoErr == nil && info != nil && info.NumPending == 0 && info.NumAckPending == 0 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for Item 1 projection+ack (snapErr=%v, infoErr=%v)", snapErr, infoErr)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Simulate active rebuild marker bound to original streamIdentityNS,
@@ -1636,6 +1760,22 @@ func TestBroadcasterDoesNotRetainOrdinaryLiveSequences(t *testing.T) {
 	b.mu.Unlock()
 	if retainedAfterReplay != 0 {
 		t.Fatalf("len(recordedDeliveries) after EndReplay = %d, want 0", retainedAfterReplay)
+	}
+
+	// After a Seed jump ahead of a live-applied range, subsequent increasing
+	// publishes advance the new range without growing recordedDeliveries.
+	b.Publish(11)
+	b.Seed(15)
+	for seq := uint64(16); seq <= 50; seq++ {
+		b.Publish(seq)
+	}
+	b.RecordDelivery(11)
+	b.RecordDelivery(16)
+	b.mu.Lock()
+	retainedAfterJump := len(b.recordedDeliveries)
+	b.mu.Unlock()
+	if retainedAfterJump != 0 {
+		t.Fatalf("len(recordedDeliveries) after Seed jump + Publish(16..50) = %d, want 0", retainedAfterJump)
 	}
 }
 

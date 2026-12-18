@@ -37,6 +37,11 @@ type BroadcasterStats struct {
 	Coalesced    uint64 `json:"coalesced"`
 }
 
+type seqRange struct {
+	floor uint64
+	seq   uint64
+}
+
 type scopeState struct {
 	seq         uint64
 	pendingSeq  uint64
@@ -133,6 +138,7 @@ type Broadcaster struct {
 	replayBaseSeq      uint64
 	liveAppliedFloor   uint64
 	liveAppliedSeq     uint64
+	priorAppliedRanges []seqRange
 	recordedDeliveries map[uint64]struct{}
 	suppressBroadcast bool
 	closed            bool
@@ -234,10 +240,22 @@ func (b *Broadcaster) suppressingBroadcast() bool {
 // already committed in the current epoch (seq above the epoch baseline
 // and at or below the projected sequence) was already counted by the
 // apply path, so it must not count again toward the sampled backlog.
+func (b *Broadcaster) inAppliedRangesLocked(seq uint64) bool {
+	if seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq {
+		return true
+	}
+	for _, r := range b.priorAppliedRanges {
+		if seq > r.floor && seq <= r.seq {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Broadcaster) RecordDelivery(seq uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if (seq > b.replayBaseSeq && seq <= b.seq) || (seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq) {
+	if (seq > b.replayBaseSeq && seq <= b.seq) || b.inAppliedRangesLocked(seq) {
 		return
 	}
 	if _, seen := b.recordedDeliveries[seq]; seen {
@@ -318,7 +336,13 @@ func (b *Broadcaster) Seed(seq uint64) {
 	prevSeq := b.seq
 	advanced := seq > prevSeq
 	if advanced {
-		if b.liveAppliedSeq == prevSeq && b.liveAppliedSeq == b.liveAppliedFloor {
+		if b.liveAppliedSeq == prevSeq {
+			if b.liveAppliedSeq > b.liveAppliedFloor {
+				b.priorAppliedRanges = append(b.priorAppliedRanges, seqRange{
+					floor: b.liveAppliedFloor,
+					seq:   b.liveAppliedSeq,
+				})
+			}
 			b.liveAppliedFloor = seq
 			b.liveAppliedSeq = seq
 		}
@@ -405,6 +429,7 @@ func (b *Broadcaster) BeginReplay() {
 	b.replayBaseSeq = 0
 	b.liveAppliedFloor = 0
 	b.liveAppliedSeq = 0
+	b.priorAppliedRanges = nil
 	clear(b.recordedDeliveries)
 	for _, s := range b.scopes {
 		stopScopeTimerLocked(s)
@@ -426,7 +451,7 @@ func (b *Broadcaster) EndReplay() {
 	b.rev++
 	b.gen++
 	for seq := range b.recordedDeliveries {
-		if seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq {
+		if b.inAppliedRangesLocked(seq) {
 			delete(b.recordedDeliveries, seq)
 		}
 	}
@@ -557,6 +582,7 @@ func (b *Broadcaster) Reset() {
 	b.replayBaseSeq = 0
 	b.liveAppliedFloor = 0
 	b.liveAppliedSeq = 0
+	b.priorAppliedRanges = nil
 	clear(b.recordedDeliveries)
 	b.gen++
 	gen := b.gen

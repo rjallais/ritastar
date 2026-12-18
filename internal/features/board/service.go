@@ -173,6 +173,8 @@ type Service struct {
 	rebindRetryClosed      bool
 	rebindRetryCancel      context.CancelFunc
 	rebindRetryWG          sync.WaitGroup
+	rebindRetryJoin        chan struct{}
+	rebindLifecycleGen     atomic.Uint64
 	replayRetryCleanupHook atomic.Pointer[func()]
 	replayRetryAfter       atomic.Pointer[func(time.Duration) (<-chan time.Time, func())]
 	// projMu guards projection-callback admission (projClosing) and the
@@ -254,7 +256,15 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 		return err
 	}
 	defer release()
+	s.rebindLifecycleGen.Add(1)
+	return s.startWithLifecycleLock(ctx, forceReplay)
+}
+
+func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay bool) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.reopenRebindRetry(ctx); err != nil {
 		return err
 	}
 	// Mark startup attempted before preflight so an unverified service
@@ -452,6 +462,21 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	return nil
 }
 
+func (s *Service) streamSourceReplaced(ctx context.Context) bool {
+	if s.projectorFailed.Load() {
+		return true
+	}
+	if s.streamJS == nil {
+		return false
+	}
+	if expectedNS := s.streamIdentityNS.Load(); expectedNS != 0 {
+		if liveNS, liveErr := s.liveStreamCreatedNS(ctx); liveErr == nil && liveNS != expectedNS {
+			return true
+		}
+	}
+	return false
+}
+
 // Replay clears the SQLite read tables, re-projects every event from JetStream,
 // and publishes a single coalesced SSE update once caught up.
 func (s *Service) Replay(ctx context.Context) error {
@@ -463,6 +488,10 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.reopenRebindRetry(ctx); err != nil {
+		return err
+	}
+	s.rebindLifecycleGen.Add(1)
 	// Marker cleanup still active for the current generation counts as
 	// pending even when every event has been delivered and acknowledged
 	// (Info would report zero pending): starting another rebuild would
@@ -480,19 +509,25 @@ func (s *Service) Replay(ctx context.Context) error {
 		return active, bound, ready, target
 	}
 	cleanupActive, bound, ready, _ := cleanupPendingState()
+	replacedCleanup := false
 	if cleanupActive && bound && !ready {
-		return ErrReplayPending
+		if !s.streamSourceReplaced(ctx) {
+			return ErrReplayPending
+		}
+		replacedCleanup = true
 	}
 	s.readyMu.Lock()
 	pendingReplay := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil
 	s.readyMu.Unlock()
 	if pendingReplay {
-		if info, infoErr := s.reactor.Info(ctx); infoErr == nil && info != nil && (info.NumPending > 0 || info.NumAckPending > 0) {
-			s.readyMu.Lock()
-			stillPending := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast()
-			s.readyMu.Unlock()
-			if stillPending {
-				return ErrReplayPending
+		if info, infoErr := s.reactor.Info(ctx); infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
+			if !s.streamSourceReplaced(ctx) {
+				s.readyMu.Lock()
+				stillPending := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast()
+				s.readyMu.Unlock()
+				if stillPending {
+					return ErrReplayPending
+				}
 			}
 		}
 	}
@@ -533,6 +568,11 @@ func (s *Service) Replay(ctx context.Context) error {
 	// stranding the service unready on an expired budget.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if replacedCleanup {
+		if err := s.stopReplayRetryForRestart(ctx); err != nil {
+			return err
+		}
 	}
 
 	s.readyMu.Lock()
@@ -674,11 +714,24 @@ func (s *Service) Close(ctx context.Context) error {
 	s.rebindRetryMu.Lock()
 	s.rebindRetryClosed = true
 	rebindCancel := s.rebindRetryCancel
+	rebindDone := s.rebindRetryJoin
+	if rebindDone == nil {
+		rebindDone = make(chan struct{})
+		s.rebindRetryJoin = rebindDone
+		go func() {
+			s.rebindRetryWG.Wait()
+			close(rebindDone)
+		}()
+	}
 	s.rebindRetryMu.Unlock()
 	if rebindCancel != nil {
 		rebindCancel()
 	}
-	s.rebindRetryWG.Wait()
+	select {
+	case <-rebindDone:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
 	release, err := s.lockLifecycle(ctx)
 	if err != nil {
@@ -857,6 +910,13 @@ func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, 
 // acknowledgment), so callers can avoid side effects such as saving the
 // actor preference on a retry.
 func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string, actorExplicit bool) (string, bool, bool, error) {
+	return s.CreateItemWithAccount(ctx, clientID, title, actor, "", actorExplicit)
+}
+
+// CreateItemWithAccount is like CreateItemWithID, but also binds authenticated
+// accountID to the created item so idempotent retries match by account ID
+// rather than display name alone.
+func (s *Service) CreateItemWithAccount(ctx context.Context, clientID, title, actor, accountID string, actorExplicit bool) (string, bool, bool, error) {
 	id := uuid.New().String()
 	idempotent := false
 	if clientID != "" {
@@ -867,8 +927,9 @@ func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor s
 		idempotent = true
 	}
 	_, synced, _, appended, err := s.decideWithDuplicateCreate(ctx, id, &CmdCreateItem{
-		Title: title,
-		Actor: actor,
+		Title:     title,
+		Actor:     actor,
+		AccountID: accountID,
 	}, nil, idempotent, actorExplicit)
 	if err != nil {
 		return "", false, false, err
@@ -1533,6 +1594,9 @@ func (s *Service) decideWithDuplicateCreate(
 			}
 			normActor := NormalizeActor(createCmd.Actor)
 			actorMatches := !actorExplicit || agg.CreatedBy == normActor
+			if createCmd.AccountID != "" || agg.CreatedByAccountID != "" {
+				actorMatches = createCmd.AccountID != "" && agg.CreatedByAccountID == createCmd.AccountID
+			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && actorMatches {
 				waitSeq := cmp.Or(agg.CreatedSeq, evolveSeq)
 				releaseGate()
@@ -1853,9 +1917,52 @@ func (s *Service) completeFallbackBind(ctx context.Context, fbTarget uint64) (bo
 	return true, nil
 }
 
-func (s *Service) launchRebindRetry() {
+func (s *Service) reopenRebindRetry(ctx context.Context) error {
 	s.rebindRetryMu.Lock()
-	if s.rebindRetryClosed || s.rebindRetryActive {
+	done := s.rebindRetryJoin
+	if !s.rebindRetryClosed && done == nil {
+		s.rebindRetryMu.Unlock()
+		return nil
+	}
+	s.rebindRetryMu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.rebindRetryMu.Lock()
+	if s.rebindRetryJoin == done {
+		s.rebindRetryClosed = false
+		s.rebindRetryJoin = nil
+	}
+	s.rebindRetryMu.Unlock()
+	return nil
+}
+
+func (s *Service) tryRebindRetryAttempt(ctx context.Context, failedGen uint64) (bool, error) {
+	release, err := s.lockLifecycle(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	s.rebindRetryMu.Lock()
+	closed := s.rebindRetryClosed
+	s.rebindRetryMu.Unlock()
+	if closed || s.rebindLifecycleGen.Load() != failedGen || s.reactor != nil || s.bound.Load() {
+		return true, nil
+	}
+	if err := s.startWithLifecycleLock(ctx, false); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *Service) launchRebindRetry() {
+	failedGen := s.rebindLifecycleGen.Load()
+	s.rebindRetryMu.Lock()
+	if s.rebindRetryClosed || s.rebindRetryActive || s.rebindRetryJoin != nil {
 		s.rebindRetryMu.Unlock()
 		return
 	}
@@ -1880,9 +1987,9 @@ func (s *Service) launchRebindRetry() {
 			case <-timer.C:
 			}
 			attemptCtx, attemptCancel := context.WithTimeout(retryCtx, 10*time.Second)
-			err := s.Start(attemptCtx, false)
+			done, err := s.tryRebindRetryAttempt(attemptCtx, failedGen)
 			attemptCancel()
-			if err == nil || retryCtx.Err() != nil {
+			if done || err == nil || retryCtx.Err() != nil {
 				return
 			}
 		}

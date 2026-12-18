@@ -204,10 +204,26 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 		// Resolve to an absolute path first so ClearData, the ancestor walk,
 		// and the server all operate on the exact same directory even if
-		// StoreDir contains ".." or the process later changes cwd.
-		absStoreDir, err := filepath.Abs(filepath.Clean(rawStoreDir))
-		if err != nil {
-			return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
+		// StoreDir contains leading ".." or the process later changes cwd.
+		// Resolve the physical working directory for relative paths so a
+		// symlinked PWD cannot shift ".." away from the OS parent.
+		var absStoreDir string
+		if !isRooted && volume == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
+			}
+			physWD, err := filepath.EvalSymlinks(wd)
+			if err != nil {
+				return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
+			}
+			absStoreDir = filepath.Clean(filepath.Join(physWD, rawStoreDir))
+		} else {
+			var err error
+			absStoreDir, err = filepath.Abs(filepath.Clean(rawStoreDir))
+			if err != nil {
+				return nil, fmt.Errorf("resolve NATS store dir %q: %w", rawStoreDir, err)
+			}
 		}
 		storeDir = absStoreDir
 		synced := make(map[string]struct{})

@@ -171,6 +171,7 @@ type Handlers struct {
 	sessionLookups  map[string]*sessionLookup
 	lookupSem       chan struct{}
 	onStreamWait    atomic.Pointer[func()]
+	onStreamExit    atomic.Pointer[func(string)]
 }
 
 // sessionLookup is one in-flight session revalidation: done is closed
@@ -494,7 +495,13 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
 	actorExplicit := h.admittedAuthEnabled(ctx) || strings.TrimSpace(sigs.Actor) != ""
-	_, synced, appended, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor, actorExplicit)
+	accountID := ""
+	if h.admittedAuthEnabled(ctx) {
+		if u := auth.UserFromContext(ctx); u != nil {
+			accountID = u.ID
+		}
+	}
+	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, sigs.ClientID, sigs.Title, actor, accountID, actorExplicit)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
@@ -785,9 +792,14 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusRequestTimeout), http.StatusRequestTimeout)
 		return
 	}
-	if isDatastarRequest(r) && !datastarstream.Acceptable(r) {
+	isDatastar := isDatastarRequest(r)
+	if isDatastar && !datastarstream.Acceptable(r) {
 		datastarstream.VaryAcceptEncoding(w.Header())
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
+		return
+	}
+	if isDatastar && !responseWriterSupportsFlush(w) {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
 	// Keep admission cancelable by disconnect: service.Replay waits on
@@ -797,7 +809,7 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := h.service.Replay(replayCtx); err != nil {
 		if errors.Is(err, ErrReplayPending) {
-			if isDatastarRequest(r) {
+			if isDatastar {
 				sse := h.newOneShotSSE(w, r)
 				if sse == nil {
 					// No SSE channel to signal the pending state on:
@@ -896,16 +908,20 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	sd.clearFrame()
 
 	var connPatches, connSkips uint64
+	exitReason := ""
 	defer func() {
-		authCanceled := authCtx != nil && authCtx.Err() != nil && reqCtx.Err() == nil && (h.shutdownCtx == nil || h.shutdownCtx.Err() == nil)
 		sd.setCancel(h.shutdownWriteGrace)
 		h.closeSSE(reqCtx, sse)
-		if authCanceled {
+		if exitReason == "auth_mode_changed" {
 			h.log.DebugContext(reqCtx, "board stream auth mode changed; closing stream")
+		}
+		if fn := h.onStreamExit.Load(); fn != nil && *fn != nil {
+			(*fn)(exitReason)
 		}
 		st := sse.Stats()
 		h.log.DebugContext(reqCtx, "board sse telemetry",
 			slog.String("scope", scope),
+			slog.String("exit_reason", exitReason),
 			slog.String("encoding", st.Encoding),
 			slog.Uint64("raw_bytes", st.RawBytes),
 			slog.Uint64("wire_bytes", st.WireBytes),
@@ -970,10 +986,23 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	cancelExitReason := func() string {
+		switch {
+		case reqCtx.Err() != nil:
+			return "client_canceled"
+		case h.shutdownCtx != nil && h.shutdownCtx.Err() != nil:
+			return "shutdown"
+		case authCtx != nil && authCtx.Err() != nil:
+			return "auth_mode_changed"
+		default:
+			return "stream_canceled"
+		}
+	}
 	streamCanceled := func() bool {
 		return streamCtx.Err() != nil || (authCtx != nil && authCtx.Err() != nil) || (h.shutdownCtx != nil && h.shutdownCtx.Err() != nil)
 	}
 	if streamCanceled() {
+		exitReason = cancelExitReason()
 		return
 	}
 	sd.setFrame(defaultSSEWriteTimeout)
@@ -981,10 +1010,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		"_streamState":    "live",
 		"_accessMismatch": accessMismatch,
 	}); err != nil {
+		exitReason = "write_error"
 		return
 	}
 	sd.clearFrame()
 	if accessMismatch {
+		exitReason = "access_mismatch"
 		return
 	}
 
@@ -992,10 +1023,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	for {
 		if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+			exitReason = "session_ended"
 			return
 		}
 		_, scopeGenBefore, subClosed := sub.StateWithStatus()
 		if subClosed {
+			exitReason = "subscription_closed"
 			return
 		}
 		rebuildGenBefore := h.service.rebuildGeneration()
@@ -1010,6 +1043,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				waitErr := resetWaitCtx.Err()
 				cancelResetWait()
 				if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
+					if streamCtx.Err() != nil {
+						exitReason = cancelExitReason()
+					} else {
+						exitReason = "wait_error"
+					}
 					return
 				}
 				// The reset barrier is still active: do not render or send
@@ -1017,13 +1055,16 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				// session/cancellation before the heartbeat.
 				if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 					h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+					exitReason = "session_ended"
 					return
 				}
 				if streamCanceled() {
+					exitReason = cancelExitReason()
 					return
 				}
 				sd.setFrame(defaultSSEWriteTimeout)
 				if err := sse.Keepalive(); err != nil {
+					exitReason = "write_error"
 					return
 				}
 				sd.clearFrame()
@@ -1036,6 +1077,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				if streamCtx.Err() == nil {
 					h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
+					exitReason = "render_error"
+				} else {
+					exitReason = cancelExitReason()
 				}
 				return
 			}
@@ -1061,13 +1105,16 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				// change that completed while this render was waiting on a cache
 				// fill must not produce one last member/admin patch.
 				if streamCanceled() {
+					exitReason = cancelExitReason()
 					return
 				}
 				if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 					h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+					exitReason = "session_ended"
 					return
 				}
 				if streamCanceled() {
+					exitReason = cancelExitReason()
 					return
 				}
 				rebuildingAfter, resetChAfter := h.service.rebuildState()
@@ -1083,10 +1130,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				} else {
 					revRetries = 0
 					if _, _, subClosed := sub.StateWithStatus(); subClosed {
+						exitReason = "subscription_closed"
 						return
 					}
 					sd.setFrame(defaultSSEWriteTimeout)
 					if err := sse.PatchElements(rendered.HTML); err != nil {
+						exitReason = "write_error"
 						return
 					}
 					sd.clearFrame()
@@ -1115,6 +1164,11 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			if streamCtx.Err() != nil || !errors.Is(waitErr, context.DeadlineExceeded) {
+				if streamCtx.Err() != nil {
+					exitReason = cancelExitReason()
+				} else {
+					exitReason = "subscription_closed"
+				}
 				return
 			}
 			// Idle boards must still notice a destroyed session instead of
@@ -1126,19 +1180,23 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			}
 			if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
 				h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
+				exitReason = "session_ended"
 				return
 			}
 			if streamCanceled() {
+				exitReason = cancelExitReason()
 				return
 			}
 			sd.setFrame(defaultSSEWriteTimeout)
 			if err := sse.Keepalive(); err != nil {
+				exitReason = "write_error"
 				return
 			}
 			sd.clearFrame()
 		}
 
 		if sse.IsClosed() {
+			exitReason = "sse_closed"
 			return
 		}
 	}
@@ -1587,16 +1645,20 @@ func (h *Handlers) respondRenameValidationError(
 			return
 		}
 		defer h.closeSSE(r.Context(), sse)
+		errEntry := map[string]any{
+			"message": msg,
+			"epoch":   strconv.FormatUint(decisionEpoch, 10),
+		}
+		if stale {
+			errEntry["stale"] = true
+		}
 		_ = sse.MarshalAndPatchSignals(map[string]any{
 			// Errors are keyed by item: this patch neither switches the
 			// active editor nor disturbs another item's stored error.
 			"_renameErrors": map[string]any{
-				itemID: map[string]string{
-					"message": msg,
-					"epoch":   strconv.FormatUint(decisionEpoch, 10),
-				},
+				itemID: errEntry,
 			},
-			"_renameAcked":  map[string]string{itemID: strconv.FormatUint(decisionEpoch, 10)},
+			"_renameAcked": map[string]string{itemID: strconv.FormatUint(decisionEpoch, 10)},
 		})
 		return
 	}

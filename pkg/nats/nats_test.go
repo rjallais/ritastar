@@ -282,7 +282,9 @@ func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 	}
 	t.Chdir(work)
 
-	for _, dir := range []string{"x/..", "x/../y", "/../x"} {
+	vol := filepath.VolumeName(root)
+	rootedDotDot := vol + string(filepath.Separator) + ".." + root[len(vol):] + string(filepath.Separator) + "x"
+	for _, dir := range []string{"x/..", "x/../y", rootedDotDot} {
 		if _, err := Start(Config{StoreDir: dir, ClearData: false}); err == nil {
 			t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", dir)
 		}
@@ -297,6 +299,43 @@ func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 			t.Fatalf("Start(StoreDir=%q, ClearData=false): %v", dir, err)
 		}
 		_ = srv.Close()
+	}
+}
+
+func TestStartRelativeDotDotResolvesPhysicalWorkingDir(t *testing.T) {
+	// Not parallel: t.Chdir and t.Setenv modify process-wide state.
+	root := t.TempDir()
+	realParent := filepath.Join(root, "real")
+	realWork := filepath.Join(realParent, "work")
+	symParent := filepath.Join(root, "sym")
+	symWork := filepath.Join(symParent, "work")
+	if err := os.MkdirAll(realWork, 0o755); err != nil {
+		t.Fatalf("mkdir realWork: %v", err)
+	}
+	if err := os.MkdirAll(symParent, 0o755); err != nil {
+		t.Fatalf("mkdir symParent: %v", err)
+	}
+	if err := os.Symlink(realWork, symWork); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	t.Chdir(symWork)
+	t.Setenv("PWD", symWork)
+
+	srv, err := Start(Config{
+		StoreDir: filepath.Join("..", "data", "nats"),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("Start(../data/nats) from symlinked PWD: %v", err)
+	}
+	_ = srv.Close()
+
+	if _, err := os.Stat(filepath.Join(realParent, "data", "nats")); err != nil {
+		t.Fatalf("expected physical parent store dir to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(symParent, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected symlink parent not to receive data dir, stat err = %v", err)
 	}
 }
 
