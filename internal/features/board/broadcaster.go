@@ -318,7 +318,7 @@ func (b *Broadcaster) Seed(seq uint64) {
 	prevSeq := b.seq
 	advanced := seq > prevSeq
 	if advanced {
-		if b.liveAppliedSeq == prevSeq {
+		if b.liveAppliedSeq == prevSeq && b.liveAppliedSeq == b.liveAppliedFloor {
 			b.liveAppliedFloor = seq
 			b.liveAppliedSeq = seq
 		}

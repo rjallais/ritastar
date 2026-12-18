@@ -9,7 +9,7 @@ import (
 
 // TestBoardPolicies is the role decision table for board mutation/replay:
 // one row per user class (guest, signed-in member, admin, signed-in user
-// with an unrecognised/empty role). See docs/TEST_DESIGN.md.
+// with an unrecognised/empty role).
 func TestBoardPolicies(t *testing.T) {
 	t.Parallel()
 

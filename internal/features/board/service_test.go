@@ -935,8 +935,20 @@ func TestCreateItemWithIDRejectsPrunedDeletedID(t *testing.T) {
 	if _, _, err := svc.DeleteItem(ctx, "deleted-client-id", "alice", nil); err != nil {
 		t.Fatalf("DeleteItem: %v", err)
 	}
-	if _, _, err := svc.CreateItem(ctx, "Surviving Item", "alice"); err != nil {
+	survivingID, _, err := svc.CreateItem(ctx, "Surviving Item", "alice")
+	if err != nil {
 		t.Fatalf("CreateItem surviving: %v", err)
+	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		preSnap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && preSnap.CheckpointSeq >= 3 && len(preSnap.Items) == 1 && preSnap.Items[0].Id == survivingID {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for checkpoint 3 projection (checkpoint=%d, len=%d, err=%v)", preSnap.CheckpointSeq, len(preSnap.Items), snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	// Prune the deleted item's create+delete events, keeping only the surviving item.
@@ -1281,6 +1293,103 @@ func TestReplayRejectsEvictingStreamRetention(t *testing.T) {
 	}
 	if err := svc.Ready(ctx); err != nil {
 		t.Fatalf("Ready after rejected Replay = %v, want incumbent intact", err)
+	}
+}
+
+func TestReplayReturnsErrReplayPendingWhileCleanupWorkerActive(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-cleanup-pending",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-cleanup-pending"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Simulate caught-up projection (NumPending == 0, NumAckPending == 0) with
+	// an active marker-cleanup retry worker in backoff.
+	enteredBackoff := make(chan struct{})
+	var once sync.Once
+	releaseTimer := make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(releaseTimer) })
+	t.Cleanup(releaseOnce)
+
+	afterFn := func(time.Duration) (<-chan time.Time, func()) {
+		once.Do(func() { close(enteredBackoff) })
+		ch := make(chan time.Time)
+		return ch, func() {}
+	}
+	svc.replayRetryAfter.Store(&afterFn)
+
+	gen := svc.replayGen.Load()
+	svc.readyMu.Lock()
+	svc.bound.Store(true)
+	svc.ready.Store(false)
+	svc.replayTarget.Store(1)
+	svc.readyMu.Unlock()
+	svc.hub.Seed(1)
+	svc.launchReplayRetry(1, gen)
+
+	select {
+	case <-enteredBackoff:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for cleanup worker to enter backoff")
+	}
+
+	if err := svc.Replay(ctx); !errors.Is(err, ErrReplayPending) {
+		t.Fatalf("Replay while cleanup worker active err = %v, want ErrReplayPending", err)
+	}
+	svc.replayRetryMu.Lock()
+	stillActive := svc.replayRetryActive && svc.replayRetryGen == gen
+	svc.replayRetryMu.Unlock()
+	if !stillActive {
+		t.Fatal("cleanup worker was canceled despite returning ErrReplayPending")
 	}
 }
 

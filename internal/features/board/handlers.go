@@ -493,7 +493,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
-	actorExplicit := !h.admittedAuthEnabled(ctx) && strings.TrimSpace(sigs.Actor) != ""
+	actorExplicit := h.admittedAuthEnabled(ctx) || strings.TrimSpace(sigs.Actor) != ""
 	_, synced, appended, err := h.service.CreateItemWithID(ctx, sigs.ClientID, sigs.Title, actor, actorExplicit)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {

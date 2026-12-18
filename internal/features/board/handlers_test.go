@@ -416,7 +416,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-seq="1"`,
 		`&amp;auth=0`,
 		`without Datastar, item actions use your saved actor preference.`,
-		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; row.contains(document.activeElement)) { requestAnimationFrame(() =&gt; document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus()); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
+		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
 		`id="delete-form-item-1"`,
 		`<input type="hidden" name="epoch" value="3">`,
@@ -435,6 +435,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (h) h._renameAlertOwner = renameId;`,
 		`if (hasAck && h?._renameAlertOwner === renameId &&`,
 		`String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch`,
+		`const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid);`,
 		`if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.';`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
@@ -654,6 +655,35 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 	if got := idxRec.Header().Get("Cache-Control"); got != "private, no-store" {
 		t.Fatalf("signed-in Index Cache-Control = %q, want %q", got, "private, no-store")
+	}
+
+	// Authenticated CreateItem retries: same user succeeds idempotently without
+	// appending a duplicate; different user with the same clientId gets 409.
+	alice := &auth.User{ID: "u-alice", DisplayName: "Alice", Role: auth.RoleMember}
+	bob := &auth.User{ID: "u-bob", DisplayName: "Bob", Role: auth.RoleMember}
+	postAuthCreate := func(u *auth.User, clientID, title string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+title+"&clientId="+clientID)).
+			WithContext(auth.WithUser(ctx, u))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		w := httptest.NewRecorder()
+		h.CreateItem(w, r)
+		return w
+	}
+	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
+		t.Fatalf("first authenticated create status = %d, want 303", w.Code)
+	}
+	if w := postAuthCreate(alice, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusSeeOther {
+		t.Fatalf("exact authenticated retry status = %d, want 303", w.Code)
+	}
+	if w := postAuthCreate(bob, "auth-retry-id-1", "Shared Title"); w.Code != http.StatusConflict {
+		t.Fatalf("cross-user authenticated retry status = %d, want 409", w.Code)
+	}
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Items) != 1 {
+		t.Fatalf("len(snap.Items) = %d, want 1", len(snap.Items))
 	}
 }
 

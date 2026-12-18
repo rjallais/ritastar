@@ -168,6 +168,11 @@ type Service struct {
 	// this join before reopening admission or registering a worker:
 	// reusing the WaitGroup while a previous Wait is still active panics.
 	replayRetryJoin        chan struct{}
+	rebindRetryMu          sync.Mutex
+	rebindRetryActive      bool
+	rebindRetryClosed      bool
+	rebindRetryCancel      context.CancelFunc
+	rebindRetryWG          sync.WaitGroup
 	replayRetryCleanupHook atomic.Pointer[func()]
 	replayRetryAfter       atomic.Pointer[func(time.Duration) (<-chan time.Time, func())]
 	// projMu guards projection-callback admission (projClosing) and the
@@ -350,34 +355,18 @@ func (s *Service) Start(ctx context.Context, forceReplay bool) error {
 	// does not apply there.
 	streamLastSeq, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
-		if hadIncumbent && ctx.Err() == nil {
-			if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
-				s.readyMu.Lock()
-				s.bound.Store(true)
-				complete := fbTarget == 0 || s.hub.ProjectedSeq() >= fbTarget
-				if !complete {
-					s.replayTarget.Store(fbTarget)
-				}
-				s.readyMu.Unlock()
-				if complete {
-					if clearErr := s.clearReplayIncomplete(ctx); clearErr == nil {
-						s.verifiedComplete.Store(true)
-						if s.hub.suppressingBroadcast() {
-							s.hub.EndReplay()
-						} else {
-							s.hub.NotifyAllScopes()
-						}
-						s.readyMu.Lock()
-						s.replayTarget.Store(0)
-						s.ready.Store(true)
-						s.readyMu.Unlock()
-					} else {
-						s.launchReplayRetry(0, s.replayGen.Load())
-					}
-				} else if !fbRebuilt {
+		if hadIncumbent {
+			restoreCtx, restoreCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			fbTarget, _, fbErr := s.startLocked(restoreCtx, false)
+			if fbErr == nil {
+				complete, clearErr := s.completeFallbackBind(restoreCtx, fbTarget)
+				if complete && clearErr != nil {
 					s.launchReplayRetry(fbTarget, s.replayGen.Load())
 				}
+			} else {
+				s.launchRebindRetry()
 			}
+			restoreCancel()
 		}
 		return err
 	}
@@ -490,26 +479,9 @@ func (s *Service) Replay(ctx context.Context) error {
 		s.readyMu.Unlock()
 		return active, bound, ready, target
 	}
-	cleanupActive, bound, ready, target := cleanupPendingState()
-	stalledCleanup := false
+	cleanupActive, bound, ready, _ := cleanupPendingState()
 	if cleanupActive && bound && !ready {
-		if (target > 0 && s.hub.ProjectedSeq() < target) || s.reactor == nil {
-			return ErrReplayPending
-		}
-		// Cleanup owns a completed target but has not finished clearing
-		// its marker. Preserve pending while any delivery remains; once
-		// JetStream confirms zero backlog/unacked work, this explicit
-		// Replay is the recovery action for a stalled cleanup attempt.
-		// Keep the cleanup worker running until admission checks pass:
-		// a failed preflight must leave it active.
-		info, infoErr := s.reactor.Info(ctx)
-		if infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
-			if a2, b2, r2, _ := cleanupPendingState(); a2 && b2 && !r2 {
-				return ErrReplayPending
-			}
-		} else {
-			stalledCleanup = true
-		}
+		return ErrReplayPending
 	}
 	s.readyMu.Lock()
 	pendingReplay := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil
@@ -562,15 +534,6 @@ func (s *Service) Replay(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if stalledCleanup {
-		// Preflight and the caller's deadline have passed; the
-		// replacement is taking ownership. Stop and join the stalled
-		// cleanup worker only now so any earlier failure leaves it
-		// running rather than stranding the incomplete marker.
-		if err := s.stopReplayRetryForRestart(ctx); err != nil {
-			return err
-		}
-	}
 
 	s.readyMu.Lock()
 	s.ready.Store(false)
@@ -602,41 +565,20 @@ func (s *Service) Replay(ctx context.Context) error {
 			// when resetReactorCursor cleared SQLite before a transient
 			// DeleteReactor/bind failure).
 			if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
-				s.readyMu.Lock()
-				s.bound.Store(true)
-				complete := fbTarget == 0 || s.hub.ProjectedSeq() >= fbTarget
-				if !complete {
-					s.replayTarget.Store(fbTarget)
-				}
-				s.readyMu.Unlock()
+				complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
 				if complete {
-					if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+					if clearErr != nil {
 						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
-						s.launchReplayRetry(0, s.replayGen.Load())
+						s.launchReplayRetry(fbTarget, s.replayGen.Load())
 						if !fbRebuilt {
-							// Fallback only restored the projector; the
-							// requested rebuild did not happen.
 							return err
 						}
 						return fmt.Errorf("%w: %v", ErrReplayPending, err)
-					} else {
-						s.verifiedComplete.Store(true)
-						if s.hub.suppressingBroadcast() {
-							s.hub.EndReplay()
-						} else {
-							s.hub.NotifyAllScopes()
-						}
-						s.readyMu.Lock()
-						s.replayTarget.Store(0)
-						s.ready.Store(true)
-						s.readyMu.Unlock()
-						if !fbRebuilt {
-							// Fallback only restored the projector; the
-							// requested rebuild did not happen.
-							return err
-						}
-						return nil
 					}
+					if !fbRebuilt {
+						return err
+					}
+					return nil
 				}
 				if !fbRebuilt {
 					return err
@@ -645,7 +587,11 @@ func (s *Service) Replay(ctx context.Context) error {
 				// catch-up will publish readiness, so report pending
 				// rather than the forced attempt's failure.
 				return fmt.Errorf("%w: %v", ErrReplayPending, err)
+			} else {
+				s.launchRebindRetry()
 			}
+		} else if s.reactor == nil {
+			s.launchRebindRetry()
 		}
 		return err
 	}
@@ -725,6 +671,15 @@ func (s *Service) Replay(ctx context.Context) error {
 
 // Close gracefully drains in-flight reactor deliveries and stops broadcaster timers.
 func (s *Service) Close(ctx context.Context) error {
+	s.rebindRetryMu.Lock()
+	s.rebindRetryClosed = true
+	rebindCancel := s.rebindRetryCancel
+	s.rebindRetryMu.Unlock()
+	if rebindCancel != nil {
+		rebindCancel()
+	}
+	s.rebindRetryWG.Wait()
+
 	release, err := s.lockLifecycle(ctx)
 	if err != nil {
 		return err
@@ -1863,6 +1818,76 @@ func (s *Service) waitReplayRetryJoin(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+func (s *Service) completeFallbackBind(ctx context.Context, fbTarget uint64) (bool, error) {
+	s.readyMu.Lock()
+	s.bound.Store(true)
+	// Register the target BEFORE sampling ProjectedSeq so no concurrent
+	// projection commit can miss the target between the read and store.
+	s.replayTarget.Store(fbTarget)
+	complete := fbTarget == 0 || s.hub.ProjectedSeq() >= fbTarget
+	if complete {
+		s.replayTarget.Store(0)
+	}
+	s.readyMu.Unlock()
+	if !complete {
+		return false, nil
+	}
+	if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+		s.readyMu.Lock()
+		s.replayTarget.Store(fbTarget)
+		s.readyMu.Unlock()
+		return true, clearErr
+	}
+	s.verifiedComplete.Store(true)
+	if s.hub.suppressingBroadcast() {
+		s.hub.EndReplay()
+	} else {
+		s.hub.NotifyAllScopes()
+	}
+	s.readyMu.Lock()
+	s.replayTarget.Store(0)
+	s.ready.Store(true)
+	s.readyMu.Unlock()
+	return true, nil
+}
+
+func (s *Service) launchRebindRetry() {
+	s.rebindRetryMu.Lock()
+	if s.rebindRetryClosed || s.rebindRetryActive {
+		s.rebindRetryMu.Unlock()
+		return
+	}
+	retryCtx, cancel := context.WithCancel(context.Background())
+	s.rebindRetryActive = true
+	s.rebindRetryCancel = cancel
+	s.rebindRetryWG.Go(func() {
+		defer func() {
+			cancel()
+			s.rebindRetryMu.Lock()
+			s.rebindRetryActive = false
+			s.rebindRetryCancel = nil
+			s.rebindRetryMu.Unlock()
+		}()
+		for attempt := 0; ; attempt++ {
+			delay := 100 * time.Millisecond << min(attempt, 4)
+			timer := time.NewTimer(delay)
+			select {
+			case <-retryCtx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(retryCtx, 10*time.Second)
+			err := s.Start(attemptCtx, false)
+			attemptCancel()
+			if err == nil || retryCtx.Err() != nil {
+				return
+			}
+		}
+	})
+	s.rebindRetryMu.Unlock()
 }
 
 func (s *Service) launchReplayRetry(target, gen uint64) {
