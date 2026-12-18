@@ -2365,6 +2365,7 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 	}
 	var checkpoint uint64
 	var items []*zz.ItemModel
+	var usedIDs []string
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
 		seq, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 		if err != nil {
@@ -2372,12 +2373,35 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 		}
 		checkpoint = uint64(max(0, seq))
 		items, err = zz.OnceListItems(tx)
-		return err
+		if err != nil {
+			return err
+		}
+		tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_used_item_ids'`)
+		defer func() { _ = tblStmt.Finalize() }()
+		hasTbl, err := tblStmt.Step()
+		if err != nil || !hasTbl {
+			return err
+		}
+		stmt := tx.Prep(`SELECT item_id FROM projection_used_item_ids`)
+		defer func() { _ = stmt.Finalize() }()
+		for {
+			hasRow, err := stmt.Step()
+			if err != nil {
+				return err
+			}
+			if !hasRow {
+				break
+			}
+			usedIDs = append(usedIDs, stmt.ColumnText(0))
+		}
+		return nil
 	})
 	if err != nil {
 		return false, fmt.Errorf("read live items: %w", err)
 	}
+	liveIDs := make(map[string]struct{}, len(items))
 	for _, item := range items {
+		liveIDs[item.Id] = struct{}{}
 		model := &checkpointAggregate{maxSeq: checkpoint}
 		evolveCtx, cancelEvolve := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
 		_, err := s.es.Evolve(evolveCtx, model, rita.WithFilters(EntityID(item.Id)))
@@ -2392,6 +2416,21 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 			model.Completed != (item.Completed != 0) ||
 			model.CreatedBy != item.CreatedBy ||
 			model.lastSeq != uint64(item.LastSeq) {
+			return false, nil
+		}
+	}
+	for _, id := range usedIDs {
+		if _, live := liveIDs[id]; live {
+			continue
+		}
+		model := &checkpointAggregate{maxSeq: checkpoint}
+		evolveCtx, cancelEvolve := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+		_, err := s.es.Evolve(evolveCtx, model, rita.WithFilters(EntityID(id)))
+		cancelEvolve()
+		if err != nil {
+			return false, fmt.Errorf("verify deleted command history for item %q: %w", id, err)
+		}
+		if model.Exists && !model.Deleted {
 			return false, nil
 		}
 	}
