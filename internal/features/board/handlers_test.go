@@ -162,14 +162,14 @@ func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-auth"))
-	if err := svc.Start(ctx, false); err != nil {
-		t.Fatalf("svc.Start: %v", err)
-	}
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = svc.Close(closeCtx)
 	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
 	h.SetKeepaliveInterval(20 * time.Millisecond)
@@ -715,14 +715,14 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-utf8-err"))
-	if err := svc.Start(ctx, false); err != nil {
-		t.Fatalf("svc.Start: %v", err)
-	}
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = svc.Close(closeCtx)
 	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
 	badDraft := strings.Repeat("a", MaxTitleRunes) + "\xff"
@@ -934,21 +934,24 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), storeName))
-	if err := svc.Start(ctx, false); err != nil {
-		t.Fatalf("svc.Start: %v", err)
-	}
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = svc.Close(closeCtx)
 	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
 	h.SetKeepaliveInterval(20 * time.Millisecond)
 
 	waitCh := make(chan struct{}, 16)
 	var replayPhase atomic.Bool
+	var deletePhase atomic.Bool
+	var postDeleteKeepalives atomic.Int64
 	replayWaitCh := make(chan struct{}, 16)
+	replayKeepaliveCh := make(chan struct{}, 16)
 	onWait := func() {
 		if replayPhase.Load() {
 			select {
@@ -963,6 +966,28 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 		}
 	}
 	h.onStreamWait.Store(&onWait)
+	var armDeleteGate atomic.Bool
+	atIdleCheckCh := make(chan struct{})
+	releaseIdleCheckCh := make(chan struct{})
+	onIdleCheck := func() {
+		if armDeleteGate.CompareAndSwap(true, false) {
+			close(atIdleCheckCh)
+			<-releaseIdleCheckCh
+		}
+	}
+	h.onStreamIdleCheck.Store(&onIdleCheck)
+	onKeepalive := func() {
+		if deletePhase.Load() {
+			postDeleteKeepalives.Add(1)
+		}
+		if replayPhase.Load() {
+			select {
+			case replayKeepaliveCh <- struct{}{}:
+			default:
+			}
+		}
+	}
+	h.onStreamKeepalive.Store(&onKeepalive)
 	exitReasonCh := make(chan string, 4)
 	onExit := func(reason string) {
 		select {
@@ -1025,34 +1050,32 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	}
 
 	// Recoverable replay must keep the open stream alive across keepalive ticks.
-	// Set replayPhase after BeginReplay so replayWaitCh only receives waits
-	// entered during replay: receiving two signals guarantees an entire idle
-	// tick (including its keepalive write) ran while replay was active.
+	// Wait for a server-side wait entered after BeginReplay and then a
+	// server-side keepalive completion recorded while replay is active.
 	svc.ready.Store(false)
 	svc.hub.BeginReplay()
 	replayPhase.Store(true)
-	for range 2 {
-		select {
-		case <-replayWaitCh:
-		case scanErr := <-doneCh:
-			t.Fatalf("stream exited during recoverable replay: %v", scanErr)
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for post-BeginReplay idle tick")
-		}
+	select {
+	case <-replayWaitCh:
+	case scanErr := <-doneCh:
+		t.Fatalf("stream exited during recoverable replay: %v", scanErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for post-BeginReplay idle tick")
 	}
 	select {
-	case <-keepaliveCh:
+	case <-replayKeepaliveCh:
 	case scanErr := <-doneCh:
 		t.Fatalf("stream closed during recoverable replay: %v", scanErr)
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for keepalive during recoverable replay")
+		t.Fatal("timed out waiting for server-side keepalive write during recoverable replay")
 	}
 	replayPhase.Store(false)
 	svc.hub.EndReplay()
 	svc.ready.Store(true)
 
-	// Deleting the durable consumer causes Ready() to latch projectorFailed on
-	// the next idle tick, closing the stream instead of heartbeating forever.
+	// Deleting the durable consumer while the stream is parked inside an idle
+	// tick causes Ready() to latch projectorFailed before sending a heartbeat,
+	// closing the stream without writing another keepalive.
 	rPtr := svc.activeReactor.Load()
 	if rPtr == nil || *rPtr == nil {
 		t.Fatal("expected active reactor")
@@ -1069,9 +1092,24 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("js.Stream: %v", err)
 	}
+	// Pause the handler deterministically right before its next readiness
+	// check, delete the durable consumer, enable post-deletion counting,
+	// then release the handler so valid pre-delete heartbeats cannot be
+	// counted and no heartbeat is written after deletion.
+	armDeleteGate.Store(true)
+	select {
+	case <-atIdleCheckCh:
+	case scanErr := <-doneCh:
+		t.Fatalf("stream exited before consumer deletion handshake: %v", scanErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for idle check before consumer delete")
+	}
 	if err := stream.DeleteConsumer(ctx, info.Name); err != nil {
+		close(releaseIdleCheckCh)
 		t.Fatalf("stream.DeleteConsumer: %v", err)
 	}
+	deletePhase.Store(true)
+	close(releaseIdleCheckCh)
 
 	select {
 	case scanErr := <-doneCh:
@@ -1080,6 +1118,9 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for stream to close after durable consumer failure")
+	}
+	if got := postDeleteKeepalives.Load(); got != 0 {
+		t.Fatalf("stream wrote %d keepalive(s) after durable consumer delete, want 0", got)
 	}
 	select {
 	case gotReason := <-exitReasonCh:
@@ -1134,14 +1175,14 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	}
 
 	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), storeName))
-	if err := svc.Start(ctx, false); err != nil {
-		t.Fatalf("svc.Start: %v", err)
-	}
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = svc.Close(closeCtx)
 	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
 
 	itemID, _, err := svc.CreateItem(ctx, "Alpha", "alice")
 	if err != nil {
@@ -1352,10 +1393,28 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	svc.decideTimeout = defaultDecideTimeout
 
 	// 3. Delete with matching epoch=2 succeeds (proving lifecycle gate was
-	// released after the timeout) and emits _deleteAcked.
+	// released after the timeout), appends a delete event for itemID, and emits _deleteAcked.
+	beforeDelInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info before delete: %v", err)
+	}
 	delRec := postForm("/board/items/"+itemID+"/delete", "actor=alice&epoch=2", true)
 	if delRec.Code != http.StatusOK {
 		t.Fatalf("same-epoch delete status = %d, want 200; body=%q", delRec.Code, delRec.Body.String())
+	}
+	afterDelInfo, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info after delete: %v", err)
+	}
+	if afterDelInfo.State.LastSeq <= beforeDelInfo.State.LastSeq {
+		t.Fatalf("stream LastSeq after delete = %d, want > %d", afterDelInfo.State.LastSeq, beforeDelInfo.State.LastSeq)
+	}
+	delMsg, err := stream.GetMsg(ctx, afterDelInfo.State.LastSeq)
+	if err != nil {
+		t.Fatalf("stream.GetMsg(%d): %v", afterDelInfo.State.LastSeq, err)
+	}
+	if !strings.HasSuffix(delMsg.Subject, "."+itemID+"."+EventItemDeleted) {
+		t.Fatalf("appended delete event subject = %q, want suffix %q", delMsg.Subject, "."+itemID+"."+EventItemDeleted)
 	}
 	var deletePatch struct {
 		DeleteAcked map[string]string `json:"_deleteAcked"`

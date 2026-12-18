@@ -355,6 +355,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if err := syncChain(resolvedJetstreamDir); err != nil {
 			return nil, err
 		}
+		// Pass the verified resolved path (whose ancestor chain passed
+		// durability checks) to both NATS server instances instead of
+		// reopening the configured alias.
+		storeDir = resolvedDir
 	}
 
 	// SyncAlways makes every JetStream write fsync before it is visible as
@@ -364,31 +368,41 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	// replay would silently drop the item. The cost is one fsync per
 	// published event, acceptable for this single-node embedded store.
 	if storeDir != "" {
-		// Run JetStream initialization/migration with DontListen=true so
-		// storeDir and storeDir/jetstream entries can be synced before
-		// any TCP client can connect and publish to the migrated account.
-		initOpts := &server.Options{
-			ServerName: "ritastar",
-			DontListen: true,
-			JetStream:  true,
-			StoreDir:   storeDir,
-			SyncAlways: true,
-			NoLog:      true,
-			NoSigs:     true,
+		// Skip the temporary init server when the jetstream directory is
+		// readable and nonempty so the serving server does not perform a
+		// second recovery of an existing store. Any directory read error
+		// keeps the listener-free init path enabled.
+		skipInitServer := false
+		if entries, err := os.ReadDir(filepath.Join(storeDir, "jetstream")); err == nil && len(entries) > 0 {
+			skipInitServer = true
 		}
-		initNS, err := server.NewServer(initOpts)
-		if err != nil {
-			return nil, fmt.Errorf("create embedded NATS init server: %w", err)
-		}
-		initNS.Start()
-		ready := initNS.ReadyForConnections(timeout)
-		initNS.Shutdown()
-		initNS.WaitForShutdown()
-		if !ready {
-			return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
-		}
-		if err := syncStoreDirsAfterInit(storeDir, syncDir); err != nil {
-			return nil, err
+		if !skipInitServer {
+			// Run JetStream initialization/migration with DontListen=true so
+			// storeDir and storeDir/jetstream entries can be synced before
+			// any TCP client can connect and publish to the migrated account.
+			initOpts := &server.Options{
+				ServerName: "ritastar",
+				DontListen: true,
+				JetStream:  true,
+				StoreDir:   storeDir,
+				SyncAlways: true,
+				NoLog:      true,
+				NoSigs:     true,
+			}
+			initNS, err := server.NewServer(initOpts)
+			if err != nil {
+				return nil, fmt.Errorf("create embedded NATS init server: %w", err)
+			}
+			initNS.Start()
+			ready := initNS.ReadyForConnections(timeout)
+			initNS.Shutdown()
+			initNS.WaitForShutdown()
+			if !ready {
+				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
+			}
+			if err := syncStoreDirsAfterInit(storeDir, syncDir); err != nil {
+				return nil, err
+			}
 		}
 	}
 

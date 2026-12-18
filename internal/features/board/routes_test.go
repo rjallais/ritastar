@@ -1,6 +1,7 @@
 package board
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,20 +120,43 @@ func TestRegisterRoutesEnforcesAuthEnabledAfterMount(t *testing.T) {
 	r := chi.NewRouter()
 	h := &Handlers{}
 	RegisterRoutes(r, h)
+
+	newGuestReq := func() *http.Request {
+		req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("unsupported"))
+		req.Header.Set("Datastar-Request", "true")
+		req.Header.Set("Content-Type", "text/plain")
+		return req
+	}
+	newMemberReq := func() *http.Request {
+		cctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		req := httptest.NewRequest(http.MethodPost, "/board/replay", nil).WithContext(cctx)
+		return req.WithContext(auth.WithUser(req.Context(), &auth.User{ID: "u1", Role: auth.RoleMember}))
+	}
+
+	// Before enabling auth, both requests pass the auth middleware and reach
+	// their handlers (returning early before touching the nil service).
+	guestBefore := httptest.NewRecorder()
+	r.ServeHTTP(guestBefore, newGuestReq())
+	if guestBefore.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("guest POST /board/items before auth flip = %d, want 415", guestBefore.Code)
+	}
+	memberBefore := httptest.NewRecorder()
+	r.ServeHTTP(memberBefore, newMemberReq())
+	if memberBefore.Code != http.StatusRequestTimeout {
+		t.Fatalf("member POST /board/replay before auth flip = %d, want 408", memberBefore.Code)
+	}
+
 	h.SetAuthEnabled(true)
 
-	guestReq := httptest.NewRequest(http.MethodPost, "/board/items", nil)
-	guestReq.Header.Set("Datastar-Request", "true")
 	guestRec := httptest.NewRecorder()
-	r.ServeHTTP(guestRec, guestReq)
+	r.ServeHTTP(guestRec, newGuestReq())
 	if guestRec.Code != http.StatusUnauthorized {
 		t.Fatalf("guest POST /board/items = %d, want 401", guestRec.Code)
 	}
 
-	memberReq := httptest.NewRequest(http.MethodPost, "/board/replay", nil)
-	memberReq = memberReq.WithContext(auth.WithUser(memberReq.Context(), &auth.User{ID: "u1", Role: auth.RoleMember}))
 	memberRec := httptest.NewRecorder()
-	r.ServeHTTP(memberRec, memberReq)
+	r.ServeHTTP(memberRec, newMemberReq())
 	if memberRec.Code != http.StatusForbidden {
 		t.Fatalf("member POST /board/replay = %d, want 403", memberRec.Code)
 	}

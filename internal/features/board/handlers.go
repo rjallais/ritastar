@@ -170,8 +170,10 @@ type Handlers struct {
 	sessionLookupMu sync.Mutex
 	sessionLookups  map[string]*sessionLookup
 	lookupSem       chan struct{}
-	onStreamWait    atomic.Pointer[func()]
-	onStreamExit    atomic.Pointer[func(string)]
+	onStreamWait      atomic.Pointer[func()]
+	onStreamIdleCheck atomic.Pointer[func()]
+	onStreamKeepalive atomic.Pointer[func()]
+	onStreamExit      atomic.Pointer[func(string)]
 }
 
 // sessionLookup is one in-flight session revalidation: done is closed
@@ -885,7 +887,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	// instead of announcing "live" and sending heartbeats with no board frames.
 	// Streams waiting through an active replay are unaffected (neither flag
 	// is set then).
-	if h.service.ProjectorUnavailable() {
+	if h.service.ProjectorUnavailable() && !h.service.isRebuilding() {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
@@ -1177,6 +1179,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			}
 			// Idle boards must still notice a destroyed session or terminal
 			// projector failure instead of heartbeating indefinitely.
+			if fn := h.onStreamIdleCheck.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
 			if h.service.ProjectorUnavailable() {
 				exitReason = "projector_unavailable"
 				return
@@ -1214,6 +1219,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			sd.clearFrame()
+			if fn := h.onStreamKeepalive.Load(); fn != nil && *fn != nil {
+				(*fn)()
+			}
 		}
 
 		if sse.IsClosed() {

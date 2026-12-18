@@ -471,6 +471,9 @@ func (b *Broadcaster) EndReplay() {
 			delete(b.recordedDeliveries, seq)
 		}
 	}
+	if len(b.priorAppliedRanges) > maxPriorAppliedRanges {
+		b.priorAppliedRanges = append([]seqRange(nil), b.priorAppliedRanges[len(b.priorAppliedRanges)-maxPriorAppliedRanges:]...)
+	}
 	gen := b.gen
 	now := time.Now()
 	for _, s := range b.scopes {
