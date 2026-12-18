@@ -243,11 +243,12 @@ const (
 // publish (no revision or scope change), but startup catch-up targets
 // count unacknowledged deliveries that still need processing, and a
 // duplicate acknowledgement is processed work. A redelivery of an event
-// already committed in the current epoch (seq above the epoch baseline
-// and at or below the projected sequence) was already counted by the
-// apply path, so it must not count again toward the sampled backlog.
+// already committed in the current replay period is not counted again;
+// outside an active replay bracket (BeginReplay..EndReplay), exact
+// tracking of non-adjacent applied ranges is bounded to the most recent
+// maxPriorAppliedRanges ranges so long-running gapped streams stay bounded.
 func (b *Broadcaster) appendPriorAppliedRangeLocked(r seqRange) {
-	if len(b.priorAppliedRanges) >= maxPriorAppliedRanges {
+	if !b.suppressBroadcast && len(b.priorAppliedRanges) >= maxPriorAppliedRanges {
 		copy(b.priorAppliedRanges, b.priorAppliedRanges[1:])
 		b.priorAppliedRanges[len(b.priorAppliedRanges)-1] = r
 		return

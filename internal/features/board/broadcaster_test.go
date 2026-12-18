@@ -938,9 +938,21 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	if got := b7.Replayed(); got != 301 {
 		t.Fatalf("Replayed after gap redelivery (599) x2 = %d, want 301", got)
 	}
-	// Oldest range beyond the 256-range redelivery window was retired.
+	// Oldest range beyond the 256-range redelivery window was retired outside a replay bracket.
 	b7.RecordDelivery(2)
 	if got := b7.Replayed(); got != 302 {
 		t.Fatalf("Replayed after retired range redelivery (2) = %d, want 302", got)
 	}
+
+	// Inside a BeginReplay bracket, all applied ranges remain exact so a
+	// redelivery of an early sequence cannot count again toward replayTarget.
+	b7.BeginReplay()
+	for i := 1; i <= 300; i++ {
+		b7.Publish(uint64(i * 2))
+	}
+	b7.RecordDelivery(2)
+	if got := b7.Replayed(); got != 300 {
+		t.Fatalf("Replayed inside BeginReplay after 300 gapped publishes + RecordDelivery(2) = %d, want 300", got)
+	}
+	b7.EndReplay()
 }

@@ -17,7 +17,7 @@ require (
 	github.com/nats-io/nats.go v1.55.0
 	github.com/peterbourgon/ff/v4 v4.0.0-beta.1
 	github.com/starfederation/datastar-go v1.2.2
-	github.com/synadia-labs/rita v0.0.0-20260824174240-05ffa420324f
+	github.com/synadia-labs/rita v0.0.0-20261215012002-6fe361dd1df4
 	golang.org/x/crypto v0.59.0
 	zombiezen.com/go/sqlite v1.4.2
 )

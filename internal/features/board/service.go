@@ -285,33 +285,8 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 	// Verify JetStream still retains full history from sequence 1 before
 	// unbinding the incumbent or clearing the working SQLite projection
 	// whenever startup cannot retain the existing checkpoint.
-	needsFullHistory := forceReplay
-	if !needsFullHistory {
-		retainable, err := s.canRetainCheckpoint(ctx)
-		if err != nil {
-			return err
-		}
-		needsFullHistory = !retainable
-	}
-	if needsFullHistory {
-		if err := s.verifyReplayHistory(ctx); err != nil {
-			return err
-		}
-	} else if histErr := s.verifyReplayHistory(ctx); histErr != nil {
-		covered, covErr := s.unappliedEventsCovered(ctx)
-		if covErr != nil {
-			return covErr
-		}
-		if !covered {
-			return histErr
-		}
-		recoverable, recErr := s.liveRowsRecoverable(ctx)
-		if recErr != nil {
-			return recErr
-		}
-		if !recoverable {
-			return histErr
-		}
+	if err := s.verifyStartupHistory(ctx, forceReplay); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -366,13 +341,15 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 	if err != nil {
 		if hadIncumbent {
 			if ctx.Err() == nil {
-				fbTarget, _, fbErr := s.startLocked(ctx, false)
-				if fbErr == nil {
-					complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
-					if complete && clearErr != nil {
-						s.launchReplayRetry(fbTarget, s.replayGen.Load())
+				if histErr := s.verifyStartupHistory(ctx, false); histErr == nil {
+					fbTarget, _, fbErr := s.startLocked(ctx, false)
+					if fbErr == nil {
+						complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
+						if complete && clearErr != nil {
+							s.launchReplayRetry(fbTarget, s.replayGen.Load())
+						}
+						return err
 					}
-					return err
 				}
 			}
 			if s.activeReactor.Load() == nil {
@@ -522,7 +499,9 @@ func (s *Service) Replay(ctx context.Context) error {
 	pendingReplay := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() && s.reactor != nil
 	s.readyMu.Unlock()
 	if pendingReplay {
-		if info, infoErr := s.reactor.Info(ctx); infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0 {
+		info, infoErr := s.reactor.Info(ctx)
+		consumerMissing := errors.Is(infoErr, rita.ErrReactorNotFound) || errors.Is(infoErr, jetstream.ErrConsumerNotFound)
+		if !consumerMissing && (infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0) {
 			if !s.streamSourceReplaced(ctx) {
 				s.readyMu.Lock()
 				stillPending := s.bound.Load() && s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast()
@@ -598,30 +577,36 @@ func (s *Service) Replay(ctx context.Context) error {
 			// remain stopped if SQLite/JetStream is still healthy (including
 			// when resetReactorCursor cleared SQLite before a transient
 			// DeleteReactor/bind failure).
-			if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
-				complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
-				if complete {
-					if clearErr != nil {
-						s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
-						s.launchReplayRetry(fbTarget, s.replayGen.Load())
+			if histErr := s.verifyStartupHistory(ctx, false); histErr == nil {
+				if fbTarget, fbRebuilt, fbErr := s.startLocked(ctx, false); fbErr == nil {
+					complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
+					if complete {
+						if clearErr != nil {
+							s.log.WarnContext(ctx, "clear replay incomplete marker after fallback; scheduling retry", slog.Any("error", clearErr))
+							s.launchReplayRetry(fbTarget, s.replayGen.Load())
+							if !fbRebuilt {
+								return err
+							}
+							return fmt.Errorf("%w: %v", ErrReplayPending, err)
+						}
 						if !fbRebuilt {
 							return err
 						}
-						return fmt.Errorf("%w: %v", ErrReplayPending, err)
+						return nil
 					}
 					if !fbRebuilt {
 						return err
 					}
-					return nil
+					// Fallback rebuilt with backlog outstanding: late
+					// catch-up will publish readiness, so report pending
+					// rather than the forced attempt's failure.
+					return fmt.Errorf("%w: %v", ErrReplayPending, err)
+				} else {
+					s.launchRebindRetry()
 				}
-				if !fbRebuilt {
-					return err
-				}
-				// Fallback rebuilt with backlog outstanding: late
-				// catch-up will publish readiness, so report pending
-				// rather than the forced attempt's failure.
-				return fmt.Errorf("%w: %v", ErrReplayPending, err)
-			} else {
+			} else if s.activeReactor.Load() == nil {
+				// Schedule history-validated recovery so a transient history
+				// check error after unbinding/clearing does not strand the board.
 				s.launchRebindRetry()
 			}
 		} else if s.activeReactor.Load() == nil {
@@ -2394,7 +2379,10 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 	}
 	for _, item := range items {
 		model := &checkpointAggregate{maxSeq: checkpoint}
-		if _, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(item.Id))); err != nil {
+		evolveCtx, cancelEvolve := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+		_, err := s.es.Evolve(evolveCtx, model, rita.WithFilters(EntityID(item.Id)))
+		cancelEvolve()
+		if err != nil {
 			return false, fmt.Errorf("verify command history for item %q: %w", item.Id, err)
 		}
 		if model.Deleted || !model.Exists {
@@ -2411,6 +2399,39 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 }
 
 var errStreamHistoryIncomplete = errors.New("stream history incomplete")
+
+func (s *Service) verifyStartupHistory(ctx context.Context, forceReplay bool) error {
+	needsFullHistory := forceReplay
+	if !needsFullHistory {
+		retainable, err := s.canRetainCheckpoint(ctx)
+		if err != nil {
+			return err
+		}
+		needsFullHistory = !retainable
+	}
+	if needsFullHistory {
+		return s.verifyReplayHistory(ctx)
+	}
+	histErr := s.verifyReplayHistory(ctx)
+	if histErr == nil {
+		return nil
+	}
+	covered, covErr := s.unappliedEventsCovered(ctx)
+	if covErr != nil {
+		return covErr
+	}
+	if !covered {
+		return histErr
+	}
+	recoverable, recErr := s.liveRowsRecoverable(ctx)
+	if recErr != nil {
+		return recErr
+	}
+	if !recoverable {
+		return histErr
+	}
+	return nil
+}
 
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {

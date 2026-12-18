@@ -836,8 +836,8 @@ func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/board/replay", nil).WithContext(canceledCtx)
 	rec := httptest.NewRecorder()
 	h.Replay(rec, req)
-	if rec.Code < 400 {
-		t.Fatalf("Replay with canceled context status = %d, want >= 400", rec.Code)
+	if rec.Code != http.StatusRequestTimeout {
+		t.Fatalf("Replay with canceled context status = %d, want %d", rec.Code, http.StatusRequestTimeout)
 	}
 }
 
@@ -947,7 +947,16 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	h.SetKeepaliveInterval(20 * time.Millisecond)
 
 	waitCh := make(chan struct{}, 16)
+	var replayPhase atomic.Bool
+	replayWaitCh := make(chan struct{}, 16)
 	onWait := func() {
+		if replayPhase.Load() {
+			select {
+			case replayWaitCh <- struct{}{}:
+			default:
+			}
+			return
+		}
 		select {
 		case waitCh <- struct{}{}:
 		default:
@@ -1016,8 +1025,21 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	}
 
 	// Recoverable replay must keep the open stream alive across keepalive ticks.
+	// Set replayPhase after BeginReplay so replayWaitCh only receives waits
+	// entered during replay: receiving two signals guarantees an entire idle
+	// tick (including its keepalive write) ran while replay was active.
 	svc.ready.Store(false)
 	svc.hub.BeginReplay()
+	replayPhase.Store(true)
+	for range 2 {
+		select {
+		case <-replayWaitCh:
+		case scanErr := <-doneCh:
+			t.Fatalf("stream exited during recoverable replay: %v", scanErr)
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for post-BeginReplay idle tick")
+		}
+	}
 	select {
 	case <-keepaliveCh:
 	case scanErr := <-doneCh:
@@ -1025,6 +1047,7 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for keepalive during recoverable replay")
 	}
+	replayPhase.Store(false)
 	svc.hub.EndReplay()
 	svc.ready.Store(true)
 
@@ -1415,9 +1438,29 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	if !strings.Contains(body2, `<input type="hidden" name="baseTitle" value="Original Base">`) {
 		t.Fatalf("validation form did not preserve submitted baseTitle:\n%s", body2)
 	}
-	if !strings.Contains(body2, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale`) ||
-		!strings.Contains(body2, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale &amp;&amp; String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch" style="display: none"`) {
-		t.Fatalf("ordinary validation error did not hide stale reload link:\n%s", body2)
+	staleLinkContainer := func(body string) (openTag, elem string) {
+		t.Helper()
+		const prefix = `<p id="rename-stale-link-item-1"`
+		start := strings.Index(body, prefix)
+		if start < 0 {
+			t.Fatalf("HTML missing %s:\n%s", prefix, body)
+		}
+		tagEnd := strings.IndexByte(body[start:], '>')
+		if tagEnd < 0 {
+			t.Fatalf("HTML malformed %s:\n%s", prefix, body)
+		}
+		closeEnd := strings.Index(body[start:], "</p>")
+		if closeEnd < 0 {
+			t.Fatalf("HTML unclosed %s:\n%s", prefix, body)
+		}
+		return body[start : start+tagEnd+1], body[start : start+closeEnd+len("</p>")]
+	}
+	open2, elem2 := staleLinkContainer(body2)
+	if !strings.Contains(elem2, `<a href="/">Reload current board</a>`) {
+		t.Fatalf("ordinary validation stale container missing GET reload link:\n%s", elem2)
+	}
+	if !strings.Contains(open2, "display: none") {
+		t.Fatalf("ordinary validation error did not hide stale reload link container %q:\n%s", open2, body2)
 	}
 
 	// 2b. Stale title conflict -> renders HTML 422 with visible GET reload link while preserving submitted baseTitle.
@@ -1427,11 +1470,12 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 		t.Fatalf("stale-title status = %d, want 422", recStale.Code)
 	}
 	bodyStale := recStale.Body.String()
-	if !strings.Contains(bodyStale, `<a href="/">Reload current board</a>`) {
-		t.Fatalf("stale-title HTML missing GET reload link:\n%s", bodyStale)
+	openStale, elemStale := staleLinkContainer(bodyStale)
+	if !strings.Contains(elemStale, `<a href="/">Reload current board</a>`) {
+		t.Fatalf("stale-title HTML missing GET reload link inside %s:\n%s", openStale, elemStale)
 	}
-	if strings.Contains(bodyStale, `id="rename-stale-link-item-1" class="ui-end-text" data-show="$_editingId === &#39;item-1&#39; &amp;&amp; !!$_renameErrors?.[&#39;item-1&#39;]?.stale &amp;&amp; String($_renameErrors?.[&#39;item-1&#39;]?.epoch ?? &#39;&#39;) === document.getElementById(&#39;rename-summary-item-1&#39;)?.dataset.epoch" style="display: none"`) {
-		t.Fatalf("stale-title HTML unexpectedly hid GET reload link:\n%s", bodyStale)
+	if strings.Contains(openStale, "display: none") {
+		t.Fatalf("stale-title HTML unexpectedly hid GET reload link container %q:\n%s", openStale, bodyStale)
 	}
 	if !strings.Contains(bodyStale, `<input type="hidden" name="baseTitle" value="Original Base">`) {
 		t.Fatalf("stale-title HTML did not preserve submitted baseTitle:\n%s", bodyStale)
