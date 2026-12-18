@@ -275,21 +275,46 @@ func TestSyncStoreDirsAfterInit(t *testing.T) {
 
 func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 	// Not parallel: t.Chdir changes the process-wide working directory.
-	work := t.TempDir()
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
 	t.Chdir(work)
 
-	for _, dir := range []string{"x/..", "x/../y", "../x"} {
+	for _, dir := range []string{"x/..", "x/../y", "/../x"} {
 		if _, err := Start(Config{StoreDir: dir, ClearData: false}); err == nil {
 			t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", dir)
 		}
 	}
 
-	srv, err := Start(Config{
-		StoreDir: filepath.Join("a", "nats"),
-		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-	if err != nil {
-		t.Fatalf("Start(StoreDir=a/nats, ClearData=false): %v", err)
+	for _, dir := range []string{filepath.Join("a", "nats"), filepath.Join("..", "data", "nats")} {
+		srv, err := Start(Config{
+			StoreDir: dir,
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData=false): %v", dir, err)
+		}
+		_ = srv.Close()
 	}
-	_ = srv.Close()
+}
+
+func TestStartClearDataRejectsNonDirectoryAncestor(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	fileAncestor := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(fileAncestor, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file ancestor: %v", err)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(fileAncestor, "nats"),
+		filepath.Join(fileAncestor, "nested", "nats"),
+	} {
+		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData=true) succeeded, want refusal", dir)
+		}
+	}
 }

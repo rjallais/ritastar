@@ -179,12 +179,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	if rawStoreDir != "" {
 		volume := filepath.VolumeName(rawStoreDir)
 		parts := strings.FieldsFunc(rawStoreDir[len(volume):], isPathSeparator)
+		isAbs := filepath.IsAbs(rawStoreDir)
+		resetting := cfg.ClearData && explicitStoreDir
+		sawNamed := false
 		for _, part := range parts {
 			if part == ".." {
-				return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+				if resetting || sawNamed || isAbs {
+					return nil, fmt.Errorf("resolve NATS store dir %q: refusing ambiguous '..' path", rawStoreDir)
+				}
+				continue
+			}
+			if part != "." {
+				sawNamed = true
 			}
 		}
-		if cfg.ClearData && explicitStoreDir {
+		if resetting {
 			if volume != "" && len(parts) == 0 {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing volume-only reset target", rawStoreDir)
 			}
@@ -235,8 +244,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			// synced then.
 			existing := filepath.Dir(storeDir)
 			for {
-				if _, err := os.Stat(existing); err == nil {
+				info, err := os.Stat(existing)
+				if err == nil {
+					if !info.IsDir() {
+						return nil, fmt.Errorf("clear NATS store dir %q: ancestor %q is not a directory", rawStoreDir, existing)
+					}
 					break
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					return nil, fmt.Errorf("clear NATS store dir %q: %w", rawStoreDir, err)
 				}
 				up := filepath.Dir(existing)
 				if up == existing {

@@ -457,8 +457,8 @@ templ BoardRegion(board BoardView) {
 																	aria-describedby={ "rename-error-" + item.Id }
 																}
 																aria-invalid={ strconv.FormatBool(board.RenameItemID == item.Id && board.RenameError != "") }
-																data-attr:aria-invalid={ fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message) ? 'true' : 'false'", item.Id, board.StreamEpoch, item.Id) }
-																data-attr:aria-describedby={ fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message) ? 'rename-error-%s' : ''", item.Id, board.StreamEpoch, item.Id, item.Id) }
+																data-attr:aria-invalid={ fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'true' : 'false'", item.Id, item.Id, item.Id) }
+																data-attr:aria-describedby={ fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'rename-error-%s' : ''", item.Id, item.Id, item.Id, item.Id) }
 															/>
 														</span>
 														<button
@@ -481,8 +481,8 @@ templ BoardRegion(board BoardView) {
 														id={ "rename-error-" + item.Id }
 														class="ui-end-text field-error"
 														role="alert"
-														data-show={ fmt.Sprintf("$_editingId === '%s' && $_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message", item.Id, item.Id, board.StreamEpoch, item.Id) }
-														data-text={ fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' ? $_renameErrors?.['%s']?.message : '') || ''", item.Id, board.StreamEpoch, item.Id) }
+														data-show={ fmt.Sprintf("$_editingId === '%s' && !!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch", item.Id, item.Id, item.Id, item.Id) }
+														data-text={ fmt.Sprintf("(String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch ? $_renameErrors?.['%s']?.message : '') || ''", item.Id, item.Id, item.Id) }
 														if board.RenameItemID != item.Id || board.RenameError == "" {
 															style="display: none"
 														}

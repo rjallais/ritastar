@@ -875,6 +875,411 @@ func TestClearReplayIncompleteRejectsMidRebuildTruncation(t *testing.T) {
 	}
 }
 
+func TestCreateItemWithIDRejectsPrunedDeletedID(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-pruned-client-id",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-pruned-client-id"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	// Genuinely unused client ID succeeds on intact stream.
+	if id, _, appended, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true); err != nil || !appended || id != "deleted-client-id" {
+		t.Fatalf("CreateItemWithID(deleted-client-id) = (%q, %v, %v), want created", id, appended, err)
+	}
+	if _, _, err := svc.DeleteItem(ctx, "deleted-client-id", "alice", nil); err != nil {
+		t.Fatalf("DeleteItem: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Surviving Item", "alice"); err != nil {
+		t.Fatalf("CreateItem surviving: %v", err)
+	}
+
+	// Prune the deleted item's create+delete events, keeping only the surviving item.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-pruned-client-id")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeKeep(1)); err != nil {
+		t.Fatalf("stream.Purge(keep=1): %v", err)
+	}
+
+	// Retrying the pruned deleted item's client ID must be rejected and leave it deleted.
+	if _, _, _, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true); !errors.Is(err, ErrItemAlreadyExists) {
+		t.Fatalf("CreateItemWithID(pruned deleted-client-id) err = %v, want ErrItemAlreadyExists", err)
+	}
+	snap, err := svc.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	for _, item := range snap.Items {
+		if item.Id == "deleted-client-id" {
+			t.Fatalf("deleted-client-id was recreated after pruning")
+		}
+	}
+}
+
+func TestRetainedStartAllowsPendingDeleteOnTruncatedStream(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-pending-delete-start",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-pending-delete-start"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	oldDeletedID, _, err := svc.CreateItem(ctx, "Old Deleted", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem oldDeleted: %v", err)
+	}
+	if _, _, err := svc.DeleteItem(ctx, oldDeletedID, "alice", nil); err != nil {
+		t.Fatalf("DeleteItem oldDeleted: %v", err)
+	}
+	pendingDeleteID, _, err := svc.CreateItem(ctx, "Pending Delete", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem pendingDelete: %v", err)
+	}
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 1 && snap.Items[0].Id == pendingDeleteID && snap.CheckpointSeq >= 3 {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for seq 3 projection (err=%v)", snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := svc.Close(ctx); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+
+	// Append delete for pendingDeleteID while stopped, and purge seq 1..2 (oldDeletedID).
+	if _, err := es.Append(ctx, []*rita.Event{{Entity: EntityID(pendingDeleteID), Type: EventItemDeleted, Data: &ItemDeleted{DeletedBy: "alice"}}}); err != nil {
+		t.Fatalf("es.Append ItemDeleted: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-pending-delete-start")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeKeep(2)); err != nil {
+		t.Fatalf("stream.Purge(keep=2): %v", err)
+	}
+
+	svc2 := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-pending-delete-start"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc2.Close(cctx)
+	})
+	if err := svc2.Start(ctx, false); err != nil {
+		t.Fatalf("Start(false) with replayable pending delete err = %v, want nil", err)
+	}
+	if err := svc2.Ready(ctx); err != nil {
+		t.Fatalf("Ready after Start(false) = %v, want nil", err)
+	}
+	snap, err := svc2.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Items) != 0 {
+		t.Fatalf("len(snap.Items) = %d, want 0 after pending delete applies", len(snap.Items))
+	}
+}
+
+func TestRetainedStartRejectsLiveStateMismatch(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-state-mismatch",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-state-mismatch"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	deletedID, _, err := svc.CreateItem(ctx, "Deleted", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem deleted: %v", err)
+	}
+	if _, _, err := svc.DeleteItem(ctx, deletedID, "alice", nil); err != nil {
+		t.Fatalf("DeleteItem: %v", err)
+	}
+	liveID, _, err := svc.CreateItem(ctx, "Live Item", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem live: %v", err)
+	}
+
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 1 && snap.Items[0].Id == liveID {
+			break
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for live item projection (err=%v)", snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := svc.Close(ctx); err != nil {
+		t.Fatalf("svc.Close: %v", err)
+	}
+
+	// Purge deleted item (seq 1..2), then corrupt SQLite's projected title for liveID.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-state-mismatch")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	if err := stream.Purge(ctx, jetstream.WithPurgeKeep(1)); err != nil {
+		t.Fatalf("stream.Purge(keep=1): %v", err)
+	}
+	if err := store.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		stmt := tx.Prep(`UPDATE items SET title = 'Diverged Title' WHERE id = ?`)
+		defer func() { _ = stmt.Finalize() }()
+		stmt.BindText(1, liveID)
+		_, stepErr := stmt.Step()
+		return stepErr
+	}); err != nil {
+		t.Fatalf("corrupt SQLite title: %v", err)
+	}
+
+	svc2 := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-state-mismatch"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc2.Close(cctx)
+	})
+	if err := svc2.Start(ctx, false); err == nil || !strings.Contains(err.Error(), "stream history") {
+		t.Fatalf("Start(false) with live state mismatch err = %v, want stream history error", err)
+	}
+}
+
+func TestReplayRejectsEvictingStreamRetention(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-evicting-retention",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-evicting-retention"))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	// Reconfigure stream with MaxAge so events can expire mid-replay.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	stream, err := js.Stream(ctx, "ES_ritastar-evicting-retention")
+	if err != nil {
+		t.Fatalf("js.Stream: %v", err)
+	}
+	info, err := stream.Info(ctx)
+	if err != nil {
+		t.Fatalf("stream.Info: %v", err)
+	}
+	cfg := info.Config
+	cfg.MaxAge = time.Hour
+	if _, err := js.UpdateStream(ctx, cfg); err != nil {
+		t.Fatalf("js.UpdateStream: %v", err)
+	}
+
+	if err := svc.Replay(ctx); err == nil || !strings.Contains(err.Error(), "stream history incomplete") {
+		t.Fatalf("Replay with evicting MaxAge err = %v, want stream history incomplete error", err)
+	}
+	if err := svc.Ready(ctx); err != nil {
+		t.Fatalf("Ready after rejected Replay = %v, want incumbent intact", err)
+	}
+}
+
 func TestReplayRejectsNonContiguousStreamHistory(t *testing.T) {
 	t.Parallel()
 

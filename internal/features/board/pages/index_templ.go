@@ -887,9 +887,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var40 string
-					templ_7745c5c3_Var40, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message) ? 'true' : 'false'", item.Id, board.StreamEpoch, item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var40, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'true' : 'false'", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 460, Col: 189}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 460, Col: 248}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var40)
 					if templ_7745c5c3_Err != nil {
@@ -900,9 +900,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var41 string
-					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message) ? 'rename-error-%s' : ''", item.Id, board.StreamEpoch, item.Id, item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'rename-error-%s' : ''", item.Id, item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 461, Col: 208}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 461, Col: 267}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var41)
 					if templ_7745c5c3_Err != nil {
@@ -991,9 +991,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var48 string
-					templ_7745c5c3_Var48, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_editingId === '%s' && $_renameErrors?.['%s']?.epoch === '%d' && !!$_renameErrors?.['%s']?.message", item.Id, item.Id, board.StreamEpoch, item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var48, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_editingId === '%s' && !!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch", item.Id, item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 484, Col: 186}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 484, Col: 245}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var48)
 					if templ_7745c5c3_Err != nil {
@@ -1004,9 +1004,9 @@ func BoardRegion(board BoardView) templ.Component {
 						return templ_7745c5c3_Err
 					}
 					var templ_7745c5c3_Var49 string
-					templ_7745c5c3_Var49, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_renameErrors?.['%s']?.epoch === '%d' ? $_renameErrors?.['%s']?.message : '') || ''", item.Id, board.StreamEpoch, item.Id)).Resolve(ctx)
+					templ_7745c5c3_Var49, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch ? $_renameErrors?.['%s']?.message : '') || ''", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 485, Col: 163}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 485, Col: 222}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var49)
 					if templ_7745c5c3_Err != nil {

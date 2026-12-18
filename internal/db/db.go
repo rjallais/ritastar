@@ -78,26 +78,28 @@ func (s *Store) acquireOpenRLock(ctx context.Context) (func(), error) {
 	if s.closed.Load() {
 		return nil, toolbeltdb.ErrDatabaseClosed
 	}
-	acquired := make(chan struct{})
-	go func() {
-		s.closeMu.RLock()
-		close(acquired)
-	}()
-	select {
-	case <-acquired:
-		if err := ctx.Err(); err != nil {
-			s.closeMu.RUnlock()
-			return nil, err
-		}
-	case <-ctx.Done():
+	if !s.closeMu.TryRLock() {
+		acquired := make(chan struct{})
 		go func() {
-			<-acquired
-			if hook := s.readerCleanupAcquired; hook != nil {
-				hook()
-			}
-			s.closeMu.RUnlock()
+			s.closeMu.RLock()
+			close(acquired)
 		}()
-		return nil, ctx.Err()
+		select {
+		case <-acquired:
+		case <-ctx.Done():
+			go func() {
+				<-acquired
+				if hook := s.readerCleanupAcquired; hook != nil {
+					hook()
+				}
+				s.closeMu.RUnlock()
+			}()
+			return nil, ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		s.closeMu.RUnlock()
+		return nil, err
 	}
 	if s.closed.Load() {
 		s.closeMu.RUnlock()

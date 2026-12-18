@@ -1475,6 +1475,15 @@ func (s *Service) decideWithDuplicateCreate(
 			return 0, false, sourceEpoch, false, fmt.Errorf("load aggregate %s: %w", itemID, err)
 		}
 
+		if idempotentCreate && !agg.Exists && s.streamJS != nil {
+			if histErr := s.verifyReplayHistory(decideCtx); histErr != nil {
+				if errors.Is(histErr, errStreamHistoryIncomplete) {
+					return 0, false, sourceEpoch, false, ErrItemAlreadyExists
+				}
+				return 0, false, sourceEpoch, false, histErr
+			}
+		}
+
 		emitted, err := model.Decide(decideCtx, cmd)
 		var seq uint64
 		if err == nil && len(emitted) == 0 {
@@ -2130,40 +2139,60 @@ func (s *Service) unappliedEventsCovered(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
+type checkpointAggregate struct {
+	ItemAggregate
+	maxSeq  uint64
+	lastSeq uint64
+}
+
+func (a *checkpointAggregate) Evolve(ctx context.Context, e *rita.Event) error {
+	if e.Sequence() > a.maxSeq {
+		return nil
+	}
+	if err := a.ItemAggregate.Evolve(ctx, e); err != nil {
+		return err
+	}
+	a.lastSeq = e.Sequence()
+	return nil
+}
+
 func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 	if s.db == nil || s.es == nil {
 		return false, nil
 	}
-	var ids []string
+	var checkpoint uint64
+	var items []*zz.ItemModel
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
-		stmt := tx.Prep(`SELECT id FROM items`)
-		defer func() { _ = stmt.Finalize() }()
-		for {
-			hasRow, stepErr := stmt.Step()
-			if stepErr != nil {
-				return stepErr
-			}
-			if !hasRow {
-				break
-			}
-			ids = append(ids, stmt.ColumnText(0))
+		seq, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+		if err != nil {
+			return err
 		}
-		return nil
+		checkpoint = uint64(max(0, seq))
+		items, err = zz.OnceListItems(tx)
+		return err
 	})
 	if err != nil {
-		return false, fmt.Errorf("read live item IDs: %w", err)
+		return false, fmt.Errorf("read live items: %w", err)
 	}
-	for _, id := range ids {
-		model := &ItemAggregate{}
-		if _, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(id))); err != nil {
-			return false, fmt.Errorf("verify command history for item %q: %w", id, err)
+	for _, item := range items {
+		model := &checkpointAggregate{maxSeq: checkpoint}
+		if _, err := s.es.Evolve(ctx, model, rita.WithFilters(EntityID(item.Id))); err != nil {
+			return false, fmt.Errorf("verify command history for item %q: %w", item.Id, err)
 		}
-		if !model.Exists || model.Deleted {
+		if model.Deleted || !model.Exists {
+			return false, nil
+		}
+		if model.Title != item.Title ||
+			model.Completed != (item.Completed != 0) ||
+			model.CreatedBy != item.CreatedBy ||
+			model.lastSeq != uint64(item.LastSeq) {
 			return false, nil
 		}
 	}
 	return true, nil
 }
+
+var errStreamHistoryIncomplete = errors.New("stream history incomplete")
 
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {
@@ -2177,8 +2206,17 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("inspect stream %q: %w", s.streamName, err)
 	}
+	if info.Config.Retention != jetstream.LimitsPolicy ||
+		info.Config.MaxAge > 0 ||
+		(info.Config.MaxMsgs > 0 && info.Config.Discard != jetstream.DiscardNew) ||
+		(info.Config.MaxBytes > 0 && info.Config.Discard != jetstream.DiscardNew) ||
+		info.Config.MaxMsgsPerSubject > 0 {
+		return fmt.Errorf("cannot replay %q: %w (retention=%s, max_age=%s, max_msgs=%d, max_bytes=%d, max_msgs_per_subject=%d, discard=%s)",
+			s.streamName, errStreamHistoryIncomplete,
+			info.Config.Retention, info.Config.MaxAge, info.Config.MaxMsgs, info.Config.MaxBytes, info.Config.MaxMsgsPerSubject, info.Config.Discard)
+	}
 	if !(info.State.Msgs == 0 && info.State.LastSeq == 0) && (info.State.FirstSeq != 1 || info.State.Msgs != info.State.LastSeq) {
-		return fmt.Errorf("cannot replay %q: stream history incomplete (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
+		return fmt.Errorf("cannot replay %q: %w (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, errStreamHistoryIncomplete, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
 	}
 	return nil
 }
