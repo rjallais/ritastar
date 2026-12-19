@@ -153,7 +153,7 @@ func SafeRedirectPath(raw string) string {
 	if err != nil || u.Scheme != "" || u.Host != "" || u.Opaque != "" || u.User != nil {
 		return "/"
 	}
-	target := u.RequestURI()
+	target := strings.TrimSpace(u.RequestURI())
 	if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
 		return "/"
 	}

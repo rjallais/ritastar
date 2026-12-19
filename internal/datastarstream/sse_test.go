@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"ritastar/internal/httpencode"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,13 @@ import (
 func TestNegotiateEncoding(t *testing.T) {
 	t.Parallel()
 
+	// Equivalence classes: header presence (missing/unsupported),
+	// server-order preference (StreamOrder: br > zstd > gzip > deflate),
+	// client q-value precedence and boundaries (q=0 excluded, minimum
+	// positive q, q=1 maximum, malformed/over-precise values excluded),
+	// wildcard interaction, explicit identity handling, and lexical
+	// classes (case-insensitivity, whitespace, duplicates). The parser is
+	// httpencode.Negotiate; see docs/TEST_DESIGN.md.
 	tests := []struct {
 		name   string
 		header string
@@ -49,6 +58,9 @@ func TestNegotiateEncoding(t *testing.T) {
 		{name: "equal quality prefers brotli", header: "br;q=0.7, identity;q=0.7", want: "br", ok: true},
 		{name: "case insensitive", header: "BR;Q=1, IDENTITY;Q=0", want: "br", ok: true},
 		{name: "duplicate encodings use best quality", header: "br;q=0, br;q=0.5, identity;q=0.2", want: "br", ok: true},
+		{name: "quality above maximum treated as excluded", header: "br;q=1.001", want: "identity", ok: true},
+		{name: "quality with excess precision treated as excluded", header: "br;q=0.1234", want: "identity", ok: true},
+		{name: "whitespace around tokens tolerated", header: " br ; q=0.8 ", want: "br", ok: true},
 	}
 
 	for _, tt := range tests {
@@ -392,4 +404,29 @@ func (w *flushResponseWriter) FlushError() error {
 		return w.flushErr
 	}
 	return nil
+}
+
+// FuzzNegotiateEncoding exercises the SSE wrapper (httpencode.Negotiate
+// with StreamOrder) over arbitrary header bytes (Phase 2). Invariants:
+// ok iff a result was produced, the result is always a StreamOrder
+// member, and negotiation is deterministic. The structured oracle for
+// the shared parser lives in httpencode's TestNegotiateGeneratedHeaders.
+func FuzzNegotiateEncoding(f *testing.F) {
+	f.Add("br")
+	f.Add("br;q=0, identity;q=0")
+	f.Add("*;q=0, identity;q=1")
+	f.Add("")
+
+	f.Fuzz(func(t *testing.T, header string) {
+		got, ok := negotiateEncoding([]string{header})
+		if ok == (got == "") {
+			t.Fatalf("negotiateEncoding(%q) = (%q, %v): ok must hold exactly when a result is produced", header, got, ok)
+		}
+		if ok && !slices.Contains(httpencode.StreamOrder, got) {
+			t.Fatalf("negotiateEncoding(%q) = %q, want a member of StreamOrder %v", header, got, httpencode.StreamOrder)
+		}
+		if got2, ok2 := negotiateEncoding([]string{header}); got2 != got || ok2 != ok {
+			t.Fatalf("negotiateEncoding(%q) nondeterministic: (%q, %v) then (%q, %v)", header, got, ok, got2, ok2)
+		}
+	})
 }
