@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
@@ -143,6 +144,11 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						if prefix == procRoot || prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
 							return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
 						}
+						// A non-directory component must not be backed out of:
+						// .. after a regular file would otherwise land on a sibling.
+						if fi, serr := os.Lstat(prefix); serr != nil || !fi.IsDir() {
+							return "", fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, prefix)
+						}
 						parent := filepath.Dir(prefix)
 						if parent != procRoot && syncChain != nil {
 							if err := syncChain(parent); err != nil {
@@ -153,6 +159,11 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						continue
 					}
 					nextRem := filepath.Join(prefix, rem)
+					if prefix != procRoot {
+						if fi, serr := os.Lstat(prefix); serr != nil || !fi.IsDir() {
+							return "", fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, prefix)
+						}
+					}
 					fiRem, lerr := os.Lstat(nextRem)
 					if lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
 						if syncChain != nil {
@@ -237,6 +248,55 @@ type EmbeddedServer struct {
 	server *server.Server
 	conn   *nats.Conn
 	logger *slog.Logger
+}
+
+// storeReservations holds resolved store directories whose initializer or
+// cleanup is still running. A later Start waits out its deadline or returns
+// errStoreBusy instead of opening the same store concurrently.
+var (
+	storeReserveMu    sync.Mutex
+	storeReservations = map[string]*storeReservation{}
+)
+
+var errStoreBusy = errors.New("NATS store is busy")
+
+type storeReservation struct {
+	done chan struct{}
+}
+
+func reserveStore(dir string, timeout time.Duration) (*storeReservation, func(), error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		storeReserveMu.Lock()
+		current, busy := storeReservations[dir]
+		if !busy {
+			reservation := &storeReservation{done: make(chan struct{})}
+			storeReservations[dir] = reservation
+			storeReserveMu.Unlock()
+			return reservation, func() {
+				storeReserveMu.Lock()
+				if storeReservations[dir] == reservation {
+					delete(storeReservations, dir)
+					close(reservation.done)
+				}
+				storeReserveMu.Unlock()
+			}, nil
+		}
+		storeReserveMu.Unlock()
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-current.done:
+			if !timer.Stop() {
+				<-timer.C
+			}
+		case <-timer.C:
+			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
+	}
 }
 
 // Start boots an embedded NATS JetStream server, connects a client, and returns both handles.
@@ -490,6 +550,24 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		storeDir = resolvedDir
 	}
 
+	var reservation *storeReservation
+	var releaseStore func()
+	if storeDir != "" {
+		var err error
+		reservation, releaseStore, err = reserveStore(storeDir, timeout)
+		if err != nil {
+			return nil, err
+		}
+	}
+	released := false
+	release := func() {
+		if releaseStore != nil && !released {
+			released = true
+			releaseStore()
+		}
+	}
+	defer release()
+
 	// SyncAlways makes every JetStream write fsync before it is visible as
 	// stored. That matches the SQLite store's synchronous=FULL projection
 	// commits: without it a power loss could keep the projected item and
@@ -544,12 +622,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 			if timedOut {
 				// Startup may be blocked in synchronous filesystem I/O.
-				// Stop it in the background so the ready timeout bounds the
-				// caller's wait and the serving listener stays closed.
-				go func() {
+				// Join Start before Shutdown so JetStream state created
+				// after the timeout is still cleaned up, and keep the
+				// store reserved until that cleanup finishes.
+				released = true // transfer reservation ownership to cleanup
+				go func(reservation *storeReservation) {
+					<-startDone
 					initNS.Shutdown()
 					initNS.WaitForShutdown()
-				}()
+					storeReserveMu.Lock()
+					if storeReservations[storeDir] == reservation {
+						delete(storeReservations, storeDir)
+						close(reservation.done)
+					}
+					storeReserveMu.Unlock()
+				}(reservation)
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
 			}
 			initNS.Shutdown()

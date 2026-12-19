@@ -1607,7 +1607,11 @@ func respondFormPending(w http.ResponseWriter, msg string) {
 
 func (h *Handlers) respondStaleEpochError(w http.ResponseWriter, r *http.Request, isDatastar bool, settledRenameID, staleDeleteID string, expectedEpoch *uint64) {
 	if !isDatastar {
-		http.Error(w, staleEpochMessage, http.StatusConflict)
+		// 409 stays the document; a reload of that response would resend the
+		// old epoch. Link a GET of the current board, as respondFormPending does.
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><body><p>%s</p><p><a href="/">Open the board</a></p></body></html>`, staleEpochMessage)
 		return
 	}
 	sse := h.newOneShotSSE(w, r)
@@ -1985,22 +1989,35 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 			AuthEnabled: authEnabled,
 			User:        navUserFromContext(ctx),
 		},
-		Board:         view,
-		BoardHTML:     boardHTML,
-		BoardDigest:   boardDigest,
-		BoardSeq:      boardSeq,
-		BoardGen:      boardGen,
-		BoardSrc:      boardSrc,
-		AuthEnabled:   authEnabled,
-		CanMutate:     access >= boardAccessMember,
-		Actor:         opts.actor,
-		HasSavedActor: opts.hasSavedActor,
+		Board:             view,
+		BoardHTML:         boardHTML,
+		BoardDigest:       boardDigest,
+		BoardSeq:          boardSeq,
+		BoardGen:          boardGen,
+		BoardSrc:          boardSrc,
+		AuthEnabled:       authEnabled,
+		CanMutate:         access >= boardAccessMember,
+		Actor:             opts.actor,
+		HasSavedActor:     opts.hasSavedActor,
 		FormTitle:         opts.formTitle,
 		FormClientID:      formClientID,
 		FormReplacementID: formReplacementID,
 		TitleError:        opts.titleError,
 		FormConflict:      opts.formConflict,
 	}
+}
+
+// respondIndexDeadline writes 504 when the server-side render deadline has
+// expired and the response is still uncommitted. A client disconnect stays
+// silent. It reports whether the request context has already ended.
+func respondIndexDeadline(w http.ResponseWriter, ctx context.Context) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
+	}
+	return true
 }
 
 func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts indexRenderOpts) {
@@ -2010,8 +2027,15 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	buf := httpencode.AcquireBuffer()
 	defer httpencode.ReleaseBuffer(buf)
 	if err := pages.Index(props).Render(ctx, buf); err != nil {
+		if respondIndexDeadline(w, ctx) {
+			h.log.DebugContext(ctx, "render index page cancelled", slog.Any("error", err))
+			return
+		}
 		h.log.ErrorContext(ctx, "render index page", slog.Any("error", err))
 		http.Error(w, "failed to render board", http.StatusInternalServerError)
+		return
+	}
+	if respondIndexDeadline(w, ctx) {
 		return
 	}
 
@@ -2037,6 +2061,9 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 	if coding != "identity" {
 		encoded, err := h.liveEncoders.EncodeHTML(ctx, coding, buf.Bytes(), []byte("</h1>"), 32<<10)
 		if err == nil {
+			if respondIndexDeadline(w, ctx) {
+				return
+			}
 			if writeErr := httpencode.WriteEncoded(w, r, opts.status, coding, encoded); writeErr != nil {
 				h.log.DebugContext(ctx, "write encoded index page", slog.Any("error", writeErr))
 			}
@@ -2049,14 +2076,15 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 			// deadline still gets an explicit timeout status while the
 			// response is uncommitted.
 			h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
-			}
+			respondIndexDeadline(w, ctx)
 			return
 		}
 		h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
 	}
 
+	if respondIndexDeadline(w, ctx) {
+		return
+	}
 	if err := httpencode.WriteEncoded(w, r, opts.status, "identity", buf.Bytes()); err != nil {
 		h.log.DebugContext(ctx, "write index page", slog.Any("error", err))
 	}

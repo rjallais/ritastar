@@ -183,33 +183,30 @@ func (c *flightCache[K, V]) fill(key K, e *flight[V], readCtx context.Context, f
 			oversized = true
 		}
 	}
+	c.mu.Lock()
 	if e.err != nil || oversized {
-		c.mu.Lock()
 		if cur, ok := c.m[key]; ok && cur == e {
 			delete(c.m, key)
 		}
-		c.mu.Unlock()
-	}
-	close(e.ready)
-
-	if e.err != nil || oversized {
-		return
-	}
-	c.mu.Lock()
-	for k, existing := range c.m {
-		if len(c.m) <= c.max {
-			break
-		}
-		if existing == e {
-			continue
-		}
-		select {
-		case <-existing.ready:
-			delete(c.m, k)
-		default:
+	} else {
+		// Evict before publishing so a successful fill is never visible
+		// above the cap. Waiters already holding this flight still receive it.
+		for k, existing := range c.m {
+			if len(c.m) <= c.max {
+				break
+			}
+			if existing == e {
+				continue
+			}
+			select {
+			case <-existing.ready:
+				delete(c.m, k)
+			default:
+			}
 		}
 	}
 	c.mu.Unlock()
+	close(e.ready)
 }
 
 func (c *flightCache[K, V]) stats() RenderCacheStats {

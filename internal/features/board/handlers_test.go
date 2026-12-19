@@ -32,6 +32,33 @@ import (
 	"github.com/synadia-labs/rita"
 )
 
+func TestRespondIndexDeadline(t *testing.T) {
+	t.Run("active", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rec := httptest.NewRecorder()
+		if respondIndexDeadline(rec, ctx) || rec.Code != http.StatusOK {
+			t.Fatalf("active deadline result = (%d), want no response", rec.Code)
+		}
+	})
+	t.Run("expired", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		rec := httptest.NewRecorder()
+		if !respondIndexDeadline(rec, ctx) || rec.Code != http.StatusOK {
+			t.Fatalf("client cancellation result = (%d), want no response", rec.Code)
+		}
+	})
+	t.Run("deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+		defer cancel()
+		rec := httptest.NewRecorder()
+		if !respondIndexDeadline(rec, ctx) || rec.Code != http.StatusGatewayTimeout {
+			t.Fatalf("expired deadline result = (%d), want 504", rec.Code)
+		}
+	})
+}
+
 func TestSessionStillAuthenticated(t *testing.T) {
 	t.Parallel()
 
@@ -1098,8 +1125,8 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	// Wait for a server-side wait entered after BeginReplay and then a
 	// server-side keepalive completion recorded for that replay wait cycle.
 	svc.ready.Store(false)
-	svc.verifiedComplete.Store(false)
 	svc.replayInFlight.Store(true)
+	svc.verifiedComplete.Store(false)
 	svc.hub.BeginReplay()
 	replayPhase.Store(true)
 	var replayWaitCycle uint64
@@ -1121,10 +1148,10 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 		t.Fatal("timed out waiting for server-side keepalive write during recoverable replay")
 	}
 	replayPhase.Store(false)
-	svc.replayInFlight.Store(false)
 	svc.hub.EndReplay()
 	svc.ready.Store(true)
 	svc.verifiedComplete.Store(true)
+	svc.replayInFlight.Store(false)
 
 	// Deleting the durable consumer while the stream is parked inside an idle
 	// tick causes Ready() to latch projectorFailed before sending a heartbeat,
@@ -1295,8 +1322,8 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 		if formRec.Code != http.StatusConflict {
 			t.Fatalf("%s stale-epoch form status = %d, want 409; body=%q", tc.name, formRec.Code, formRec.Body.String())
 		}
-		if !strings.Contains(formRec.Body.String(), "Reload") {
-			t.Fatalf("%s stale-epoch form body = %q, want reload instruction", tc.name, formRec.Body.String())
+		if !strings.Contains(formRec.Body.String(), "Reload") || !strings.Contains(formRec.Body.String(), `href="/"`) {
+			t.Fatalf("%s stale-epoch form body = %q, want reload instruction and GET link", tc.name, formRec.Body.String())
 		}
 
 		dsRec := postForm(tc.path, tc.body, true)

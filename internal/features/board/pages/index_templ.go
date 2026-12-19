@@ -251,7 +251,7 @@ func Index(props IndexProps) templ.Component {
 				return templ_7745c5c3_Err
 			}
 			if props.CanMutate {
-				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "<h2 id=\"command-heading\" class=\"ui-sr-only\">Send Board Command</h2><form id=\"new-item-form\" class=\"command-form\" method=\"post\" action=\"/board/items\" data-indicator:_create-pending data-on:submit__prevent=\"if ($_submitConflict) return; if (!$_createPending) { const k = JSON.stringify([$title, $actor]); const hi = el.elements.namedItem('clientId'); if (el._unresolvedSubmit) { if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; } if (k !== el._unresolvedSubmit.key) { $_submitConflict = true; $_error = 'Previous submission outcome is unconfirmed. Retry with its original values or start a new submission to send edited values.'; return; } } else { const id = (hi && hi.value) ? hi.value : (crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })()); el._unresolvedSubmit = { id, key: k, conflict: false }; } $clientId = el._unresolvedSubmit.id; $_submitConflict = false; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }\" novalidate>")
+				templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, "<h2 id=\"command-heading\" class=\"ui-sr-only\">Send Board Command</h2><form id=\"new-item-form\" class=\"command-form\" method=\"post\" action=\"/board/items\" data-indicator:_create-pending data-on:submit__prevent=\"if (!$_createPending) { const k = JSON.stringify([$title, $actor]); const hi = el.elements.namedItem('clientId'); if (el._unresolvedSubmit) { if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; } if (k !== el._unresolvedSubmit.key) { $_submitConflict = true; $_error = 'Previous submission outcome is unconfirmed. Retry with its original values or start a new submission to send edited values.'; return; } $_submitConflict = false; } else { const id = (hi && hi.value) ? hi.value : (crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })()); el._unresolvedSubmit = { id, key: k, conflict: false }; } $clientId = el._unresolvedSubmit.id; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }\" novalidate>")
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
@@ -343,7 +343,7 @@ func Index(props IndexProps) templ.Component {
 				if templ_7745c5c3_Err != nil {
 					return templ_7745c5c3_Err
 				}
-				if props.TitleError != "" {
+				if props.TitleError != "" && !props.FormConflict {
 					templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 15, " aria-describedby=\"new-item-title-error\"")
 					if templ_7745c5c3_Err != nil {
 						return templ_7745c5c3_Err
@@ -354,9 +354,9 @@ func Index(props IndexProps) templ.Component {
 					return templ_7745c5c3_Err
 				}
 				var templ_7745c5c3_Var8 string
-				templ_7745c5c3_Var8, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(props.TitleError != "")).Resolve(ctx)
+				templ_7745c5c3_Var8, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(props.TitleError != "" && !props.FormConflict)).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 298, Col: 68}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `index.templ`, Line: 298, Col: 91}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var8)
 				if templ_7745c5c3_Err != nil {
@@ -411,7 +411,7 @@ func Index(props IndexProps) templ.Component {
 					if templ_7745c5c3_Err != nil {
 						return templ_7745c5c3_Err
 					}
-					templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "\" class=\"ui-button ui-outlined ui-small\" data-show=\"!$_submitConflict\">Start new submission</button>")
+					templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 23, "\" class=\"ui-button ui-outlined ui-small\" data-show=\"false\">Start new submission</button>")
 					if templ_7745c5c3_Err != nil {
 						return templ_7745c5c3_Err
 					}

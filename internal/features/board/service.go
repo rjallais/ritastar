@@ -292,7 +292,12 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	inheritedRebindRecovery := false
 	if advanceLifecycleGen {
+		oldGen := s.rebindLifecycleGen.Load()
+		s.rebindRetryMu.Lock()
+		inheritedRebindRecovery = s.rebindRetryActive && s.rebindRetryGen == oldGen && !s.rebindRetryClosed
+		s.rebindRetryMu.Unlock()
 		s.rebindLifecycleGen.Add(1)
 	}
 
@@ -340,7 +345,10 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 	// does not apply there.
 	streamLastSeq, rebuilt, err := s.startLocked(ctx, forceReplay)
 	if err != nil {
-		if hadIncumbent {
+		// A failed takeover that already retired the only restoring worker
+		// must leave a retry even when this Start found no incumbent.
+		// A first Start with nothing to inherit still returns as-is.
+		if hadIncumbent || inheritedRebindRecovery {
 			if ctx.Err() == nil {
 				if histErr := s.verifyStartupHistory(ctx, false); histErr == nil {
 					fbTarget, _, fbErr := s.startLocked(ctx, false)
@@ -502,6 +510,11 @@ func (s *Service) Replay(ctx context.Context) error {
 	if pendingReplay {
 		info, infoErr := s.reactor.Info(ctx)
 		consumerMissing := errors.Is(infoErr, rita.ErrReactorNotFound) || errors.Is(infoErr, jetstream.ErrConsumerNotFound)
+		// A same-named consumer recreated after the bound one was deleted
+		// is not this replay: its backlog must not keep Replay pending.
+		if info != nil && info.Created.UnixNano() != s.consumerCreatedNS.Load() {
+			consumerMissing = true
+		}
 		if !consumerMissing && (infoErr != nil || info == nil || info.NumPending > 0 || info.NumAckPending > 0) {
 			if !s.streamSourceReplaced(ctx) {
 				s.readyMu.Lock()
@@ -1332,6 +1345,14 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 				}
 			}
 		}
+		if err == nil && streamErr == nil && coverageErr == nil && !consumerReplaced && !streamReplaced && !retainedUncovered {
+			postInfo, err = reactor.Info(ctx)
+			if err == nil {
+				postStreamNS, streamErr = s.liveStreamCreatedNS(ctx)
+			}
+			consumerReplaced = postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS
+			streamReplaced = streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
+		}
 		if err != nil || streamErr != nil || coverageErr != nil || consumerReplaced || streamReplaced || retainedUncovered {
 			// Open the callback gate as rejected before Unbind so any
 			// delivery already waiting on it returns an error without
@@ -1642,6 +1663,12 @@ func (s *Service) decideWithDuplicateCreate(
 				return 0, false, sourceEpoch, false, usedErr
 			}
 			if used {
+				// The reservation belongs to the stream that wrote it.
+				// A replaced stream with no events for this ID is projector
+				// unavailability, not a submission conflict.
+				if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
+					return 0, false, sourceEpoch, false, verifyErr
+				}
 				return 0, false, sourceEpoch, false, ErrItemAlreadyExists
 			}
 		}

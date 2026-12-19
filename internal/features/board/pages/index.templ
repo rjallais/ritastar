@@ -245,7 +245,7 @@ templ Index(props IndexProps) {
 							method="post"
 							action="/board/items"
 							data-indicator:_create-pending
-							data-on:submit__prevent="if ($_submitConflict) return; if (!$_createPending) { const k = JSON.stringify([$title, $actor]); const hi = el.elements.namedItem('clientId'); if (el._unresolvedSubmit) { if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; } if (k !== el._unresolvedSubmit.key) { $_submitConflict = true; $_error = 'Previous submission outcome is unconfirmed. Retry with its original values or start a new submission to send edited values.'; return; } } else { const id = (hi && hi.value) ? hi.value : (crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })()); el._unresolvedSubmit = { id, key: k, conflict: false }; } $clientId = el._unresolvedSubmit.id; $_submitConflict = false; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
+							data-on:submit__prevent="if (!$_createPending) { const k = JSON.stringify([$title, $actor]); const hi = el.elements.namedItem('clientId'); if (el._unresolvedSubmit) { if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; } if (k !== el._unresolvedSubmit.key) { $_submitConflict = true; $_error = 'Previous submission outcome is unconfirmed. Retry with its original values or start a new submission to send edited values.'; return; } $_submitConflict = false; } else { const id = (hi && hi.value) ? hi.value : (crypto.randomUUID ? crypto.randomUUID() : (() => { const b = new Uint8Array(16); crypto.getRandomValues(b); b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80; const h = [...b].map(x => x.toString(16).padStart(2, '0')).join(''); return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`; })()); el._unresolvedSubmit = { id, key: k, conflict: false }; } $clientId = el._unresolvedSubmit.id; $_error = ''; $_boardError = ''; @post('/board/items', {retry: 'never'}) }"
 							novalidate
 						>
 							if props.FormClientID != "" {
@@ -291,11 +291,11 @@ templ Index(props IndexProps) {
 											data-attr:readonly="$_createPending"
 											autocomplete="off"
 											placeholder="e.g. Project JetStream events into SQLite"
-											if props.TitleError != "" {
+											if props.TitleError != "" && !props.FormConflict {
 												aria-describedby="new-item-title-error"
 											}
 											data-attr:aria-describedby="$_error !== '' && !$_submitConflict && $_error.indexOf('too large') === -1 ? 'new-item-title-error' : null"
-											aria-invalid={ strconv.FormatBool(props.TitleError != "") }
+											aria-invalid={ strconv.FormatBool(props.TitleError != "" && !props.FormConflict) }
 											data-attr:aria-invalid="$_error !== '' && !$_submitConflict && $_error.indexOf('too large') === -1 ? 'true' : 'false'"
 										/>
 									</span>
@@ -334,7 +334,7 @@ templ Index(props IndexProps) {
 										name="newSubmission"
 										value={ props.FormReplacementID }
 										class="ui-button ui-outlined ui-small"
-										data-show="!$_submitConflict"
+										data-show="false"
 									>Start new submission</button>
 								}
 							</div>

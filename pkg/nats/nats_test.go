@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T) {
@@ -84,6 +85,28 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 	if _, ok := synced[xDeep]; !ok {
 		t.Fatalf("expected traversed parent %q to be synced before .., got %v", xDeep, synced)
+	}
+}
+
+func TestSyncIntermediateSymlinkParentsRejectsFileBeforeDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp := t.TempDir()
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(fixture, 0o755); err != nil {
+		t.Fatalf("MkdirAll fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile file: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(fixture, "nats"), 0o700); err != nil {
+		t.Fatalf("Mkdir nats: %v", err)
+	}
+	path := fmt.Sprintf("/proc/%d/root%s/file/../nats", os.Getpid(), fixture)
+	if _, err := syncIntermediateSymlinkParents(path, nil); err == nil {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) succeeded, want non-directory error", path)
 	}
 }
 
@@ -439,5 +462,24 @@ func TestStartClearDataRejectsNonDirectoryAncestor(t *testing.T) {
 		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
 			t.Fatalf("Start(StoreDir=%q, ClearData=true) succeeded, want refusal", dir)
 		}
+	}
+}
+
+func TestStoreReservationBlocksUntilReleased(t *testing.T) {
+	reservation, release, err := reserveStore("test-store", time.Second)
+	if err != nil {
+		t.Fatalf("reserveStore first: %v", err)
+	}
+	if reservation == nil {
+		t.Fatal("first reservation is nil")
+	}
+	if _, _, err := reserveStore("test-store", 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("second reserveStore err = %v, want errStoreBusy", err)
+	}
+	release()
+	if _, releaseAgain, err := reserveStore("test-store", time.Second); err != nil {
+		t.Fatalf("reserveStore after release: %v", err)
+	} else {
+		releaseAgain()
 	}
 }

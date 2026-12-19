@@ -783,6 +783,23 @@ func TestBroadcasterRecordDeliveryCountsEachEventOncePerEpoch(t *testing.T) {
 	}
 }
 
+func TestBroadcasterReopenClearsRecordedDeliveries(t *testing.T) {
+	t.Parallel()
+
+	b := board.NewBroadcaster(10)
+	defer b.Close()
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 1 {
+		t.Fatalf("Replayed before close = %d, want 1", got)
+	}
+	b.Close()
+	b.Reopen()
+	b.RecordDelivery(5)
+	if got := b.Replayed(); got != 2 {
+		t.Fatalf("Replayed after reopen = %d, want 2", got)
+	}
+}
+
 func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 	t.Parallel()
 

@@ -140,12 +140,12 @@ type Broadcaster struct {
 	liveAppliedSeq     uint64
 	priorAppliedRanges []seqRange
 	recordedDeliveries map[uint64]struct{}
-	suppressBroadcast bool
-	closed            bool
-	closedCh          chan struct{}
-	coalesceWindow    time.Duration
-	projected         chan struct{}
-	scopes            map[string]*scopeState
+	suppressBroadcast  bool
+	closed             bool
+	closedCh           chan struct{}
+	coalesceWindow     time.Duration
+	projected          chan struct{}
+	scopes             map[string]*scopeState
 
 	publishes uint64
 	releases  uint64
@@ -160,7 +160,7 @@ func NewBroadcaster(initialSeq uint64, opts ...BroadcasterOption) *Broadcaster {
 		liveAppliedFloor: initialSeq,
 		liveAppliedSeq:   initialSeq,
 		closedCh:         make(chan struct{}),
-		projected: make(chan struct{}),
+		projected:        make(chan struct{}),
 		scopes: map[string]*scopeState{
 			DefaultScope: {
 				seq:     initialSeq,
@@ -204,6 +204,10 @@ func (b *Broadcaster) Reopen() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
+		// A closed service has ended the period for exact delivery
+		// deduplication. Keep live-applied ranges for restart validation,
+		// but release per-sequence history before another start.
+		clear(b.recordedDeliveries)
 		b.epoch++
 		b.closed = false
 		b.closedCh = make(chan struct{})
