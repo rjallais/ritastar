@@ -110,6 +110,48 @@ func TestSyncIntermediateSymlinkParentsRejectsFileBeforeDotDot(t *testing.T) {
 	}
 }
 
+func TestSyncIntermediateSymlinkParentsAllowsMissingProcSuffix(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(filepath.Join(fixture, "existing"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/proc/%d/root%s/existing/../fresh/nested", os.Getpid(), fixture)
+	got, err := walkSymlinkPath(path, nil, true)
+	if err != nil {
+		t.Fatalf("walkSymlinkPath missing suffix: %v", err)
+	}
+	want := filepath.Join(fmt.Sprintf("/proc/%d/root", os.Getpid()), strings.TrimLeft(filepath.Join(fixture, "fresh", "nested"), string(filepath.Separator)))
+	if got != want {
+		t.Fatalf("walkSymlinkPath = %q, want %q", got, want)
+	}
+}
+
+func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	child := filepath.Join(base, "jetstream")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(child, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	keyA, infoA := storeReservationKey(base)
+	keyB, infoB := storeReservationKey(alias)
+	if keyA == keyB || infoA == nil || infoB == nil || !os.SameFile(infoA, infoB) {
+		t.Fatalf("expected distinct spellings with same filesystem identity: (%q,%v) (%q,%v)", keyA, infoA, keyB, infoB)
+	}
+}
+
 func TestSyncIntermediateSymlinkParentsFollowsProcRootChain(t *testing.T) {
 	t.Parallel()
 
@@ -466,18 +508,18 @@ func TestStartClearDataRejectsNonDirectoryAncestor(t *testing.T) {
 }
 
 func TestStoreReservationBlocksUntilReleased(t *testing.T) {
-	reservation, release, err := reserveStore("test-store", time.Second)
+	reservation, release, err := reserveStore("test-store", nil, time.Second)
 	if err != nil {
 		t.Fatalf("reserveStore first: %v", err)
 	}
 	if reservation == nil {
 		t.Fatal("first reservation is nil")
 	}
-	if _, _, err := reserveStore("test-store", 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
+	if _, _, err := reserveStore("test-store", nil, 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
 		t.Fatalf("second reserveStore err = %v, want errStoreBusy", err)
 	}
 	release()
-	if _, releaseAgain, err := reserveStore("test-store", time.Second); err != nil {
+	if _, releaseAgain, err := reserveStore("test-store", nil, time.Second); err != nil {
 		t.Fatalf("reserveStore after release: %v", err)
 	} else {
 		releaseAgain()

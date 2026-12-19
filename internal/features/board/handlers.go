@@ -477,6 +477,9 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
 		return
 	}
+	if respondIndexDeadline(w, ctx) {
+		return
+	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
 		w.Header().Set("Retry-After", "2")
 		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
@@ -492,12 +495,18 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	w.Header().Set("ETag", page.etag)
 
 	if httpencode.MatchesETag(r.Header.Values("If-None-Match"), page.etag) {
+		if respondIndexDeadline(w, ctx) {
+			return
+		}
 		h.notModified304.Add(1)
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if respondIndexDeadline(w, ctx) {
+		return
+	}
 	if err := httpencode.WriteEncoded(w, r, http.StatusOK, coding, page.body); err != nil {
 		h.log.DebugContext(ctx, "write guest index response", slog.Any("error", err))
 	}
@@ -1130,6 +1139,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					exitReason = cancelExitReason()
 					return
 				}
+				if _, _, closed := sub.StateWithStatus(); closed {
+					exitReason = "subscription_closed"
+					return
+				}
 				sd.setFrame(defaultSSEWriteTimeout)
 				if err := sse.Keepalive(); err != nil {
 					exitReason = "write_error"
@@ -1282,6 +1295,10 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			}
 			if streamCanceled() {
 				exitReason = cancelExitReason()
+				return
+			}
+			if _, _, closed := sub.StateWithStatus(); closed {
+				exitReason = "subscription_closed"
 				return
 			}
 			sd.setFrame(defaultSSEWriteTimeout)

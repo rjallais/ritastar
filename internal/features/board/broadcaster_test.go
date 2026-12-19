@@ -310,7 +310,9 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	defer fresh.Close()
 	_, freshGen := fresh.State()
 	b.Publish(7)
-	seq, gen, err := fresh.WaitAfterGen(waitCtx, freshGen)
+	freshWaitCtx, cancelFreshWait := context.WithTimeout(t.Context(), time.Second)
+	defer cancelFreshWait()
+	seq, gen, err := fresh.WaitAfterGen(freshWaitCtx, freshGen)
 	if err != nil {
 		t.Fatalf("fresh subscription WaitAfterGen after Reopen: %v", err)
 	}

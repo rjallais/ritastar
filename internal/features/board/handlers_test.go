@@ -32,6 +32,15 @@ import (
 	"github.com/synadia-labs/rita"
 )
 
+type countingResponseWriter struct {
+	http.ResponseWriter
+	writes  int
+	headers int
+}
+
+func (w *countingResponseWriter) WriteHeader(int)             { w.headers++ }
+func (w *countingResponseWriter) Write(p []byte) (int, error) { w.writes++; return len(p), nil }
+
 func TestRespondIndexDeadline(t *testing.T) {
 	t.Run("active", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -44,9 +53,9 @@ func TestRespondIndexDeadline(t *testing.T) {
 	t.Run("expired", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		rec := httptest.NewRecorder()
-		if !respondIndexDeadline(rec, ctx) || rec.Code != http.StatusOK {
-			t.Fatalf("client cancellation result = (%d), want no response", rec.Code)
+		w := &countingResponseWriter{ResponseWriter: httptest.NewRecorder()}
+		if !respondIndexDeadline(w, ctx) || w.writes != 0 || w.headers != 0 {
+			t.Fatalf("client cancellation wrote response: headers=%d writes=%d", w.headers, w.writes)
 		}
 	})
 	t.Run("deadline", func(t *testing.T) {

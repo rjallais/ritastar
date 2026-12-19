@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 )
@@ -264,12 +265,8 @@ func (b *Broadcaster) inAppliedRangesLocked(seq uint64) bool {
 	if seq > b.liveAppliedFloor && seq <= b.liveAppliedSeq {
 		return true
 	}
-	for _, r := range b.priorAppliedRanges {
-		if seq > r.floor && seq <= r.seq {
-			return true
-		}
-	}
-	return false
+	i := sort.Search(len(b.priorAppliedRanges), func(i int) bool { return b.priorAppliedRanges[i].seq >= seq })
+	return i < len(b.priorAppliedRanges) && seq > b.priorAppliedRanges[i].floor
 }
 
 func (b *Broadcaster) RecordDelivery(seq uint64) {

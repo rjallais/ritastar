@@ -66,9 +66,8 @@ func (s *SessionStore) Find(token string) ([]byte, bool, error) {
 // running against a fresh background timeout. scs.SessionManager prefers
 // this method over Find when the store provides it (see doStoreFind), so
 // LoadAndSave and explicit Load calls become cancellable end to end.
-// Cancellation bounds connection-pool checkout immediately; a query step
-// already executing on a checked-out connection is bounded by SQLite's
-// busy_timeout (see db.Open) rather than interrupted mid-step.
+// Cancellation bounds connection-pool checkout and interrupts SQLite work
+// on the checked-out connection through the pool's context interrupt.
 func (s *SessionStore) FindCtx(ctx context.Context, token string) ([]byte, bool, error) {
 	if token == "" {
 		return nil, false, nil

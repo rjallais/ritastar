@@ -160,11 +160,42 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 					}
 					nextRem := filepath.Join(prefix, rem)
 					if prefix != procRoot {
-						if fi, serr := os.Lstat(prefix); serr != nil || !fi.IsDir() {
+						fi, serr := os.Lstat(prefix)
+						if serr != nil {
+							if allowMissingSuffix && errors.Is(serr, os.ErrNotExist) {
+								if rem == ".." {
+									return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+								}
+								prefix = nextRem
+								for _, suffix := range pending {
+									if suffix == ".." {
+										return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+									}
+									if suffix != "" && suffix != "." {
+										prefix = filepath.Join(prefix, suffix)
+									}
+								}
+								return prefix, nil
+							}
+							return "", fmt.Errorf("resolve nats store dir %q: %w", path, serr)
+						}
+						if !fi.IsDir() {
 							return "", fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, prefix)
 						}
 					}
 					fiRem, lerr := os.Lstat(nextRem)
+					if lerr != nil && allowMissingSuffix && errors.Is(lerr, os.ErrNotExist) {
+						prefix = nextRem
+						for _, suffix := range pending {
+							if suffix == ".." {
+								return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+							}
+							if suffix != "" && suffix != "." {
+								prefix = filepath.Join(prefix, suffix)
+							}
+						}
+						return prefix, nil
+					}
 					if lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
 						if syncChain != nil {
 							if err := syncChain(filepath.Dir(nextRem)); err != nil {
@@ -182,9 +213,9 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						tVol := filepath.VolumeName(target)
 						tRest := target[len(tVol):]
 						if filepath.IsAbs(target) || (len(tRest) > 0 && isPathSeparator(rune(tRest[0]))) {
-							// Resolve absolute targets through the same procfs root
-							// so lookup keeps the configured kernel path.
-							prefix = procRoot
+							// Linux resolves an absolute symlink from the caller's
+							// root even when the configured path entered another root.
+							prefix = string(filepath.Separator)
 							tRest = strings.TrimLeftFunc(tRest, isPathSeparator)
 						}
 						tParts := strings.FieldsFunc(tRest, isPathSeparator)
@@ -262,15 +293,33 @@ var errStoreBusy = errors.New("NATS store is busy")
 
 type storeReservation struct {
 	done chan struct{}
+	info os.FileInfo
 }
 
-func reserveStore(dir string, timeout time.Duration) (*storeReservation, func(), error) {
+func storeReservationKey(storeDir string) (string, os.FileInfo) {
+	for _, dir := range []string{filepath.Join(storeDir, "jetstream"), storeDir} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return filepath.Clean(dir), info
+		}
+	}
+	return filepath.Clean(storeDir), nil
+}
+
+func reserveStore(dir string, info os.FileInfo, timeout time.Duration) (*storeReservation, func(), error) {
 	deadline := time.Now().Add(timeout)
 	for {
 		storeReserveMu.Lock()
 		current, busy := storeReservations[dir]
+		if !busy && info != nil {
+			for _, candidate := range storeReservations {
+				if candidate.info != nil && os.SameFile(info, candidate.info) {
+					current, busy = candidate, true
+					break
+				}
+			}
+		}
 		if !busy {
-			reservation := &storeReservation{done: make(chan struct{})}
+			reservation := &storeReservation{done: make(chan struct{}), info: info}
 			storeReservations[dir] = reservation
 			storeReserveMu.Unlock()
 			return reservation, func() {
@@ -309,6 +358,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 	}
 	timeout := cmp.Or(cfg.ReadyTimeout, 10*time.Second)
 
+	var reservation *storeReservation
+	var reservationKey string
+	var releaseStore func()
+	released := false
+	var release func()
 	storeDir := ""
 	rawStoreDir := cfg.StoreDir
 	explicitStoreDir := rawStoreDir != ""
@@ -415,6 +469,20 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 		}
 		storeDir = absStoreDir
+		var reservationInfo os.FileInfo
+		reservationKey, reservationInfo = storeReservationKey(storeDir)
+		var err error
+		reservation, releaseStore, err = reserveStore(reservationKey, reservationInfo, timeout)
+		if err != nil {
+			return nil, err
+		}
+		release = func() {
+			if !released {
+				released = true
+				releaseStore()
+			}
+		}
+		defer release()
 		synced := make(map[string]struct{})
 		syncChain := func(dir string) error {
 			for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
@@ -550,24 +618,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		storeDir = resolvedDir
 	}
 
-	var reservation *storeReservation
-	var releaseStore func()
-	if storeDir != "" {
-		var err error
-		reservation, releaseStore, err = reserveStore(storeDir, timeout)
-		if err != nil {
-			return nil, err
-		}
-	}
-	released := false
-	release := func() {
-		if releaseStore != nil && !released {
-			released = true
-			releaseStore()
-		}
-	}
-	defer release()
-
 	// SyncAlways makes every JetStream write fsync before it is visible as
 	// stored. That matches the SQLite store's synchronous=FULL projection
 	// commits: without it a power loss could keep the projected item and
@@ -631,8 +681,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					initNS.Shutdown()
 					initNS.WaitForShutdown()
 					storeReserveMu.Lock()
-					if storeReservations[storeDir] == reservation {
-						delete(storeReservations, storeDir)
+					if storeReservations[reservationKey] == reservation {
+						delete(storeReservations, reservationKey)
 						close(reservation.done)
 					}
 					storeReserveMu.Unlock()

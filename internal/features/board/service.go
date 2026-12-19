@@ -354,7 +354,7 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 					fbTarget, _, fbErr := s.startLocked(ctx, false)
 					if fbErr == nil {
 						complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
-						if complete && clearErr != nil {
+						if !complete || clearErr != nil {
 							s.launchReplayRetry(fbTarget, s.replayGen.Load())
 						}
 						return err
@@ -1070,7 +1070,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		return 0, false, fmt.Errorf("read replay incomplete marker: %w", err)
 	} else if incomplete {
 		s.verifiedComplete.Store(false)
-		s.hub.BeginReplay()
 		checkpoint = 0
 	}
 
@@ -1468,7 +1467,7 @@ func (s *Service) activeRecovery() bool {
 		return true
 	}
 	if s.hub.suppressingBroadcast() {
-		if s.replayTarget.Load() > 0 && !s.projectorFailed.Load() {
+		if s.replayTarget.Load() > 0 && s.bound.Load() && s.activeReactor.Load() != nil && !s.projectorFailed.Load() {
 			return true
 		}
 		curGen := s.replayGen.Load()
@@ -2447,6 +2446,9 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 		s.readyMu.Unlock()
 		if !active {
 			return
+		}
+		if s.hub.ProjectedSeq() < target {
+			continue
 		}
 		// Adopt a surviving older-generation marker (from a failed
 		// earlier advance/mark) up to this generation via CAS, so the
