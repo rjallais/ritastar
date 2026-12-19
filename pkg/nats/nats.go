@@ -123,6 +123,22 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 			return "", fmt.Errorf("lstat nats store path %q: %w", next, err)
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
+			dir := filepath.Dir(next)
+			if part == "root" && filepath.Dir(dir) == "/proc" && filepath.Base(dir) != "self" {
+				if syncChain != nil {
+					if err := syncChain(dir); err != nil {
+						return "", err
+					}
+				}
+				prefix = next
+				for _, rem := range parts {
+					if rem == "" || rem == "." {
+						continue
+					}
+					prefix = filepath.Join(prefix, rem)
+				}
+				return prefix, nil
+			}
 			linksFollowed++
 			if linksFollowed > maxSymlinks {
 				return "", fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
@@ -461,9 +477,26 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if err != nil {
 				return nil, fmt.Errorf("create embedded NATS init server: %w", err)
 			}
-			initNS.Start()
-			ready := initNS.ReadyForConnections(timeout)
+			deadline := time.Now().Add(timeout)
+			startDone := make(chan struct{})
+			go func() {
+				defer close(startDone)
+				initNS.Start()
+			}()
+			timer := time.NewTimer(timeout)
+			ready := false
+			select {
+			case <-startDone:
+				if !timer.Stop() {
+					<-timer.C
+				}
+				if rem := time.Until(deadline); rem > 0 {
+					ready = initNS.ReadyForConnections(rem)
+				}
+			case <-timer.C:
+			}
 			initNS.Shutdown()
+			<-startDone
 			initNS.WaitForShutdown()
 			if !ready {
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)

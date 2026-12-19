@@ -895,7 +895,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	// rebuild must not admit live streams: report unavailable instead of
 	// announcing "live" and sending heartbeats with no board frames.
 	// Streams waiting through an active replay are unaffected.
-	if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.isRebuilding() {
+	if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.activeRecovery() {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
@@ -1211,7 +1211,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if fn := h.onStreamIdleCheck.Load(); fn != nil && *fn != nil {
 				(*fn)()
 			}
-			if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load()) && !h.service.isRebuilding() {
+			if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load()) && !h.service.activeRecovery() {
 				exitReason = "projector_unavailable"
 				return
 			}
@@ -1231,7 +1231,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				readyErr := h.service.Ready(readyCtx)
 				cancelReady()
 				if readyErr != nil {
-					if h.service.ProjectorUnavailable() || (h.service.stoppedDuringReplay.Load() && !h.service.isRebuilding()) {
+					if h.service.ProjectorUnavailable() || (h.service.stoppedDuringReplay.Load() && !h.service.activeRecovery()) {
 						exitReason = "projector_unavailable"
 						return
 					}

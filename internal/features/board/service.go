@@ -1421,6 +1421,26 @@ func (s *Service) resetBarrierCh() <-chan struct{} {
 	return ch
 }
 
+// activeRecovery reports whether a reset barrier, pending replay target, or
+// rebind retry worker is actively running. Unlike isRebuilding, a failed
+// replay that left broadcast suppression enabled with no bound consumer or
+// retry worker does not count as active recovery.
+func (s *Service) activeRecovery() bool {
+	s.resetMu.Lock()
+	resetting := s.resetDone != nil
+	s.resetMu.Unlock()
+	if resetting {
+		return true
+	}
+	if s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() {
+		return true
+	}
+	s.rebindRetryMu.Lock()
+	retrying := s.rebindRetryActive
+	s.rebindRetryMu.Unlock()
+	return retrying
+}
+
 // isRebuilding reports whether a destructive SQLite clear or replay rebuild is
 // currently in progress, starting before the SQLite clear commits and ending
 // when EndReplay releases the rebuilt state.
@@ -1617,6 +1637,7 @@ func (s *Service) decideWithDuplicateCreate(
 			} else if _, isCreate := payload.(*CmdCreateItem); !isCreate && s.db != nil {
 				var checkpoint int64
 				var projLastSeq int64
+				var projTitle string
 				var found bool
 				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
 					cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
@@ -1624,7 +1645,7 @@ func (s *Service) decideWithDuplicateCreate(
 						return cpErr
 					}
 					checkpoint = cp
-					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
+					stmt := tx.Prep(`SELECT last_seq, title FROM items WHERE id = ?`)
 					defer func() { _ = stmt.Finalize() }()
 					stmt.BindText(1, itemID)
 					hasRow, stepErr := stmt.Step()
@@ -1633,6 +1654,7 @@ func (s *Service) decideWithDuplicateCreate(
 					}
 					found = true
 					projLastSeq = stmt.ColumnInt64(0)
+					projTitle = stmt.ColumnText(1)
 					return nil
 				})
 				if readErr != nil {
@@ -1643,6 +1665,9 @@ func (s *Service) decideWithDuplicateCreate(
 				}
 				if found && projLastSeq > int64(evolveSeq) {
 					return 0, false, sourceEpoch, false, fmt.Errorf("item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
+				}
+				if renameCmd, ok := payload.(*CmdRenameItem); ok && renameCmd.BaseTitle != "" && found && projLastSeq == int64(evolveSeq) && projTitle != renameCmd.BaseTitle {
+					return 0, false, sourceEpoch, false, ErrStaleTitle
 				}
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
 				seq, err = s.es.Append(decideCtx, emitted)
@@ -1694,6 +1719,32 @@ func (s *Service) decideWithDuplicateCreate(
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && actorMatches {
 				waitSeq := cmp.Or(agg.CreatedSeq, evolveSeq)
+				if s.db != nil {
+					var cpPre int64
+					var foundPre bool
+					readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
+						cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+						if cpErr != nil {
+							return cpErr
+						}
+						cpPre = cp
+						stmt := tx.Prep(`SELECT 1 FROM items WHERE id = ?`)
+						defer func() { _ = stmt.Finalize() }()
+						stmt.BindText(1, itemID)
+						hasRow, stepErr := stmt.Step()
+						if stepErr != nil {
+							return stepErr
+						}
+						foundPre = hasRow
+						return nil
+					})
+					if readErr != nil {
+						return 0, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
+					}
+					if cpPre >= int64(waitSeq) && !foundPre {
+						return evolveSeq, false, sourceEpoch, false, ErrItemAlreadyExists
+					}
+				}
 				releaseGate()
 				synced := s.waitSynced(ctx, waitSeq, sourceEpoch)
 				if synced && s.db != nil {
@@ -1746,9 +1797,15 @@ func (s *Service) decideWithDuplicateCreate(
 			// SQLite being ahead indicates pruned stream history rather than a
 			// concurrent update after the gate is released.
 			if s.db != nil {
+				var checkpoint int64
 				var projLastSeq int64
 				var found bool
 				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
+					cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+					if cpErr != nil {
+						return cpErr
+					}
+					checkpoint = cp
 					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
 					defer func() { _ = stmt.Finalize() }()
 					stmt.BindText(1, itemID)
@@ -1762,6 +1819,9 @@ func (s *Service) decideWithDuplicateCreate(
 				})
 				if readErr != nil {
 					return 0, false, sourceEpoch, false, fmt.Errorf("verify no-op item %q projection: %w", itemID, readErr)
+				}
+				if checkpoint >= int64(evolveSeq) && !found {
+					return 0, false, sourceEpoch, false, ErrItemNotFound
 				}
 				if found && projLastSeq > int64(evolveSeq) {
 					return 0, false, sourceEpoch, false, fmt.Errorf("no-op item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
