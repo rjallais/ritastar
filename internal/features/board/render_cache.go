@@ -205,8 +205,8 @@ func (c *flightCache[K, V]) fill(key K, e *flight[V], readCtx context.Context, f
 			}
 		}
 	}
-	c.mu.Unlock()
 	close(e.ready)
+	c.mu.Unlock()
 }
 
 func (c *flightCache[K, V]) stats() RenderCacheStats {

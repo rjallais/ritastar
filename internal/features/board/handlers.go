@@ -532,8 +532,9 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
-	actor, actorChanged := h.resolveActor(r, sigs.Actor, sigs.ClientID)
-	actorExplicit := h.admittedAuthEnabled(ctx) || strings.TrimSpace(sigs.Actor) != ""
+	submittedActor := sigs.Actor
+	actor, actorChanged := h.resolveActor(r, submittedActor, sigs.ClientID)
+	actorExplicit := h.admittedAuthEnabled(ctx) || strings.TrimSpace(submittedActor) != ""
 	accountID := ""
 	if h.admittedAuthEnabled(ctx) {
 		if u := auth.UserFromContext(ctx); u != nil {
@@ -554,7 +555,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
-			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, clientID, err.Error())
+			h.respondValidationError(w, r, isDatastar, actor, submittedActor, sigs.Title, clientID, err.Error())
 			return
 		}
 		if errors.Is(err, ErrInvalidItemID) {
@@ -566,7 +567,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
-			h.respondCreateConflict(w, r, actor, sigs.Title, clientID)
+			h.respondCreateConflict(w, r, actor, submittedActor, sigs.Title, clientID)
 			return
 		}
 		if errors.Is(err, ErrProjectorUnavailable) {
@@ -1706,7 +1707,7 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 
 // respondCreateConflict preserves the native Append draft and offers an
 // explicit action to start a new submission without silently rotating its ID.
-func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, title, clientID string) {
+func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, submittedActor, title, clientID string) {
 	const msg = "This submission ID is already in use. Start a new submission to append this edited draft as a separate item."
 	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
@@ -1739,6 +1740,7 @@ func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request,
 		actor:         displayActor,
 		hasSavedActor: h.savedActor(r) != "",
 		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		formActor:     &submittedActor,
 		titleError:    msg,
 		formClientID:  &preservedID,
 		formConflict:  true,
@@ -1753,7 +1755,7 @@ func (h *Handlers) respondValidationError(
 	w http.ResponseWriter,
 	r *http.Request,
 	isDatastar bool,
-	actor, title, clientID, msg string,
+	actor, submittedActor, title, clientID, msg string,
 ) {
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
@@ -1797,6 +1799,7 @@ func (h *Handlers) respondValidationError(
 		actor:         displayActor,
 		hasSavedActor: h.savedActor(r) != "",
 		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		formActor:     &submittedActor,
 		formClientID:  &clientID,
 		titleError:    msg,
 		status:        http.StatusUnprocessableEntity,
@@ -1907,6 +1910,7 @@ type indexRenderOpts struct {
 	actor           string
 	hasSavedActor   bool
 	formTitle       string
+	formActor       *string
 	titleError      string
 	formClientID    *string
 	formConflict    bool
@@ -2018,6 +2022,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		Actor:             opts.actor,
 		HasSavedActor:     opts.hasSavedActor,
 		FormTitle:         opts.formTitle,
+		FormActor:         opts.formActor,
 		FormClientID:      formClientID,
 		FormReplacementID: formReplacementID,
 		TitleError:        opts.titleError,

@@ -604,6 +604,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (t === 'error' && st === '413') {`,
 		`else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; }`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.';`,
+		`!$_pendingRenameIds.includes(id) && !($_pendingItemId === id && $_itemsPending)`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
@@ -843,6 +844,9 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 	if !strings.Contains(body, `name="clientId" value="`+clientID+`"`) {
 		t.Fatalf("validation response did not preserve client ID %q", clientID)
+	}
+	if !strings.Contains(body, `id="actor-name" name="actor" type="text" value=""`) {
+		t.Fatalf("validation response changed the submitted blank actor: %s", body)
 	}
 
 	// A signed-in Index 200 response must carry the private cache policy
