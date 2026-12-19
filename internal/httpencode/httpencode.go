@@ -348,6 +348,9 @@ func (e *Encoders) encode(ctx context.Context, coding string, raw []byte) ([]byt
 		select {
 		case e.zstdSem <- struct{}{}:
 			defer func() { <-e.zstdSem }()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
@@ -396,6 +399,9 @@ func (e *Encoders) EncodeHTML(ctx context.Context, coding string, raw, flushMark
 			select {
 			case e.zstdSem <- struct{}{}:
 				defer func() { <-e.zstdSem }()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
@@ -418,6 +424,9 @@ func (e *Encoders) encodeBrotli(ctx context.Context, raw []byte, flushAt int) ([
 		writer.Reset(io.Discard)
 		e.br <- writer
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	writer.Reset(&buf)
 
 	if flushAt > 0 && flushAt < len(raw) {
@@ -454,6 +463,9 @@ func (e *Encoders) encodeGzip(ctx context.Context, raw []byte) ([]byte, error) {
 		writer.Reset(io.Discard)
 		e.gzip <- writer
 	}()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	writer.Reset(&buf)
 
 	if n, err := writer.Write(raw); err != nil || n != len(raw) {

@@ -561,6 +561,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		HasSavedActor: true,
 		Board: pages.BoardView{
 			CanMutate:   true,
+			CanReplay:   true,
 			StreamEpoch: 3,
 			Items: []*zz.ItemModel{
 				{Id: "item-1", Title: "Alpha", UpdatedBy: "alice", LastSeq: 1},
@@ -602,7 +603,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (t === 'error' && st === '409') {`,
 		`if (t === 'error' && st === '413') {`,
 		`else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; }`,
-		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult && $_boardError === '') $_statusNotice = 'Read model replayed from JetStream.';`,
+		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.';`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
@@ -611,6 +612,23 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
 		}
+	}
+	for _, id := range []string{"delete-trigger-item-1", "replay-trigger"} {
+		start := strings.Index(html, `id="`+id+`"`)
+		if start < 0 {
+			t.Fatalf("rendered HTML missing confirmation trigger %q", id)
+		}
+		end := strings.Index(html[start:], ">")
+		if end < 0 {
+			t.Fatalf("confirmation trigger %q has no opening-tag end", id)
+		}
+		tag := html[start : start+end]
+		if !strings.Contains(tag, `type="button"`) || !strings.Contains(tag, `disabled`) {
+			t.Fatalf("trigger %q can submit before initialization: %s", id, tag)
+		}
+	}
+	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
+		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
 	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
 		start := strings.Index(html, `id="`+formID+`"`)

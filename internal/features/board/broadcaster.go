@@ -209,6 +209,9 @@ func (b *Broadcaster) Reopen() {
 		// deduplication. Keep live-applied ranges for restart validation,
 		// but release per-sequence history before another start.
 		clear(b.recordedDeliveries)
+		b.liveAppliedFloor = b.seq
+		b.liveAppliedSeq = b.seq
+		b.priorAppliedRanges = nil
 		b.epoch++
 		b.closed = false
 		b.closedCh = make(chan struct{})

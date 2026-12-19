@@ -335,6 +335,24 @@ func TestBroadcasterReopenKeepsPreCloseSubscriptionsClosed(t *testing.T) {
 	}
 }
 
+func TestBroadcasterReopenCountsFirstRedeliveryAfterAppliedRange(t *testing.T) {
+	t.Parallel()
+	b := board.NewBroadcaster(10)
+	b.Publish(11)
+	before := b.Replayed()
+	b.Close()
+	b.Reopen()
+	b.RecordDelivery(11)
+	if got := b.Replayed() - before; got != 1 {
+		t.Fatalf("Replayed delta after first redelivery = %d, want 1", got)
+	}
+	b.RecordDelivery(11)
+	if got := b.Replayed() - before; got != 1 {
+		t.Fatalf("Replayed delta after duplicate redelivery = %d, want 1", got)
+	}
+	b.Close()
+}
+
 func TestBroadcasterReopenWithoutCloseKeepsBlockedSubscriptionWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := board.NewBroadcaster(0)
