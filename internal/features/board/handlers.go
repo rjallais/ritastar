@@ -325,6 +325,7 @@ func (h *Handlers) renderBoardForRevision(ctx context.Context, rev uint64, acces
 func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, bool, error) {
 	return h.renders.getWithHit(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
 		gen := h.service.rebuildGeneration()
+		src := uint64(h.service.streamIdentityNS.Load())
 		snap, err := h.service.Snapshot(readCtx)
 		if err != nil {
 			return renderedBoard{}, err
@@ -336,6 +337,7 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 			return renderedBoard{}, err
 		}
 		rendered.Gen = gen
+		rendered.Src = src
 		return rendered, nil
 	})
 }
@@ -663,22 +665,22 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if isDatastar {
-		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
-			sse := h.newOneShotSSE(w, r)
-			if sse == nil {
-				// The update committed but the pending notice cannot be
-				// sent: respond explicitly instead of an empty success
-				// that would leave the row showing its previous state.
-				http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-				return
-			}
-			defer h.closeSSE(ctx, sse)
-			_ = sse.MarshalAndPatchSignals(map[string]any{
-				"_boardError": "Update saved; board update may appear shortly.",
-			})
+		sse := h.newOneShotSSE(w, r)
+		if sse == nil {
+			// The update committed but the acknowledgment cannot be sent:
+			// respond explicitly instead of an empty success that would
+			// leave the client reporting an unconfirmed update.
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		defer h.closeSSE(ctx, sse)
+		patch := map[string]any{
+			"_toggleAcked": true,
+		}
+		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
+			patch["_boardError"] = "Update saved; board update may appear shortly."
+		}
+		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
 	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
@@ -963,14 +965,18 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	var lastDigest string
 	var lastSentSeq uint64
 	var lastSentGen uint64
+	var lastSentSrc uint64
 	var hasSent bool
 	var hasSSRBaseline bool
-	if sStr, gStr := strings.TrimSpace(r.URL.Query().Get("s")), strings.TrimSpace(r.URL.Query().Get("g")); sStr != "" && gStr != "" {
+	if sStr, gStr, srcStr := strings.TrimSpace(r.URL.Query().Get("s")), strings.TrimSpace(r.URL.Query().Get("g")), strings.TrimSpace(r.URL.Query().Get("src")); sStr != "" && gStr != "" && srcStr != "" {
 		if sVal, errS := strconv.ParseUint(sStr, 10, 64); errS == nil {
 			if gVal, errG := strconv.ParseUint(gStr, 10, 64); errG == nil {
-				lastSentSeq = sVal
-				lastSentGen = gVal
-				hasSSRBaseline = true
+				if srcVal, errSrc := strconv.ParseUint(srcStr, 10, 64); errSrc == nil && srcVal != 0 {
+					lastSentSeq = sVal
+					lastSentGen = gVal
+					lastSentSrc = srcVal
+					hasSSRBaseline = true
+				}
 			}
 		}
 	}
@@ -1119,7 +1125,8 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			// still suppressed by digest.
 			firstRender := primedPending
 			primedPending = false
-			if (hasSent || hasSSRBaseline) && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
+			currentSrc := uint64(h.service.streamIdentityNS.Load())
+			if (hasSent || hasSSRBaseline) && currentSrc != 0 && currentSrc == lastSentSrc && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
 				// Older frame within the same rebuild generation (a
 				// delayed render racing a newer cached frame): skip it
 				// so frames never move backward. The baseline resets
@@ -1169,6 +1176,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					lastDigest = rendered.Digest
 					lastSentSeq = rendered.Seq
 					lastSentGen = rebuildGenBefore
+					lastSentSrc = currentSrc
 					hasSent = true
 					connPatches++
 					h.patchesSent.Add(1)
@@ -1842,6 +1850,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	var boardHTML, boardDigest string
 	boardSeq := view.CheckpointSeq
 	boardGen := h.service.rebuildGeneration()
+	boardSrc := uint64(h.service.streamIdentityNS.Load())
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
@@ -1850,6 +1859,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		boardDigest = opts.rendered.Digest
 		boardSeq = opts.rendered.Seq
 		boardGen = opts.rendered.Gen
+		boardSrc = opts.rendered.Src
 	default:
 		if rendered, err := renderBoardRegion(ctx, view); err == nil {
 			boardHTML = rendered.HTML
@@ -1872,6 +1882,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		BoardDigest: boardDigest,
 		BoardSeq:    boardSeq,
 		BoardGen:    boardGen,
+		BoardSrc:    boardSrc,
 		AuthEnabled: authEnabled,
 		CanMutate:     access >= boardAccessMember,
 		Actor:         opts.actor,

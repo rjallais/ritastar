@@ -32,6 +32,7 @@ type renderedBoard struct {
 	Digest string
 	Seq    uint64
 	Gen    uint64
+	Src    uint64
 }
 
 func (r renderedBoard) cachedBytes() int { return len(r.HTML) }

@@ -1732,6 +1732,32 @@ func (s *Service) decideWithDuplicateCreate(
 			if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
 				return 0, false, sourceEpoch, false, verifyErr
 			}
+			// Check for an already-ahead projected row while still holding the
+			// lifecycle gate: no local command can advance this item here, so
+			// SQLite being ahead indicates pruned stream history rather than a
+			// concurrent update after the gate is released.
+			if s.db != nil {
+				var projLastSeq int64
+				var found bool
+				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
+					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
+					defer func() { _ = stmt.Finalize() }()
+					stmt.BindText(1, itemID)
+					hasRow, stepErr := stmt.Step()
+					if stepErr != nil || !hasRow {
+						return stepErr
+					}
+					found = true
+					projLastSeq = stmt.ColumnInt64(0)
+					return nil
+				})
+				if readErr != nil {
+					return 0, false, sourceEpoch, false, fmt.Errorf("verify no-op item %q projection: %w", itemID, readErr)
+				}
+				if found && projLastSeq > int64(evolveSeq) {
+					return 0, false, sourceEpoch, false, fmt.Errorf("no-op item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
+				}
+			}
 			// No-op command (e.g. rename to the same title): nothing was
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.

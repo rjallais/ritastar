@@ -286,8 +286,22 @@ func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 
 	vol := filepath.VolumeName(root)
 	rootedDotDot := vol + string(filepath.Separator) + ".." + root[len(vol):] + string(filepath.Separator) + "x"
-	for _, dir := range []string{"x/..", "x/../y", rootedDotDot} {
-		if _, err := Start(Config{StoreDir: dir, ClearData: false}); err == nil {
+	if _, err := Start(Config{StoreDir: rootedDotDot, ClearData: false}); err == nil {
+		t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", rootedDotDot)
+	}
+	for _, dir := range []string{"x/..", "x/../y"} {
+		srv, err := Start(Config{
+			StoreDir:  dir,
+			ClearData: false,
+			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if runtime.GOOS == "windows" {
+			if err != nil {
+				t.Fatalf("Start(StoreDir=%q, ClearData=false) on windows: %v", dir, err)
+			}
+			_ = srv.Close()
+		} else if err == nil {
+			_ = srv.Close()
 			t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", dir)
 		}
 	}

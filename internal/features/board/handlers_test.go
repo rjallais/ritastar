@@ -1293,8 +1293,8 @@ func TestRowCommandsRejectStaleEpochAndPreserveSameEpochBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stream.Info before no-op toggle: %v", err)
 	}
-	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=false&actor=alice&epoch=2", true); rec.Code != http.StatusNoContent {
-		t.Fatalf("same-epoch no-op toggle status = %d, want 204; body=%q", rec.Code, rec.Body.String())
+	if rec := postForm("/board/items/"+itemID+"/toggle", "completed=false&actor=alice&epoch=2", true); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"_toggleAcked":true`) {
+		t.Fatalf("same-epoch no-op toggle = (%d, %q), want (200, _toggleAcked:true)", rec.Code, rec.Body.String())
 	}
 	afterToggleSnap, err := svc.Snapshot(ctx)
 	if err != nil {
