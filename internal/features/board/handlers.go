@@ -100,12 +100,13 @@ func parseOptionalEpoch(sig epochSignal) (*uint64, error) {
 }
 
 type commandSignals struct {
-	Title     string      `json:"title"`
-	Actor     string      `json:"actor"`
-	Completed string      `json:"completed"`
-	ClientID  string      `json:"clientId"`
-	BaseTitle string      `json:"baseTitle"`
-	Epoch     epochSignal `json:"epoch"`
+	Title         string      `json:"title"`
+	Actor         string      `json:"actor"`
+	Completed     string      `json:"completed"`
+	ClientID      string      `json:"clientId"`
+	NewSubmission string      `json:"newSubmission"`
+	BaseTitle     string      `json:"baseTitle"`
+	Epoch         epochSignal `json:"epoch"`
 }
 
 // TelemetryStats reports board render-cache, guest-page cache, broadcaster, and SSE patch/digest-skip metrics.
@@ -141,35 +142,35 @@ type guestPageCacheKey struct {
 
 // Handlers exposes HTTP and Datastar SSE endpoints for the board feature.
 type Handlers struct {
-	service            *Service
-	session            *scs.SessionManager
-	log                *slog.Logger
-	isDev              bool
-	bootID             string
-	authEnabled        atomic.Bool
-	authEpochMu        sync.Mutex
-	authEpochCtx       context.Context
-	authEpochCancel    context.CancelFunc
-	keepalive          time.Duration
-	shutdownCtx        context.Context
-	shutdownWriteGrace time.Duration
+	service              *Service
+	session              *scs.SessionManager
+	log                  *slog.Logger
+	isDev                bool
+	bootID               string
+	authEnabled          atomic.Bool
+	authEpochMu          sync.Mutex
+	authEpochCtx         context.Context
+	authEpochCancel      context.CancelFunc
+	keepalive            time.Duration
+	shutdownCtx          context.Context
+	shutdownWriteGrace   time.Duration
 	renders              *flightCache[renderCacheKey, renderedBoard]
 	guestPages           *flightCache[guestPageCacheKey, renderedGuestPage]
 	cachedEncoders       *httpencode.Encoders
 	liveEncoders         *httpencode.Encoders
 	validationSnapshotFn func(context.Context) (Snapshot, error)
-	patchesSent        atomic.Uint64
-	digestSkips        atomic.Uint64
-	notModified304     atomic.Uint64
-	streams            atomic.Int64
-	guestStreams       atomic.Int64
+	patchesSent          atomic.Uint64
+	digestSkips          atomic.Uint64
+	notModified304       atomic.Uint64
+	streams              atomic.Int64
+	guestStreams         atomic.Int64
 	// sessionLookups tracks in-flight background session revalidations
 	// keyed by token (see sessionStillAuthenticated): streams sharing a
 	// token share one lookup, streams with different tokens run their own
 	// up to maxConcurrentSessionLookups in parallel.
-	sessionLookupMu sync.Mutex
-	sessionLookups  map[string]*sessionLookup
-	lookupSem       chan struct{}
+	sessionLookupMu   sync.Mutex
+	sessionLookups    map[string]*sessionLookup
+	lookupSem         chan struct{}
 	onStreamWait      atomic.Pointer[func()]
 	onStreamIdleCheck atomic.Pointer[func()]
 	onStreamKeepalive atomic.Pointer[func()]
@@ -512,7 +513,13 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			accountID = u.ID
 		}
 	}
-	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, sigs.ClientID, sigs.Title, actor, accountID, actorExplicit)
+	clientID := sigs.ClientID
+	if !isDatastar && sigs.NewSubmission != "" {
+		// Explicit no-JS recovery action: start a fresh submission with the
+		// preserved draft instead of resending the rejected client ID.
+		clientID = ""
+	}
+	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
 			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
@@ -523,7 +530,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ErrItemAlreadyExists) {
-			http.Error(w, err.Error(), http.StatusConflict)
+			if isDatastar {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			h.respondCreateConflict(w, r, actor, sigs.Title, sigs.ClientID)
 			return
 		}
 		if errors.Is(err, ErrProjectorUnavailable) {
@@ -831,7 +842,8 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 				}
 				defer h.closeSSE(ctx, sse)
 				_ = sse.MarshalAndPatchSignals(map[string]any{
-					"_boardError": "Replay started; board update may appear shortly.",
+					"_boardError":          "Replay started; board update may appear shortly.",
+					"_replayPendingResult": true,
 				})
 				return
 			}
@@ -1648,6 +1660,51 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 	_ = sse.MarshalAndPatchSignals(patch)
 }
 
+// respondCreateConflict preserves the native Append draft and offers an
+// explicit action to start a new submission without silently rotating its ID.
+func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, title, clientID string) {
+	const msg = "This submission ID is already in use. Start a new submission to append this edited draft as a separate item."
+	rebuildGenBefore := h.service.rebuildGeneration()
+	if rebuilding, _ := h.service.rebuildState(); rebuilding {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	rev := h.service.Broadcaster().Revision()
+	authEnabled := h.authEnabled.Load()
+	access := h.accessForContextWithAuth(r.Context(), authEnabled)
+	if access == boardAccessGuest {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	rendered, err := h.renderBoardForRevision(r.Context(), rev, access)
+	if err != nil {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
+		http.Error(w, msg, http.StatusConflict)
+		return
+	}
+	displayActor := actor
+	if authEnabled {
+		displayActor = h.actorForDisplay(r, authEnabled)
+	}
+	preservedID := clientID
+	h.renderIndex(w, r, indexRenderOpts{
+		rendered:      &rendered,
+		actor:         displayActor,
+		hasSavedActor: h.savedActor(r) != "",
+		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		titleError:    msg,
+		formClientID:  &preservedID,
+		formConflict:  true,
+		status:        http.StatusConflict,
+		hasAuthSnap:   true,
+		authEnabled:   authEnabled,
+		access:        access,
+	})
+}
+
 func (h *Handlers) respondValidationError(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -1806,21 +1863,23 @@ type indexRenderOpts struct {
 	hasSavedActor   bool
 	formTitle       string
 	titleError      string
+	formClientID    *string
+	formConflict    bool
 	renameItemID    string
 	renameTitle     string
 	renameBaseTitle string
 	renameError     string
 	renameStale     bool
-	status         int
-	hasAuthSnap    bool
-	authEnabled    bool
-	access         boardAccess
-	hasStreamEpoch bool
-	streamEpoch    uint64
-	hasBoardGen    bool
-	boardGen       uint64
-	hasBoardSrc    bool
-	boardSrc       uint64
+	status          int
+	hasAuthSnap     bool
+	authEnabled     bool
+	access          boardAccess
+	hasStreamEpoch  bool
+	streamEpoch     uint64
+	hasBoardGen     bool
+	boardGen        uint64
+	hasBoardSrc     bool
+	boardSrc        uint64
 }
 
 func (h *Handlers) accessForContextWithAuth(ctx context.Context, authEnabled bool) boardAccess {
@@ -1888,6 +1947,9 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	if access >= boardAccessMember {
 		formClientID = uuid.New().String()
 	}
+	if opts.formClientID != nil {
+		formClientID = *opts.formClientID
+	}
 
 	return pages.IndexProps{
 		Meta: common.PageMeta{
@@ -1911,6 +1973,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		FormTitle:     opts.formTitle,
 		FormClientID:  formClientID,
 		TitleError:    opts.titleError,
+		FormConflict:  opts.formConflict,
 	}
 }
 
@@ -1956,8 +2019,13 @@ func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts inde
 		if ctx.Err() != nil {
 			// Cancelled mid-encode (e.g. waiting on the encoder pool):
 			// do not fall back to an identity body the client may not
-			// have accepted; the request is going away anyway.
+			// have accepted. Disconnects stay silent; a server-side
+			// deadline still gets an explicit timeout status while the
+			// response is uncommitted.
 			h.log.DebugContext(ctx, "encode index page cancelled", slog.Any("error", err))
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
+			}
 			return
 		}
 		h.log.DebugContext(ctx, "encode index page failed; falling back to identity", slog.Any("error", err))
@@ -2024,6 +2092,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	sigs.Actor = r.PostFormValue("actor")
 	sigs.Completed = r.PostFormValue("completed")
 	sigs.ClientID = r.PostFormValue("clientId")
+	sigs.NewSubmission = r.PostFormValue("newSubmission")
 	sigs.BaseTitle = r.PostFormValue("baseTitle")
 	if vals, ok := r.PostForm["epoch"]; ok {
 		sigs.Epoch = epochSignal{set: true, val: vals[0]}

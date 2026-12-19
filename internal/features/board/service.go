@@ -101,11 +101,11 @@ func (s Snapshot) ActiveCount() int {
 
 // Service coordinates write-side Rita commands and the read-side SQLite reactor projection.
 type Service struct {
-	es           *rita.EventStore
-	db           *db.Store
-	log          *slog.Logger
-	hub          *Broadcaster
-	readyMu      sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
+	es                  *rita.EventStore
+	db                  *db.Store
+	log                 *slog.Logger
+	hub                 *Broadcaster
+	readyMu             sync.Mutex // Leaf lock for ready/bound/replayTarget transitions; never hold across I/O or Unbind.
 	ready               atomic.Bool
 	bound               atomic.Bool
 	startAttempted      atomic.Bool
@@ -156,13 +156,13 @@ type Service struct {
 	// (active distinguishes "no worker" from "worker for generation 0"),
 	// and Close disables admission and cancels/joins any running worker
 	// before returning.
-	replayRetryMu          sync.Mutex
-	replayRetryGen         uint64
-	replayRetryToken       uint64
-	replayRetryActive      bool
-	replayRetryClosed      bool
-	replayRetryCancel      context.CancelFunc
-	replayRetryWG          sync.WaitGroup
+	replayRetryMu     sync.Mutex
+	replayRetryGen    uint64
+	replayRetryToken  uint64
+	replayRetryActive bool
+	replayRetryClosed bool
+	replayRetryCancel context.CancelFunc
+	replayRetryWG     sync.WaitGroup
 	// replayRetryJoin retains the in-flight wait on replayRetryWG when a
 	// lifecycle operation times out waiting for a canceled retry worker.
 	// Retry admission stays closed and later lifecycle calls must cross
@@ -1424,7 +1424,9 @@ func (s *Service) resetBarrierCh() <-chan struct{} {
 // activeRecovery reports whether a reset barrier, pending replay target, or
 // rebind retry worker is actively running. Unlike isRebuilding, a failed
 // replay that left broadcast suppression enabled with no bound consumer or
-// retry worker does not count as active recovery.
+// retry worker does not count as active recovery. A retained replay target
+// alone does not mask a latched projector failure after confirmed consumer
+// loss.
 func (s *Service) activeRecovery() bool {
 	s.resetMu.Lock()
 	resetting := s.resetDone != nil
@@ -1433,7 +1435,7 @@ func (s *Service) activeRecovery() bool {
 		return true
 	}
 	if s.hub.suppressingBroadcast() {
-		if s.replayTarget.Load() > 0 {
+		if s.replayTarget.Load() > 0 && !s.projectorFailed.Load() {
 			return true
 		}
 		curGen := s.replayGen.Load()
@@ -1482,6 +1484,13 @@ func (s *Service) waitSynced(ctx context.Context, targetSeq uint64, sourceEpoch 
 	}
 	waitCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	return s.waitSyncedCtx(waitCtx, targetSeq, sourceEpoch)
+}
+
+func (s *Service) waitSyncedCtx(waitCtx context.Context, targetSeq uint64, sourceEpoch uint64) bool {
+	if targetSeq == 0 {
+		return true
+	}
 	for {
 		// Wait for any in-progress destructive SQLite clear to finish
 		// resetting the broadcaster before checking WaitAtLeast.
@@ -1759,14 +1768,15 @@ func (s *Service) decideWithDuplicateCreate(
 						return evolveSeq, false, sourceEpoch, false, ErrItemAlreadyExists
 					}
 				}
+				confirmCtx, cancelConfirm := context.WithTimeout(ctx, 2*time.Second)
+				defer cancelConfirm()
 				releaseGate()
-				synced := s.waitSynced(ctx, waitSeq, sourceEpoch)
+				synced := s.waitSyncedCtx(confirmCtx, waitSeq, sourceEpoch)
 				if synced && s.db != nil {
 					genAfterWait := s.rebuildGeneration()
 					var checkpoint int64
 					var found bool
-					readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
-					readErr := s.db.ReadTX(readCtx, func(tx *sqlite.Conn) error {
+					readErr := s.db.ReadTX(confirmCtx, func(tx *sqlite.Conn) error {
 						cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 						if err != nil {
 							return err
@@ -1782,9 +1792,10 @@ func (s *Service) decideWithDuplicateCreate(
 						found = hasRow
 						return nil
 					})
-					cancelRead()
+					confirmCtxErr := confirmCtx.Err()
+					cancelConfirm()
 					if readErr != nil {
-						if ctx.Err() == nil && errors.Is(readErr, context.DeadlineExceeded) {
+						if ctx.Err() == nil && errors.Is(confirmCtxErr, context.DeadlineExceeded) {
 							return waitSeq, false, sourceEpoch, false, nil
 						}
 						return waitSeq, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
@@ -1857,8 +1868,10 @@ func (s *Service) decideWithDuplicateCreate(
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
 			// Release the gate before that wait (see append path).
+			confirmCtx, cancelConfirm := context.WithTimeout(ctx, 2*time.Second)
+			defer cancelConfirm()
 			releaseGate()
-			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
+			synced := s.waitSyncedCtx(confirmCtx, evolveSeq, sourceEpoch)
 			if synced && s.db != nil {
 				genAfterWait := s.rebuildGeneration()
 				var checkpoint int64
@@ -1866,8 +1879,7 @@ func (s *Service) decideWithDuplicateCreate(
 				var projTitle string
 				var projCompleted bool
 				var projLastSeq int64
-				readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
-				readErr := s.db.ReadTX(readCtx, func(tx *sqlite.Conn) error {
+				readErr := s.db.ReadTX(confirmCtx, func(tx *sqlite.Conn) error {
 					cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 					if err != nil {
 						return err
@@ -1886,9 +1898,10 @@ func (s *Service) decideWithDuplicateCreate(
 					projLastSeq = stmt.ColumnInt64(2)
 					return nil
 				})
-				cancelRead()
+				confirmCtxErr := confirmCtx.Err()
+				cancelConfirm()
 				if readErr != nil {
-					if ctx.Err() == nil && errors.Is(readErr, context.DeadlineExceeded) {
+					if ctx.Err() == nil && errors.Is(confirmCtxErr, context.DeadlineExceeded) {
 						return evolveSeq, false, sourceEpoch, false, nil
 					}
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
@@ -1906,6 +1919,20 @@ func (s *Service) decideWithDuplicateCreate(
 			return evolveSeq, synced, sourceEpoch, false, nil
 		}
 		if !errors.Is(err, rita.ErrSequenceConflict) {
+			// Aggregate-dependent rejections (for example a missing item)
+			// are only authoritative against the stream that supplied the
+			// aggregate. Verify the source before returning them so a command
+			// against a replaced stream reports projector unavailability
+			// instead of a misleading 404.
+			if errors.Is(err, ErrItemNotFound) || errors.Is(err, ErrItemAlreadyExists) || errors.Is(err, ErrStaleTitle) {
+				if s.streamEpoch.Load() != sourceEpoch {
+					lastErr = rita.ErrSequenceConflict
+					continue
+				}
+				if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
+					return 0, false, sourceEpoch, false, verifyErr
+				}
+			}
 			return evolveSeq, false, sourceEpoch, false, err
 		}
 		lastErr = err
