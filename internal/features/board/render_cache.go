@@ -44,10 +44,10 @@ type renderedGuestPage struct {
 
 func (r renderedGuestPage) cachedBytes() int { return len(r.body) }
 
-func renderBoardRegion(ctx context.Context, view pages.BoardView) (renderedBoard, error) {
+func renderBoardRegion(ctx context.Context, view pages.BoardView, gen, src uint64) (renderedBoard, error) {
 	buf := httpencode.AcquireBuffer()
 	defer httpencode.ReleaseBuffer(buf)
-	if err := pages.BoardRegion(view).Render(ctx, buf); err != nil {
+	if err := pages.BoardRegion(view, view.CheckpointSeq, gen, src).Render(ctx, buf); err != nil {
 		return renderedBoard{}, err
 	}
 	sum := sha256.Sum256(buf.Bytes())
@@ -55,6 +55,8 @@ func renderBoardRegion(ctx context.Context, view pages.BoardView) (renderedBoard
 		HTML:   buf.String(),
 		Digest: hex.EncodeToString(sum[:]),
 		Seq:    view.CheckpointSeq,
+		Gen:    gen,
+		Src:    src,
 	}, nil
 }
 

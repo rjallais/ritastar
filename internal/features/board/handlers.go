@@ -333,7 +333,7 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 		}
 		view := toBoardView(snap, access)
 		view.StreamEpoch = h.service.streamEpoch.Load()
-		rendered, err := renderBoardRegion(readCtx, view)
+		rendered, err := renderBoardRegion(readCtx, view, gen, src)
 		if err != nil {
 			return renderedBoard{}, err
 		}
@@ -1216,6 +1216,13 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 						exitReason = "subscription_closed"
 						return
 					}
+					// Keep a reconnect from applying a cached frame older than the
+					// tuple the browser has already displayed in this source/gen.
+					if displayed := r.URL.Query(); displayed.Get("src") == strconv.FormatUint(currentSrc, 10) && displayed.Get("g") == strconv.FormatUint(rebuildGenBefore, 10) {
+						if displayedSeq, parseErr := strconv.ParseUint(displayed.Get("s"), 10, 64); parseErr == nil && rendered.Seq < displayedSeq {
+							continue
+						}
+					}
 					sd.setFrame(defaultSSEWriteTimeout)
 					if err := sse.PatchElements(rendered.HTML); err != nil {
 						exitReason = "write_error"
@@ -1985,7 +1992,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		boardGen = opts.rendered.Gen
 		boardSrc = opts.rendered.Src
 	default:
-		if rendered, err := renderBoardRegion(ctx, view); err == nil {
+		if rendered, err := renderBoardRegion(ctx, view, boardGen, boardSrc); err == nil {
 			boardHTML = rendered.HTML
 			boardDigest = rendered.Digest
 			boardSeq = rendered.Seq
