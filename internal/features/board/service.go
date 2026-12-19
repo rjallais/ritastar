@@ -354,7 +354,7 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 					fbTarget, _, fbErr := s.startLocked(ctx, false)
 					if fbErr == nil {
 						complete, clearErr := s.completeFallbackBind(ctx, fbTarget)
-						if !complete || clearErr != nil {
+						if complete && clearErr != nil {
 							s.launchReplayRetry(fbTarget, s.replayGen.Load())
 						}
 						return err
@@ -568,6 +568,9 @@ func (s *Service) Replay(ctx context.Context) error {
 		if err := s.stopReplayRetryForRestart(ctx); err != nil {
 			return err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	s.rebindLifecycleGen.Add(1)
 
@@ -3199,6 +3202,10 @@ func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) erro
 
 func (s *Service) clearReplayIncomplete(ctx context.Context) error {
 	if err := s.verifyReplayCompletionSource(ctx); err != nil {
+		return err
+	}
+	incomplete, err := s.replayIncomplete(ctx)
+	if err != nil || !incomplete {
 		return err
 	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {

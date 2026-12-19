@@ -554,7 +554,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
-			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, err.Error())
+			h.respondValidationError(w, r, isDatastar, actor, sigs.Title, clientID, err.Error())
 			return
 		}
 		if errors.Is(err, ErrInvalidItemID) {
@@ -1753,7 +1753,7 @@ func (h *Handlers) respondValidationError(
 	w http.ResponseWriter,
 	r *http.Request,
 	isDatastar bool,
-	actor, title, msg string,
+	actor, title, clientID, msg string,
 ) {
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
@@ -1797,6 +1797,7 @@ func (h *Handlers) respondValidationError(
 		actor:         displayActor,
 		hasSavedActor: h.savedActor(r) != "",
 		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
+		formClientID:  &clientID,
 		titleError:    msg,
 		status:        http.StatusUnprocessableEntity,
 		hasAuthSnap:   true,

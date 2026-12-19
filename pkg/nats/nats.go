@@ -294,32 +294,50 @@ var errStoreBusy = errors.New("NATS store is busy")
 type storeReservation struct {
 	done chan struct{}
 	info os.FileInfo
+	tail string
 }
 
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
-	for _, dir := range []string{filepath.Join(storeDir, "jetstream"), storeDir} {
+	clean := filepath.Clean(storeDir)
+	if info, err := os.Stat(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
+		return filepath.Join(clean, "jetstream") + "\x00.", info
+	}
+	for dir := clean; ; dir = filepath.Dir(dir) {
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
-			return filepath.Clean(dir), info
+			child, relErr := filepath.Rel(dir, clean)
+			if relErr != nil {
+				return clean, nil
+			}
+			return filepath.Clean(dir) + "\x00" + child, info
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return clean, nil
 		}
 	}
-	return filepath.Clean(storeDir), nil
 }
 
 func reserveStore(dir string, info os.FileInfo, timeout time.Duration) (*storeReservation, func(), error) {
 	deadline := time.Now().Add(timeout)
+	waited := false
 	for {
 		storeReserveMu.Lock()
+		if waited && !time.Now().Before(deadline) {
+			storeReserveMu.Unlock()
+			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
 		current, busy := storeReservations[dir]
+		_, tail, _ := strings.Cut(dir, "\x00")
 		if !busy && info != nil {
 			for _, candidate := range storeReservations {
-				if candidate.info != nil && os.SameFile(info, candidate.info) {
+				if candidate.info != nil && candidate.tail == tail && os.SameFile(info, candidate.info) {
 					current, busy = candidate, true
 					break
 				}
 			}
 		}
 		if !busy {
-			reservation := &storeReservation{done: make(chan struct{}), info: info}
+			reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail}
 			storeReservations[dir] = reservation
 			storeReserveMu.Unlock()
 			return reservation, func() {
@@ -339,6 +357,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration) (*storeRe
 		timer := time.NewTimer(wait)
 		select {
 		case <-current.done:
+			waited = true
 			if !timer.Stop() {
 				<-timer.C
 			}

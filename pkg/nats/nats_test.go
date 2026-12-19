@@ -142,13 +142,21 @@ func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	alias := filepath.Join(base, "alias")
-	if err := os.Symlink(child, alias); err != nil {
+	if err := os.Symlink(base, alias); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	keyA, infoA := storeReservationKey(base)
 	keyB, infoB := storeReservationKey(alias)
 	if keyA == keyB || infoA == nil || infoB == nil || !os.SameFile(infoA, infoB) {
 		t.Fatalf("expected distinct spellings with same filesystem identity: (%q,%v) (%q,%v)", keyA, infoA, keyB, infoB)
+	}
+	_, release, err := reserveStore(keyA, infoA, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("aliased reservation error = %v, want errStoreBusy", err)
 	}
 }
 

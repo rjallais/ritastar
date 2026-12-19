@@ -801,7 +801,8 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	h := NewHandlers(svc, nil, log, false, "test-boot")
 	badDraft := strings.Repeat("a", MaxTitleRunes) + "\xff"
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+badDraft))
+	clientID := "validation-retry-id"
+	req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+badDraft+"&clientId="+clientID))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	h.CreateItem(rec, req)
 
@@ -821,6 +822,9 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 	if !strings.Contains(body, `value="`+wantTitle+`"`) {
 		t.Fatalf("expected sanitized draft %q in input value", wantTitle)
+	}
+	if !strings.Contains(body, `name="clientId" value="`+clientID+`"`) {
+		t.Fatalf("validation response did not preserve client ID %q", clientID)
 	}
 
 	// A signed-in Index 200 response must carry the private cache policy
