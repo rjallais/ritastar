@@ -35,6 +35,12 @@ func streamIdentityOption(t *testing.T, conn *nats.Conn, eventStore string) Serv
 	return WithStreamIdentity(js, "ES_"+eventStore)
 }
 
+func TestReactorConfigAllowsRejectedBindingsToRetry(t *testing.T) {
+	if got := reactorConfig().MaxDeliver; got != -1 {
+		t.Fatalf("reactor MaxDeliver = %d, want unlimited retries (-1)", got)
+	}
+}
+
 func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()

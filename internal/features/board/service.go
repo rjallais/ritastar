@@ -1230,7 +1230,7 @@ func reactorConfig() rita.ReactorConfig {
 		Description:   "Projects item domain events into SQLite read tables",
 		Filters:       []string{"item"},
 		MaxAckPending: 1,
-		MaxDeliver:    5,
+		MaxDeliver:    -1,
 		AckWait:       15 * time.Second,
 	}
 }
