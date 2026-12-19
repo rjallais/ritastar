@@ -2518,6 +2518,34 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			}
 			continue
 		}
+		// History can be pruned after clearReplayIncompleteGen's pre-delete
+		// validation. Recheck after the committed delete; if history is now
+		// incomplete, restore this generation's marker before leaving the
+		// service unready.
+		verifyCtx, verifyCancel = context.WithTimeout(ctx, 5*time.Second)
+		verifyErr := s.verifyReplayHistory(verifyCtx)
+		verifyCancel()
+		if errors.Is(verifyErr, errStreamHistoryIncomplete) {
+			markCtx, markCancel := context.WithTimeout(ctx, 5*time.Second)
+			markErr := s.db.WriteTX(markCtx, func(tx *sqlite.Conn) error {
+				return markReplayIncompleteTx(tx, int64(gen))
+			})
+			markCancel()
+			if markErr != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				s.log.WarnContext(ctx, "restore replay incomplete marker after history loss", slog.Any("error", markErr))
+			}
+			return
+		}
+		if verifyErr != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			s.log.WarnContext(ctx, "retry verify replay history after marker delete", slog.Any("error", verifyErr))
+			continue
+		}
 		s.publishReplayComplete(target, gen)
 		return
 	}
