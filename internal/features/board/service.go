@@ -583,6 +583,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	s.replayTarget.Store(0)
 	s.readyMu.Unlock()
 
+	s.replayInFlight.Store(true)
+	defer s.replayInFlight.Store(false)
 	if _, err := s.unbindIncumbent(ctx, "unbind reactor for replay"); err != nil {
 		return err
 	}
@@ -590,8 +592,6 @@ func (s *Service) Replay(ctx context.Context) error {
 	// Same reopen contract as Start: a Replay after Close must publish again.
 	s.hub.Reopen()
 
-	s.replayInFlight.Store(true)
-	defer s.replayInFlight.Store(false)
 	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -769,12 +769,15 @@ func (s *Service) Close(ctx context.Context) error {
 
 	hadIncumbent := s.reactor != nil
 	if hadIncumbent {
+		s.activeReactor.Store(nil)
 		if err := s.reactor.Unbind(ctx); err != nil {
 			// Retain the reactor handle and outstanding retry join so a
 			// later Close can finish draining them.
 			return err
 		}
 		s.reactor = nil
+	} else {
+		s.activeReactor.Store(nil)
 	}
 	// Join retry workers and in-flight projection callbacks under the
 	// caller's deadline. The join is retained on the service: if the
@@ -1054,16 +1057,22 @@ func (s *Service) preflightIncumbentRestart(ctx context.Context) error {
 func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bool, error) {
 	s.startAttempted.Store(true)
 	// (Re)binding reopens projection-callback admission and drops any
-	// completed Close join so a later Close joins this lifecycle's
-	// callbacks afresh. The lifecycle lock excludes a concurrent Close.
-	s.projMu.Lock()
-	s.projClosing = false
-	s.projJoin = nil
-	s.projMu.Unlock()
 	if err := s.waitReplayRetryJoin(ctx); err != nil {
 		return 0, false, err
 	}
 	s.cancelReplayRetry(false)
+	if s.reactor != nil {
+		if _, err := s.unbindIncumbent(ctx, "drain rejected reactor before bind"); err != nil {
+			return 0, false, err
+		}
+	}
+	// Clear any completed Close join only after any retained rejected
+	// reactor has finished draining, so a late callback from the old handle
+	// cannot enter projection during restart.
+	s.projMu.Lock()
+	s.projClosing = false
+	s.projJoin = nil
+	s.projMu.Unlock()
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
 		return 0, false, err
@@ -1336,11 +1345,19 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 		streamReplaced := streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
 		var coverageErr error
 		retainedUncovered := false
+		retainedRowMismatch := false
+		var retainedCheckpoint uint64
 		if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && retainSQLite {
-			var retainedCheckpoint uint64
 			retainedCheckpoint, coverageErr = s.readCheckpoint(ctx)
+			if coverageErr == nil && postInfo != nil && s.streamJS != nil {
+				var ackFloor uint64
+				ackFloor, coverageErr = s.consumerAckFloor(ctx, postInfo.Name)
+				if coverageErr == nil && ackFloor > retainedCheckpoint {
+					retainedUncovered = true
+				}
+			}
 			var covered bool
-			if coverageErr == nil {
+			if coverageErr == nil && !retainedUncovered {
 				covered, coverageErr = s.unappliedEventsCoveredAt(ctx, retainedCheckpoint)
 			}
 			if coverageErr == nil && !covered {
@@ -1350,19 +1367,26 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 				var recoverable bool
 				recoverable, coverageErr = s.liveRowsRecoverableAt(ctx, retainedCheckpoint)
 				if coverageErr == nil && !recoverable {
-					retainedUncovered = true
+					retainedRowMismatch = true
 				}
 			}
 		}
-		if err == nil && streamErr == nil && coverageErr == nil && !consumerReplaced && !streamReplaced && !retainedUncovered {
+		if err == nil && streamErr == nil && coverageErr == nil && !consumerReplaced && !streamReplaced && !retainedUncovered && !retainedRowMismatch {
 			postInfo, err = reactor.Info(ctx)
 			if err == nil {
 				postStreamNS, streamErr = s.liveStreamCreatedNS(ctx)
 			}
 			consumerReplaced = postInfo != nil && createdNS != 0 && postInfo.Created.UnixNano() != createdNS
 			streamReplaced = streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
+			if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && retainSQLite && postInfo != nil && s.streamJS != nil {
+				var ackFloor uint64
+				ackFloor, coverageErr = s.consumerAckFloor(ctx, postInfo.Name)
+				if coverageErr == nil && ackFloor > retainedCheckpoint {
+					retainedUncovered = true
+				}
+			}
 		}
-		if err != nil || streamErr != nil || coverageErr != nil || consumerReplaced || streamReplaced || retainedUncovered {
+		if err != nil || streamErr != nil || coverageErr != nil || consumerReplaced || streamReplaced || retainedUncovered || retainedRowMismatch {
 			// Open the callback gate as rejected before Unbind so any
 			// delivery already waiting on it returns an error without
 			// mutating the projection.
@@ -1380,6 +1404,8 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 				lastErr = fmt.Errorf("verify stream %q after bind: %w", s.streamName, streamErr)
 			} else if coverageErr != nil {
 				return nil, 0, 0, 0, fmt.Errorf("verify retained history after bind: %w", coverageErr)
+			} else if retainedRowMismatch {
+				return nil, 0, 0, 0, fmt.Errorf("retained rows mismatch stream history after bind: %w", errStreamHistoryIncomplete)
 			} else if retainedUncovered {
 				return nil, 0, 0, 0, fmt.Errorf("unapplied events missing after bind: %w", errStreamHistoryIncomplete)
 			} else if streamReplaced {
@@ -1648,6 +1674,9 @@ func (s *Service) decideWithDuplicateCreate(
 	// appending.
 	decideCtx, cancelDecide := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
 	defer cancelDecide()
+	if err := s.probeActiveConsumer(decideCtx); err != nil {
+		return 0, false, 0, false, ErrProjectorUnavailable
+	}
 
 	corrID := cmp.Or(logger.StringAttr(ctx, "request_id"), uuid.New().String())
 	cmd := &rita.Command{
@@ -2024,11 +2053,13 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 
 	seq := e.Sequence()
 	if seq == 0 {
+		s.projectorFailed.Store(true)
 		return fmt.Errorf("%w: missing stream sequence on %s", rita.ErrUnprocessable, e.Type)
 	}
 
 	itemID, ok := ParseEntityID(e.Entity)
 	if !ok {
+		s.projectorFailed.Store(true)
 		return fmt.Errorf("%w: invalid entity %q", rita.ErrUnprocessable, e.Entity)
 	}
 
@@ -2086,6 +2117,9 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 		return nil
 	})
 	if err != nil {
+		if errors.Is(err, rita.ErrUnprocessable) {
+			s.projectorFailed.Store(true)
+		}
 		return err
 	}
 	if !applied {
@@ -2433,6 +2467,7 @@ func (s *Service) launchReplayRetry(target, gen uint64) {
 }
 
 func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen uint64) {
+	hadMarker := false
 	for attempt := 0; ; attempt++ {
 		delay := 100 * time.Millisecond << min(attempt, 3)
 		var waitCh <-chan time.Time
@@ -2476,6 +2511,9 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			}
 			s.log.WarnContext(ctx, "retry read replay incomplete marker", slog.Any("error", readErr))
 			continue
+		}
+		if exists {
+			hadMarker = true
 		}
 		if exists && remaining < gen {
 			adoptCtx, adoptCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -2523,13 +2561,19 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			continue
 		}
 		// History can be pruned after clearReplayIncompleteGen's pre-delete
-		// validation. Recheck after the committed delete; if history is now
-		// incomplete, restore this generation's marker before leaving the
-		// service unready.
+		// validation. Recheck after the committed delete; for a destructive
+		// rebuild (hadMarker) restore this generation's marker if history is
+		// now incomplete, while marker-free retained catch-up uses the
+		// retained completion rules without writing a marker.
 		verifyCtx, verifyCancel = context.WithTimeout(ctx, 5*time.Second)
-		verifyErr := s.verifyReplayHistory(verifyCtx)
+		var verifyErr error
+		if hadMarker {
+			verifyErr = s.verifyReplayHistory(verifyCtx)
+		} else {
+			verifyErr = s.verifyStartupHistory(verifyCtx, false)
+		}
 		verifyCancel()
-		if errors.Is(verifyErr, errStreamHistoryIncomplete) {
+		if hadMarker && errors.Is(verifyErr, errStreamHistoryIncomplete) {
 			markCtx, markCancel := context.WithTimeout(ctx, 5*time.Second)
 			markErr := s.db.WriteTX(markCtx, func(tx *sqlite.Conn) error {
 				return markReplayIncompleteTx(tx, int64(gen))
@@ -2545,6 +2589,11 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 		}
 		if verifyErr != nil {
 			if ctx.Err() != nil {
+				return
+			}
+			if !hadMarker && errors.Is(verifyErr, errStreamHistoryIncomplete) {
+				s.projectorFailed.Store(true)
+				s.log.WarnContext(ctx, "retained catch-up history verification failed", slog.Any("error", verifyErr))
 				return
 			}
 			s.log.WarnContext(ctx, "retry verify replay history after marker delete", slog.Any("error", verifyErr))
@@ -2768,6 +2817,45 @@ func (a *checkpointAggregate) Evolve(ctx context.Context, e *rita.Event) error {
 	return nil
 }
 
+type allItemsCheckpointAggregate struct {
+	maxSeq uint64
+	items  map[string]*checkpointAggregate
+}
+
+func (a *allItemsCheckpointAggregate) Evolve(ctx context.Context, e *rita.Event) error {
+	if e.Sequence() > a.maxSeq {
+		return nil
+	}
+	id, ok := ParseEntityID(e.Entity)
+	if !ok {
+		return nil
+	}
+	agg := a.items[id]
+	if agg == nil {
+		agg = &checkpointAggregate{maxSeq: a.maxSeq}
+		a.items[id] = agg
+	}
+	return agg.Evolve(ctx, e)
+}
+
+func (s *Service) consumerAckFloor(ctx context.Context, name string) (uint64, error) {
+	if s.streamJS == nil || name == "" {
+		return 0, nil
+	}
+	c, err := s.streamJS.Consumer(ctx, s.streamName, name)
+	if err != nil {
+		return 0, fmt.Errorf("inspect consumer %q: %w", name, err)
+	}
+	info, err := c.Info(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("consumer %q info: %w", name, err)
+	}
+	if info == nil {
+		return 0, nil
+	}
+	return info.AckFloor.Stream, nil
+}
+
 func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 	checkpoint, err := s.readCheckpoint(ctx)
 	if err != nil {
@@ -2817,17 +2905,27 @@ func (s *Service) liveRowsRecoverableAt(ctx context.Context, checkpoint uint64) 
 	if err != nil {
 		return false, fmt.Errorf("read live items: %w", err)
 	}
+	if len(items) == 0 && len(usedIDs) == 0 {
+		return true, nil
+	}
+	all := &allItemsCheckpointAggregate{
+		maxSeq: checkpoint,
+		items:  make(map[string]*checkpointAggregate, len(items)),
+	}
+	evolveCtx := ctx
+	var cancelEvolve context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		evolveCtx, cancelEvolve = context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+		defer cancelEvolve()
+	}
+	if _, err := s.es.Evolve(evolveCtx, all, rita.WithFilters("item")); err != nil {
+		return false, fmt.Errorf("verify command history: %w", err)
+	}
 	liveIDs := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		liveIDs[item.Id] = struct{}{}
-		model := &checkpointAggregate{maxSeq: checkpoint}
-		evolveCtx, cancelEvolve := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
-		_, err := s.es.Evolve(evolveCtx, model, rita.WithFilters(EntityID(item.Id)))
-		cancelEvolve()
-		if err != nil {
-			return false, fmt.Errorf("verify command history for item %q: %w", item.Id, err)
-		}
-		if model.Deleted || !model.Exists {
+		model := all.items[item.Id]
+		if model == nil || model.Deleted || !model.Exists {
 			return false, nil
 		}
 		if model.Title != item.Title ||
@@ -2841,14 +2939,8 @@ func (s *Service) liveRowsRecoverableAt(ctx context.Context, checkpoint uint64) 
 		if _, live := liveIDs[id]; live {
 			continue
 		}
-		model := &checkpointAggregate{maxSeq: checkpoint}
-		evolveCtx, cancelEvolve := context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
-		_, err := s.es.Evolve(evolveCtx, model, rita.WithFilters(EntityID(id)))
-		cancelEvolve()
-		if err != nil {
-			return false, fmt.Errorf("verify deleted command history for item %q: %w", id, err)
-		}
-		if model.Exists && !model.Deleted {
+		model := all.items[id]
+		if model != nil && model.Exists && !model.Deleted {
 			return false, nil
 		}
 	}
@@ -3249,11 +3341,11 @@ func (s *Service) clearReplayIncompleteGen(ctx context.Context, gen uint64) erro
 }
 
 func (s *Service) clearReplayIncomplete(ctx context.Context) error {
-	if err := s.verifyReplayCompletionSource(ctx); err != nil {
-		return err
-	}
 	incomplete, err := s.replayIncomplete(ctx)
 	if err != nil || !incomplete {
+		return err
+	}
+	if err := s.verifyReplayCompletionSource(ctx); err != nil {
 		return err
 	}
 	return s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
@@ -3292,8 +3384,11 @@ func (s *Service) replayMarkerGen(ctx context.Context) (gen uint64, exists bool,
 
 func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
 	var incomplete bool
-	err := s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
-		if err := execRebuildStateDDL(tx); err != nil {
+	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_rebuild_state'`)
+		defer func() { _ = tblStmt.Finalize() }()
+		hasTbl, err := tblStmt.Step()
+		if err != nil || !hasTbl {
 			return err
 		}
 		stmt := tx.Prep(`SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?`)

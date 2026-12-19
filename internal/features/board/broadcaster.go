@@ -206,10 +206,15 @@ func (b *Broadcaster) Reopen() {
 	defer b.mu.Unlock()
 	if b.closed {
 		// A closed service has ended the period for exact delivery
-		// deduplication. Keep live-applied ranges for restart validation,
-		// but release per-sequence history before another start.
-		clear(b.recordedDeliveries)
+		// deduplication. Keep the live-applied ranges for restart
+		// validation but reset them to the new epoch baseline so deliveries
+		// after the reopen are deduplicated by this epoch's history
+		// alone: a sequence retained from the previous epoch must not be
+		// deduped here (it is re-delivered to the new consumer and counts
+		// once toward replayTarget), and it must not be double counted
+		// either once the new epoch tracks it.
 		if !b.suppressBroadcast {
+			clear(b.recordedDeliveries)
 			b.liveAppliedFloor = b.seq
 			b.liveAppliedSeq = b.seq
 			b.priorAppliedRanges = nil

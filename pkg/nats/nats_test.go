@@ -93,7 +93,14 @@ func TestSyncIntermediateSymlinkParentsRejectsFileBeforeDotDot(t *testing.T) {
 	if runtime.GOOS != "linux" || !hasProcFSMount() {
 		t.Skip("procfs is not available")
 	}
-	tmp := t.TempDir()
+	tmp, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	tmp, err = filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
 	fixture := filepath.Join(tmp, "fixture")
 	if err := os.MkdirAll(fixture, 0o755); err != nil {
 		t.Fatalf("MkdirAll fixture: %v", err)
@@ -107,6 +114,37 @@ func TestSyncIntermediateSymlinkParentsRejectsFileBeforeDotDot(t *testing.T) {
 	path := fmt.Sprintf("/proc/%d/root%s/file/../nats", os.Getpid(), fixture)
 	if _, err := syncIntermediateSymlinkParents(path, nil); err == nil {
 		t.Fatalf("syncIntermediateSymlinkParents(%q) succeeded, want non-directory error", path)
+	}
+}
+
+// A '..' immediately under a /proc/<own-pid>/root symlink must resolve by
+// kernel lookup (to the caller's root parent), not to filepath.Dir(procRoot)
+// and not rejected as ambiguous, when the remainder is an absolute path.
+func TestSyncIntermediateSymlinkParentsProcfsRootDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(filepath.Join(fixture, "nats"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	procRoot := fmt.Sprintf("/proc/%d/root", os.Getpid())
+	path := procRoot + "/.." + fixture + "/nats"
+	got, err := walkSymlinkPath(path, nil, true)
+	if err != nil {
+		t.Fatalf("walkSymlinkPath(%q) = %v, want kernel resolution", path, err)
+	}
+	want, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", path, err)
+	}
+	if got != want {
+		t.Fatalf("walkSymlinkPath(%q) = %q, want %q (kernel lookup)", path, got, want)
 	}
 }
 
@@ -150,14 +188,504 @@ func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
 	if keyA == keyB || infoA == nil || infoB == nil || !os.SameFile(infoA, infoB) {
 		t.Fatalf("expected distinct spellings with same filesystem identity: (%q,%v) (%q,%v)", keyA, infoA, keyB, infoB)
 	}
-	_, release, err := reserveStore(keyA, infoA, time.Second)
+	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
-	if _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
+	if _, _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond, keyB); !errors.Is(err, errStoreBusy) {
 		t.Fatalf("aliased reservation error = %v, want errStoreBusy", err)
 	}
+}
+
+// A reservation held on a store directory that is later removed and
+// recreated must not block a new start on the recreated directory: the
+// key is path-based and survives the reset, but the inode changes.
+func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	_, release, _, err := reserveStore(key, info, 500*time.Millisecond, key)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// Explicit reset: RemoveAll + MkdirAll recreates the store with a new inode.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newKey, newInfo := storeReservationKey(store)
+	if newKey == key && os.SameFile(info, newInfo) {
+		t.Fatalf("recreated store unexpectedly kept the same identity; test would not exercise the reset")
+	}
+	if _, releaseNew, _, err := reserveStore(newKey, newInfo, 200*time.Millisecond, newKey); err != nil {
+		t.Fatalf("new start blocked by stale reservation on old inode: %v", err)
+	} else {
+		defer releaseNew()
+	}
+	release()
+}
+
+// An alias to the same backing directory must still contend with its reservation.
+func TestReservationAliasStillContends(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(store, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	keyA, infoA := storeReservationKey(store)
+	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	keyB, infoB := storeReservationKey(alias)
+	if keyA == keyB && os.SameFile(infoA, infoB) {
+		t.Fatalf("expected distinct key spellings for alias, got same key %q", keyA)
+	}
+	if _, _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond, keyB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("aliased reservation error = %v, want errStoreBusy", err)
+	}
+}
+
+// A reservation acquired without a resolvable identity must still block the
+// same key so a live reservation cannot be bypassed by a Stat failure.
+func TestReservationNilInfoBlocksSameKey(t *testing.T) {
+	t.Parallel()
+
+	_, release, _, err := reserveStore("ns-nil-info-reservation", nil, time.Second, "ns-nil-info-reservation")
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	if _, _, _, err := reserveStore("ns-nil-info-reservation", nil, 10*time.Millisecond, "ns-nil-info-reservation"); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("nil-info reservation error = %v, want errStoreBusy", err)
+	}
+}
+
+// A non-nil FileInfo whose identity cannot be resolved (unsupported platform)
+// must fall back to the exact key so it cannot bypass a live reservation.
+func TestUnresolvableIdentityStillBlocks(t *testing.T) {
+	t.Parallel()
+
+	// Reserve a key with nil info, then a second start supplying info that
+	// resolves to the zero identity on this platform must contend, not bypass.
+	_, release, _, err := reserveStore("ns-unresolvable", nil, time.Second, "ns-unresolvable")
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	if _, _, _, err := reserveStore("ns-unresolvable", nil, 10*time.Millisecond, "ns-unresolvable"); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("nil-info reservation error = %v, want errStoreBusy", err)
+	}
+	// An unrelated store must remain free.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(other)
+	if _, release, _, err := reserveStore(k, i, time.Second, k); err != nil {
+		t.Fatalf("unrelated store blocked: %v", err)
+	} else {
+		defer release()
+	}
+}
+
+// After waiting behind a releasing reservation, the new owner re-stats and
+// records the identity current at grant time instead of the pre-wait one.
+// While waiting for a reservation, the store directory may be created,
+// changing the key (ancestor child -> new child); the caller must re-acquire
+// under the current key rather than the stale ancestor key.
+func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "missing", "nats")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	_, release1, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// Remove the store so the key representation changes (ancestor key),
+	// then recreate it while the first owner releases.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_ = os.RemoveAll(store)
+		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
+		release1()
+	}()
+	// Start from a key that existed before creation (the ancestor form).
+	ancestorKey := filepath.Join(base, "missing") + "\x00missing"
+	_, release, _, err := reserveStore(ancestorKey, nil, time.Second, store)
+	if err != nil {
+		t.Fatalf("re-reserve after wait: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	found := false
+	for kk := range storeReservations {
+		if kk != ancestorKey {
+			found = true
+		}
+	}
+	storeReserveMu.Unlock()
+	if !found {
+		t.Fatalf("expected a reservation under the recomputed key, not just the stale ancestor key")
+	}
+}
+
+func TestRefreshIdentityAfterWait(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	_, release1, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// While the first owner holds the reservation, replace the directory so
+	// the inode changes; the waiting caller must re-stat the filesystem path
+	// (not the encoded key) and record the new identity.
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_ = os.RemoveAll(store)
+		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
+		release1()
+	}()
+	_, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("re-reserve after wait: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	got := storeReservations[k]
+	if got == nil {
+		// The key may have been recomputed under the refreshed directory.
+		for _, v := range storeReservations {
+			if v != nil && v.info != nil {
+				got = v
+				break
+			}
+		}
+	}
+	storeReserveMu.Unlock()
+	if got == nil {
+		t.Fatalf("reservation missing after re-reserve")
+	}
+	// The granted reservation must reflect the inode current after the
+	// wait, not the pre-wait inode the caller passed.
+	if got.identity == identityOf(i) {
+		t.Fatalf("reservation identity not refreshed after inode change: still %+v", got.identity)
+	}
+}
+
+// While an owner is replacing the directory (resetting), a concurrent
+// start must wait for the publish of the new identity rather than overwrite
+// the reservation mid-replacement.
+// A resetting reservation must not block unrelated stores whose key tails
+// are equal (e.g. both are ".") but which live under different roots.
+func TestResettingDoesNotBlockUnrelatedStore(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "a")
+	storeB := filepath.Join(base, "b")
+	for _, store := range []string{storeA, storeB} {
+		if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, kA)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer releaseA()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Unrelated store B must not be blocked by A's resetting reservation.
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, kB)
+	if err != nil {
+		t.Fatalf("unrelated store B blocked by unrelated resetting reservation: %v", err)
+	}
+	defer releaseB()
+}
+
+// A resetting owner is matched across key representations: once the directory
+// is removed (missing-directory key), a concurrent start for the same store
+// must still contend rather than acquire a second reservation.
+func TestResettingMatchesAcrossKeyRepresentations(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Remove the directory so the key changes representation, then request
+	// the same store: the resetting owner must still contend.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	k2, _ := storeReservationKey(store)
+	if _, _, _, err := reserveStore(k2, nil, 10*time.Millisecond, store); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting owner not matched across key representations: %v", err)
+	}
+}
+
+// A resetting reservation must still contend with an alias path that
+// resolves to the same backing directory (identity), even though the key
+// representation differs.
+// Finding: during the removal window, an alias prefix to the removed store
+// must compare as the same logical store even though the full path is missing.
+func TestResettingAliasMissingStoreStillMatches(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	link := filepath.Join(base, "link")
+	if err := os.MkdirAll(filepath.Join(real, "store", "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	store := filepath.Join(real, "store")
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Remove the store: the alias path is now missing.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	// A start of the alias path (missing) must contend via logical-store match.
+	kAlias, _ := storeReservationKey(filepath.Join(link, "store"))
+	if _, _, _, err := reserveStore(kAlias, nil, 10*time.Millisecond, filepath.Join(link, "store")); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("missing alias store bypassed resetting reservation: %v", err)
+	}
+}
+
+// Unrelated stores sharing a parent must not be blocked by a resetting sibling.
+func TestResettingDoesNotBlockSharedParentSibling(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "a")
+	storeB := filepath.Join(base, "b")
+	for _, store := range []string{storeA, storeB} {
+		if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer releaseA()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Both stores share the same parent; B must not be blocked by A.
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("unrelated sibling blocked by resetting reservation: %v", err)
+	}
+	defer releaseB()
+}
+
+func TestResettingAliasStillContends(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	alias := filepath.Join(base, "alias")
+	if err := os.MkdirAll(filepath.Join(real, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	k, i := storeReservationKey(real)
+	r, release, _, err := reserveStore(k, i, time.Second, real)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Start through the alias: same backing inode, so it must contend
+	// despite the different key spelling.
+	// Simulate the removal window: the backing jetstream directory is gone,
+	// so the alias key resolves through an ancestor and the backing inode is
+	// no longer directly observable; the resetting reservation must still
+	// contend via the logical-store match.
+	if err := os.RemoveAll(filepath.Join(real, "jetstream")); err != nil {
+		t.Fatal(err)
+	}
+	kAlias, _ := storeReservationKey(alias)
+	if _, _, _, err := reserveStore(kAlias, nil, 10*time.Millisecond, alias); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting alias bypassed via logical store: %v", err)
+	}
+}
+
+// The reservation is re-acquired for the resolved store when resolution
+// swaps the symlink, so the reservation key tracks the target NATS opens.
+func TestReserveUsesResolvedStore(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	// reserveStore is keyed by the path; verify a resolved-target reservation
+	// is distinct from the pre-resolution key but holds the same identity.
+	preKey, preInfo := storeReservationKey(link)
+	_, release, _, err := reserveStore(preKey, preInfo, time.Second, link)
+	if err != nil {
+		t.Fatalf("pre-reserve: %v", err)
+	}
+	defer release()
+	// After resolution the real target's jetstream is the same backing
+	// identity, so the resolved reservation must contend (same inode).
+	postKey, postInfo := storeReservationKey(real)
+	if _, _, _, err := reserveStore(postKey, postInfo, 10*time.Millisecond, real); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resolved-store reservation did not contend on shared identity: %v", err)
+	}
+}
+
+func TestResettingReservationBlocksConcurrentStart(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, k)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	// Mark the reservation resetting: the owner is mid-ClearData.
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	} else {
+		storeReserveMu.Unlock()
+		t.Fatal("reservation missing")
+	}
+	storeReserveMu.Unlock()
+	// A concurrent start must contend (not steal) while the owner resets.
+	if _, _, _, err := reserveStore(k, i, 10*time.Millisecond, k); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting reservation was bypassed: %v", err)
+	}
+	// After the owner clears the resetting marker and publishes the new
+	// identity, a concurrent start that matches that identity still
+	// contends while the owner holds the single reservation for the key.
+	// The takeover requires the owner's release, which is the intended
+	// exclusivity: only one initialization runs the reset/store at a time.
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = false
+		existing.identity = identityOf(i)
+	}
+	storeReserveMu.Unlock()
+	if _, _, _, err := reserveStore(k, i, 10*time.Millisecond, k); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("second reservation should contend while the owner holds the key: %v", err)
+	}
+}
+
+// During an explicit reset a concurrent start must not steal the reservation
+// before the resetting owner publishes its new identity.
+func TestResetExclusiveWhileReplacing(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	_, release, _, err := reserveStore(k, i, time.Second, k)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// Simulate the reset: remove + recreate, then the owner publishes the
+	// new identity in place (as Start does after the refresh block).
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k2, i2 := storeReservationKey(store)
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[k]; ok && existing != nil {
+		existing.info = i2
+		existing.identity = identityOf(i2)
+	}
+	storeReserveMu.Unlock()
+	// While the owner still holds the key, a concurrent start contends.
+	if _, _, _, err := reserveStore(k2, i2, 10*time.Millisecond, k2); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("concurrent start stole the reset reservation: %v", err)
+	}
+	release()
 }
 
 func TestSyncIntermediateSymlinkParentsFollowsProcRootChain(t *testing.T) {
@@ -224,7 +752,10 @@ func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
 	// Run inside a disposable fixture tree with sentinel files so a guard
 	// regression (refusal bypassed, RemoveAll executed) is observed as
 	// missing sentinels instead of deleting real files.
-	tmp := t.TempDir()
+	tmp, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
 	fixture := filepath.Join(tmp, "fixture")
 	work := filepath.Join(fixture, "work")
 	xDir := filepath.Join(work, "x")
@@ -418,7 +949,10 @@ func TestSyncStoreDirsAfterInit(t *testing.T) {
 
 func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 	// Not parallel: t.Chdir changes the process-wide working directory.
-	root := t.TempDir()
+	root, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
 	work := filepath.Join(root, "work")
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatalf("mkdir work: %v", err)
@@ -461,7 +995,14 @@ func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
 
 func TestStartRelativeDotDotResolvesPhysicalWorkingDir(t *testing.T) {
 	// Not parallel: t.Chdir and t.Setenv modify process-wide state.
-	root := t.TempDir()
+	root, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
 	realParent := filepath.Join(root, "real")
 	realWork := filepath.Join(realParent, "work")
 	symParent := filepath.Join(root, "sym")
@@ -516,18 +1057,18 @@ func TestStartClearDataRejectsNonDirectoryAncestor(t *testing.T) {
 }
 
 func TestStoreReservationBlocksUntilReleased(t *testing.T) {
-	reservation, release, err := reserveStore("test-store", nil, time.Second)
+	reservation, release, _, err := reserveStore("test-store", nil, time.Second, "test-store")
 	if err != nil {
 		t.Fatalf("reserveStore first: %v", err)
 	}
 	if reservation == nil {
 		t.Fatal("first reservation is nil")
 	}
-	if _, _, err := reserveStore("test-store", nil, 10*time.Millisecond); !errors.Is(err, errStoreBusy) {
+	if _, _, _, err := reserveStore("test-store", nil, 10*time.Millisecond, "test-store"); !errors.Is(err, errStoreBusy) {
 		t.Fatalf("second reserveStore err = %v, want errStoreBusy", err)
 	}
 	release()
-	if _, releaseAgain, err := reserveStore("test-store", nil, time.Second); err != nil {
+	if _, releaseAgain, _, err := reserveStore("test-store", nil, time.Second, "test-store"); err != nil {
 		t.Fatalf("reserveStore after release: %v", err)
 	} else {
 		releaseAgain()

@@ -33,6 +33,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/klauspost/compress/zstd"
 	"github.com/starfederation/datastar-go/datastar"
+	"zombiezen.com/go/sqlite"
 )
 
 const (
@@ -1083,6 +1084,14 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		exitReason = "subscription_closed"
 		return
 	}
+	// Recheck admission now that the connection is set up: the projector
+	// may have failed since the initial gate, and announcement of the live
+	// stream must not go out in that state. Streams admitted through an
+	// active recovery continue.
+	if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.activeRecovery() {
+		exitReason = "projector_unavailable"
+		return
+	}
 	sd.setFrame(defaultSSEWriteTimeout)
 	if err := sse.MarshalAndPatchSignals(map[string]any{
 		"_streamState":    "live",
@@ -1420,17 +1429,22 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 		if err != nil {
 			h.log.DebugContext(ctx, "revalidate board stream session", slog.Any("error", err))
 			// Fail closed on any load failure (deadline or store error):
-			// a frame is only authorized by a successful lookup with the
-			// authenticated user key. The stream closes and reconnects,
-			// revalidating then.
+			// a frame is only authorized by a successful lookup whose
+			// session still carries an existing account. The stream closes
+			// and reconnects, revalidating then.
 			valid = false
 		} else if loadCtx.Err() != nil {
 			// Load succeeded but only after the deadline expired (the
 			// step completed late): the result may predate a revocation
-			// that happened while it was blocked, so do not accept it.
+			// or account removal that happened while it was blocked, so
+			// do not accept it.
 			valid = false
 		} else {
-			valid = h.session.Exists(freshCtx, auth.SessionUserIDKey)
+			// Revalidate the session's account, not just the presence of
+			// the authentication key: if the account was removed the
+			// session must no longer authorize board frames. A live
+			// session whose account still exists keeps its access.
+			valid = h.sessionAccountStillValid(freshCtx)
 		}
 	case <-loadCtx.Done():
 		valid = false
@@ -1443,6 +1457,41 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 
 	lk.valid = valid
 	close(lk.done)
+}
+
+// sessionAccountStillValid reports whether freshCtx's loaded session still
+// carries an authenticated user whose account exists. It confirms the
+// authentication key is present and then looks the user up in the account
+// store: a removed account invalidates the stream, while a live session
+// whose account still exists keeps its existing access unchanged. Lookup
+// failures fail closed so a revoked account cannot pass revalidation
+// unchecked. When no board service (or store) is bound the session key
+// alone is authoritative, preserving existing behavior for live sessions.
+func (h *Handlers) sessionAccountStillValid(ctx context.Context) bool {
+	if !h.session.Exists(ctx, auth.SessionUserIDKey) {
+		return false
+	}
+	userID := strings.TrimSpace(h.session.GetString(ctx, auth.SessionUserIDKey))
+	if userID == "" {
+		return false
+	}
+	if h.service == nil || h.service.db == nil {
+		return true
+	}
+	var found bool
+	err := h.service.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		rows, err := zz.OnceGetUserById(tx, userID)
+		if err != nil {
+			return err
+		}
+		found = len(rows) > 0
+		return nil
+	})
+	if err != nil {
+		h.log.DebugContext(ctx, "revalidate board stream account", slog.String("user_id", userID), slog.Any("error", err))
+		return false
+	}
+	return found
 }
 
 type streamDeadline struct {

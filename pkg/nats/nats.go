@@ -141,7 +141,27 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						continue
 					}
 					if rem == ".." {
-						if prefix == procRoot || prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
+						if prefix == procRoot {
+							// /proc/<own-pid>/root/.. resolves by kernel
+							// lookup to the caller's root parent, not to
+							// filepath.Dir(procRoot) (/proc/<pid>). Resolve
+							// the procfs-root symlink with the kernel and
+							// back out of its target so the remainder is
+							// joined against the real root.
+							target, terr := filepath.EvalSymlinks(procRoot)
+							if terr != nil {
+								return "", fmt.Errorf("resolve nats store dir %q: resolving procfs root %q: %w", path, procRoot, terr)
+							}
+							parent := filepath.Dir(target)
+							if parent != procRoot && syncChain != nil {
+								if err := syncChain(parent); err != nil {
+									return "", err
+								}
+							}
+							prefix = parent
+							continue
+						}
+						if prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
 							return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
 						}
 						// A non-directory component must not be backed out of:
@@ -184,23 +204,32 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						}
 					}
 					fiRem, lerr := os.Lstat(nextRem)
-					if lerr != nil && allowMissingSuffix && errors.Is(lerr, os.ErrNotExist) {
-						prefix = nextRem
-						for _, suffix := range pending {
-							if suffix == ".." {
-								return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+					if lerr != nil {
+						if allowMissingSuffix && errors.Is(lerr, os.ErrNotExist) {
+							prefix = nextRem
+							for _, suffix := range pending {
+								if suffix == ".." {
+									return "", fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
+								}
+								if suffix != "" && suffix != "." {
+									prefix = filepath.Join(prefix, suffix)
+								}
 							}
-							if suffix != "" && suffix != "." {
-								prefix = filepath.Join(prefix, suffix)
-							}
+							return prefix, nil
 						}
-						return prefix, nil
+						return "", fmt.Errorf("lstat nats store path %q: %w", nextRem, lerr)
 					}
-					if lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
+					if fiRem.Mode()&os.ModeSymlink != 0 {
+						remDir := filepath.Dir(nextRem)
 						if syncChain != nil {
-							if err := syncChain(filepath.Dir(nextRem)); err != nil {
+							if err := syncChain(remDir); err != nil {
 								return "", err
 							}
+						}
+						if rem == "root" && isProcFS(remDir) && filepath.Base(remDir) != "self" {
+							procRoot = nextRem
+							prefix = nextRem
+							continue
 						}
 						linksFollowed++
 						if linksFollowed > maxSymlinks {
@@ -295,6 +324,26 @@ type storeReservation struct {
 	done chan struct{}
 	info os.FileInfo
 	tail string
+	// identity is the backing identity (device+inode) the reservation was
+	// acquired for. A recreated directory keeps the reservation's key but
+	// gains a new identity, so a later start on the new inode is not
+	// contending with the stale reservation on the old one.
+	identity identityKey
+	// resetting is true while the owner is replacing the directory (the
+	// ClearData removal/recreation window). A concurrent start must wait
+	// for the publish of the new identity rather than overwrite the
+	// reservation mid-replacement.
+	resetting bool
+	// root is the directory prefix of the reservation key (before the
+	// \x00 separator) used to identify the logical store so a resetting
+	// reservation only contends with starts on that same store, even when
+	// their keys use different child representations.
+	root string
+	// storeDir is the resolved store directory the reservation represents,
+	// used to match a resetting owner when the key changes representation
+	// during removal (the key root becomes an ancestor with the store as
+	// its missing child).
+	storeDir string
 }
 
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
@@ -317,27 +366,224 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 	}
 }
 
-func reserveStore(dir string, info os.FileInfo, timeout time.Duration) (*storeReservation, func(), error) {
+// splitExistingPrefix resolves the longest existing ancestor of path and
+// returns it together with the still-missing components appended to it.
+// When the path itself exists, the missing suffix is empty and the prefix is
+// the resolved path.
+func splitExistingPrefix(path string) (prefix, missing string) {
+	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	if len(parts) == 0 {
+		return path, ""
+	}
+	// Walk from the full path down to the root, resolving the first existing
+	// ancestor.
+	for i := len(parts); i > 0; i-- {
+		candidate := string(filepath.Separator) + filepath.Join(parts[1:i]...)
+		if i == 1 {
+			candidate = string(filepath.Separator)
+		}
+		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+			rest := parts[i:]
+			if len(rest) == 0 {
+				return resolved, ""
+			}
+			return resolved, string(filepath.Separator) + filepath.Join(rest...)
+		}
+	}
+	return path, ""
+}
+
+// sameStoreDir reports whether a resetting reservation for storedDir covers
+// the logical store the caller is about to initialize (storeDir). It matches
+// only on exact directory equality or on the documented removal key
+// representation: the reservation still keys the existing "<store>/jetstream"
+// while the caller requests the missing "<store>", i.e. the stored directory
+// is the caller's directory joined with a known single missing component
+// ("jetstream"). It never matches on a shared ancestor alone, so an unrelated
+// sibling (same parent) is not blocked.
+// sameBackingIdentity reports whether two FileInfo values identify the same
+// backing directory for the same key tail. When the tails differ the paths
+// cannot be the same store representation (a missing store resolves to a
+// shared parent with a different child), so the identity match is rejected
+// to avoid blocking an unrelated sibling that happens to share the parent.
+func tailsMatch(a, b string) bool {
+	if a == b {
+		return true
+	}
+	// On platforms that default to case-insensitive filesystems (Windows,
+	// macOS), serialize concurrent missing-store setups whose names differ
+	// only by case until the directory is created and identity can be
+	// compared directly. Keep exact matching on case-sensitive systems so
+	// Store and store remain distinct stores.
+	if a != "." && b != "." && (runtime.GOOS == "windows" || runtime.GOOS == "darwin") {
+		return strings.EqualFold(a, b)
+	}
+	return false
+}
+
+func sameBackingIdentity(a, b os.FileInfo, tailA, tailB string) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !tailsMatch(tailA, tailB) {
+		return false
+	}
+	return os.SameFile(a, b)
+}
+
+func sameStoreDir(storedDir, storeDir string) bool {
+	if storedDir == "" || storeDir == "" {
+		return false
+	}
+	// Resolve symlinks so an alias path and its target match even though
+	// the paths differ.
+	resolvedStored, err := filepath.EvalSymlinks(storedDir)
+	if err != nil {
+		resolvedStored = storedDir
+	}
+	resolved, err := filepath.EvalSymlinks(storeDir)
+	if err != nil {
+		resolved = storeDir
+	}
+	if resolvedStored == resolved {
+		return true
+	}
+	// Resolve the longest existing prefix of each path so an alias chain
+	// pointing at a missing store still compares correctly (EvalSymlinks
+	// fails on the missing suffix, leaving both unresolved and unequal).
+	prefixStored, missingStored := splitExistingPrefix(storedDir)
+	prefix, missing := splitExistingPrefix(storeDir)
+	if prefixStored == prefix && missingStored == missing {
+		return true
+	}
+	// Removal representation: reservation holds "<store>/jetstream", caller
+	// requests "<store>" which no longer exists.
+	if filepath.Base(resolvedStored) == "jetstream" && filepath.Dir(resolvedStored) == resolved {
+		return true
+	}
+	return false
+}
+
+// currentReservationKey re-derives the reservation key and backing info for
+// storeDir from the live filesystem so a wait that coincided with the
+// directory being created observes the new representation rather than a
+// stale ancestor key.
+func currentReservationKey(storeDir string) (string, os.FileInfo, error) {
+	if storeDir == "" {
+		return "", nil, nil
+	}
+	k, i := storeReservationKey(storeDir)
+	return k, i, nil
+}
+
+func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir string) (*storeReservation, func(), string, error) {
+	// dir is the encoded reservation key; path is the filesystem directory
+	// used to re-read the identity after waiting (the encoded key contains
+	// separators/NUL and is not a valid filesystem path).
+	path := dir
+	if idx := strings.IndexByte(dir, '\x00'); idx >= 0 {
+		path = dir[:idx]
+	}
 	deadline := time.Now().Add(timeout)
 	waited := false
 	for {
 		storeReserveMu.Lock()
 		if waited && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
-			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
-		current, busy := storeReservations[dir]
-		_, tail, _ := strings.Cut(dir, "\x00")
-		if !busy && info != nil {
+		root, tail, _ := strings.Cut(dir, "\x00")
+		want := identityKey{}
+		if info != nil {
+			want = identityOf(info)
+		}
+		current, busy := (*storeReservation)(nil), false
+		// Backing-identity scan, restricted to the same key tail: an alias
+		// to the same inode is busy, while a recreated directory (same key,
+		// new inode) is not. Two unrelated stores sharing a tail (e.g. both
+		// ".") must not cross-contaminate via SameFile, so the tail is part
+		// of the identity match. When either side has no usable identity
+		// (info nil or unresolvable platform), fall back to the exact key so
+		// a live reservation cannot be bypassed by a failed Stat.
+		for _, candidate := range storeReservations {
+			if !tailsMatch(candidate.tail, tail) {
+				continue
+			}
+			wantKnown := want != (identityKey{})
+			candidateKnown := candidate.identity != (identityKey{}) || candidate.info != nil
+			switch {
+			case wantKnown && candidate.identity == want:
+				current, busy = candidate, true
+				break
+			case info != nil && candidate.info != nil && os.SameFile(info, candidate.info):
+				current, busy = candidate, true
+				break
+			case !wantKnown || !candidateKnown:
+				// No usable identity on either side: only the exact key
+				// (this reservation entry) blocks.
+				if candidate.root == root {
+					current, busy = candidate, true
+					break
+				}
+				continue
+			}
+		}
+		if !busy {
+			// Resetting owner whose key representation changed during the
+			// removal (the reservation still keys the old path while the
+			// caller requests the now-missing store): match the logical
+			// store by resolved directory, but never by a shared ancestor
+			// alone (which would block an unrelated sibling). When the
+			// caller's and the owner's FileInfo still identify the same
+			// backing directory (e.g. an alias), the backing identity blocks
+			// immediately.
 			for _, candidate := range storeReservations {
-				if candidate.info != nil && candidate.tail == tail && os.SameFile(info, candidate.info) {
+				if !candidate.resetting {
+					continue
+				}
+				if sameBackingIdentity(info, candidate.info, tail, candidate.tail) {
+					current, busy = candidate, true
+					break
+				}
+				if sameStoreDir(candidate.storeDir, storeDir) {
 					current, busy = candidate, true
 					break
 				}
 			}
 		}
 		if !busy {
-			reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail}
+			// Revalidate before admitting: the info captured before the wait
+			// may be stale (e.g. a completed reset published a new inode).
+			// Re-stat and re-scan so a live owner's reservation is not
+			// overwritten based on an observation made before the reset.
+			if fresh, statErr := os.Stat(path); statErr == nil {
+				info = fresh
+				want = identityOf(fresh)
+				current, busy = (*storeReservation)(nil), false
+				for _, candidate := range storeReservations {
+					if !tailsMatch(candidate.tail, tail) {
+						continue
+					}
+					if candidate.identity == want || (candidate.info != nil && os.SameFile(fresh, candidate.info)) {
+						current, busy = candidate, true
+						break
+					}
+				}
+				if !busy {
+					for _, candidate := range storeReservations {
+						if !candidate.resetting {
+							continue
+						}
+						if sameBackingIdentity(fresh, candidate.info, tail, candidate.tail) || sameStoreDir(candidate.storeDir, storeDir) {
+							current, busy = candidate, true
+							break
+						}
+					}
+				}
+			}
+		}
+		if !busy {
+			reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir}
 			storeReservations[dir] = reservation
 			storeReserveMu.Unlock()
 			return reservation, func() {
@@ -347,22 +593,39 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration) (*storeRe
 					close(reservation.done)
 				}
 				storeReserveMu.Unlock()
-			}, nil
+			}, dir, nil
 		}
 		storeReserveMu.Unlock()
 		wait := time.Until(deadline)
 		if wait <= 0 {
-			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-current.done:
+			// The previous owner released. Re-read the directory so the
+			// identity we record reflects the inode actually in use now
+			// rather than the one observed before waiting.
 			waited = true
 			if !timer.Stop() {
 				<-timer.C
 			}
+			// Recompute the full reservation key and backing info from the
+			// current filesystem rather than refreshing only the old prefix:
+			// the directory may have been created while we waited, which
+			// changes the key (ancestor child -> new child) and its inode.
+			if info != nil {
+				if fresh, err := os.Stat(path); err == nil {
+					info = fresh
+				}
+			}
+			if freshKey, freshInfo, err := currentReservationKey(storeDir); err == nil && freshKey != "" {
+				dir = freshKey
+				info = freshInfo
+				root, tail, _ = strings.Cut(dir, "\x00")
+			}
 		case <-timer.C:
-			return nil, nil, fmt.Errorf("%w: %s", errStoreBusy, dir)
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 	}
 }
@@ -491,10 +754,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		var reservationInfo os.FileInfo
 		reservationKey, reservationInfo = storeReservationKey(storeDir)
 		var err error
-		reservation, releaseStore, err = reserveStore(reservationKey, reservationInfo, timeout)
+		acquiredKey := reservationKey
+		reservation, releaseStore, acquiredKey, err = reserveStore(reservationKey, reservationInfo, timeout, storeDir)
 		if err != nil {
 			return nil, err
 		}
+		// Use the key the reservation was actually stored under (the key can
+		// be recomputed during a wait when the directory appears) so reset
+		// marking and cleanup target the acquired reservation.
+		reservationKey = acquiredKey
 		release = func() {
 			if !released {
 				released = true
@@ -527,6 +795,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if filepath.Dir(storeDir) == storeDir {
 				return nil, fmt.Errorf("clear NATS store dir %q: refusing to remove filesystem root", rawStoreDir)
 			}
+			// Mark the reservation resetting for the duration of the
+			// removal/recreation window so a concurrent start waits for the
+			// new identity to be published instead of overwriting the
+			// reservation mid-replacement.
+			storeReserveMu.Lock()
+			if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+				existing.resetting = true
+			}
+			storeReserveMu.Unlock()
 			// Verify the sync prerequisites on the existing ancestor
 			// chain before removal: discovering a permission failure
 			// after deleting the store would lose history that no
@@ -607,18 +884,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				return nil, err
 			}
 		}
-		// Create the jetstream child NATS will use and sync its parent
-		// entry before the listener opens: NATS otherwise creates it via
-		// an unsynced plain MkdirAll on its default-limit path and then
-		// skips its synced creation path because the directory already
-		// exists, leaving acknowledged file-backed events unreachable
-		// after power loss. The parent sync runs even if the child
-		// already exists.
-		jetstreamDir := filepath.Join(storeDir, "jetstream")
+		// Resolve the store path before creating the JetStream child so the
+		// child and its syncs follow the resolved target (not the configured
+		// symlink): a deployment may swap the symlink after the earlier
+		// resolution, and NATS is later given resolvedDir, so preparing the
+		// child under the unresolved path would leave it un-synced for the
+		// store NATS actually uses.
+		jetstreamDir := filepath.Join(resolvedDir, "jetstream")
 		if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
 		}
-		if err := syncDir(storeDir); err != nil {
+		if err := syncDir(resolvedDir); err != nil {
 			return nil, err
 		}
 		// If the jetstream child is (or contains) a symlink, sync the
@@ -634,7 +910,55 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// Pass the verified resolved path (whose ancestor chain passed
 		// durability checks) to both NATS server instances instead of
 		// reopening the configured alias.
+		// The reservation was acquired on the configured storeDir before
+		// resolution; if resolving swapped the symlink, NATS will open
+		// resolvedDir, so re-acquire the reservation for the resolved target
+		// and release the original, keeping one reservation for the store the
+		// server actually opens. Re-reserving waits out any concurrent owner
+		// instead of opening under a stale reservation.
+		if resolvedDir != storeDir {
+			if info, statErr := os.Stat(filepath.Join(resolvedDir, "jetstream")); statErr == nil {
+				newKey, newInfo := storeReservationKey(resolvedDir)
+				if newKey != reservationKey {
+					if releaseStore != nil {
+						releaseStore()
+					}
+					if reservation2, release2, grantedKey, rerr := reserveStore(newKey, newInfo, timeout, resolvedDir); rerr != nil {
+						return nil, rerr
+					} else {
+						reservation, releaseStore, reservationKey = reservation2, release2, grantedKey
+					}
+				} else {
+					// Same key but the symlink target changed: refresh the
+					// backing identity to the resolved inode.
+					storeReserveMu.Lock()
+					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+						existing.info = info
+						existing.identity = identityOf(info)
+						existing.storeDir = resolvedDir
+					}
+					storeReserveMu.Unlock()
+				}
+			}
+		}
 		storeDir = resolvedDir
+		// An explicit reset removed and recreated the store directory, so
+		// the reservation captured earlier still holds the old backing
+		// identity. Publish the new identity and clear the resetting marker
+		// atomically under the reservation mutex before any other start can
+		// observe or overwrite it, so the reset directory stays exclusively
+		// reserved until this start owns it on the new inode.
+		if cfg.ClearData && explicitStoreDir {
+			if info, statErr := os.Stat(filepath.Join(storeDir, "jetstream")); statErr == nil {
+				storeReserveMu.Lock()
+				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+					existing.info = info
+					existing.identity = identityOf(info)
+					existing.resetting = false
+				}
+				storeReserveMu.Unlock()
+			}
+		}
 	}
 
 	// SyncAlways makes every JetStream write fsync before it is visible as
@@ -695,17 +1019,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// after the timeout is still cleaned up, and keep the
 				// store reserved until that cleanup finishes.
 				released = true // transfer reservation ownership to cleanup
-				go func(reservation *storeReservation) {
+				release := releaseStore
+				go func() {
 					<-startDone
 					initNS.Shutdown()
 					initNS.WaitForShutdown()
-					storeReserveMu.Lock()
-					if storeReservations[reservationKey] == reservation {
-						delete(storeReservations, reservationKey)
-						close(reservation.done)
+					if release != nil {
+						release()
 					}
-					storeReserveMu.Unlock()
-				}(reservation)
+				}()
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
 			}
 			initNS.Shutdown()
