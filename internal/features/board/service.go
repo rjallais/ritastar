@@ -1337,14 +1337,18 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 		var coverageErr error
 		retainedUncovered := false
 		if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && retainSQLite {
+			var retainedCheckpoint uint64
+			retainedCheckpoint, coverageErr = s.readCheckpoint(ctx)
 			var covered bool
-			covered, coverageErr = s.unappliedEventsCovered(ctx)
+			if coverageErr == nil {
+				covered, coverageErr = s.unappliedEventsCoveredAt(ctx, retainedCheckpoint)
+			}
 			if coverageErr == nil && !covered {
 				retainedUncovered = true
 			}
 			if coverageErr == nil && !retainedUncovered {
 				var recoverable bool
-				recoverable, coverageErr = s.liveRowsRecoverable(ctx)
+				recoverable, coverageErr = s.liveRowsRecoverableAt(ctx, retainedCheckpoint)
 				if coverageErr == nil && !recoverable {
 					retainedUncovered = true
 				}
@@ -2709,6 +2713,10 @@ func (s *Service) unappliedEventsCovered(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	return s.unappliedEventsCoveredAt(ctx, checkpoint)
+}
+
+func (s *Service) unappliedEventsCoveredAt(ctx context.Context, checkpoint uint64) (bool, error) {
 	if s.streamJS == nil {
 		return false, errStreamIdentityUnconfigured
 	}
@@ -2761,10 +2769,17 @@ func (a *checkpointAggregate) Evolve(ctx context.Context, e *rita.Event) error {
 }
 
 func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
+	checkpoint, err := s.readCheckpoint(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.liveRowsRecoverableAt(ctx, checkpoint)
+}
+
+func (s *Service) liveRowsRecoverableAt(ctx context.Context, checkpoint uint64) (bool, error) {
 	if s.db == nil || s.es == nil {
 		return false, nil
 	}
-	var checkpoint uint64
 	var items []*zz.ItemModel
 	var usedIDs []string
 	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
@@ -2772,7 +2787,9 @@ func (s *Service) liveRowsRecoverable(ctx context.Context) (bool, error) {
 		if err != nil {
 			return err
 		}
-		checkpoint = uint64(max(0, seq))
+		if uint64(max(0, seq)) != checkpoint {
+			return errors.New("projection checkpoint changed during retained-history validation")
+		}
 		items, err = zz.OnceListItems(tx)
 		if err != nil {
 			return err
