@@ -365,8 +365,16 @@ readyForAuthFlip:
 		Role:        auth.RoleAdmin,
 	}))
 	enteredWait4 := make(chan struct{})
-	var waitOnce4 sync.Once
-	onWait4 := func() { waitOnce4.Do(func() { close(enteredWait4) }) }
+	completedWait4 := make(chan struct{})
+	var waitCalls4 atomic.Int32
+	var completedOnce4 sync.Once
+	onWait4 := func() {
+		if waitCalls4.Add(1) == 1 {
+			close(enteredWait4)
+			return
+		}
+		completedOnce4.Do(func() { close(completedWait4) })
+	}
 	h.onStreamWait.Store(&onWait4)
 	defer h.onStreamWait.Store(nil)
 
@@ -380,6 +388,21 @@ readyForAuthFlip:
 	case <-enteredWait4:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for matching-auth stream to enter subscription wait")
+	}
+	select {
+	case <-done4:
+		t.Fatal("matching-auth stream returned prematurely instead of staying open")
+	default:
+	}
+	// Wake the first wait and require the stream to complete it (reaching the
+	// next wait) before canceling; the first hook runs before WaitAfterGen.
+	svc.hub.NotifyScope(DefaultScope)
+	select {
+	case <-completedWait4:
+	case <-done4:
+		t.Fatal("matching-auth stream returned before completing a wait cycle")
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for matching-auth stream to complete a wait cycle")
 	}
 	select {
 	case <-done4:
@@ -522,7 +545,6 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
 		`id="delete-form-item-1"`,
-		`<input type="hidden" name="epoch" value="3">`,
 		`if (!draft || typeof draft !== &#39;object&#39; || rowEpoch === &#39;&#39; || String(draft.epoch ?? &#39;&#39;) !== rowEpoch) { if (hasBoard) delete el._renameDrafts[rid]; continue; }`,
 		`if (rowEpoch !== '' && formEpoch !== rowEpoch) { delete h._renameDrafts[id]; }`,
 		`const draft = (rawDraft && typeof rawDraft === 'object' && rowEpochStr !== '' && String(rawDraft.epoch ?? '') === rowEpochStr) ? rawDraft : null;`,
@@ -552,6 +574,20 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
+		}
+	}
+	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
+		start := strings.Index(html, `id="`+formID+`"`)
+		if start < 0 {
+			t.Fatalf("rendered HTML missing form %q", formID)
+		}
+		endRel := strings.Index(html[start:], "</form>")
+		if endRel < 0 {
+			t.Fatalf("rendered HTML form %q has no closing tag", formID)
+		}
+		formHTML := html[start : start+endRel]
+		if !strings.Contains(formHTML, `<input type="hidden" name="epoch" value="3">`) {
+			t.Fatalf("rendered HTML form %q missing epoch input value 3: %s", formID, formHTML)
 		}
 	}
 }
@@ -949,15 +985,19 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 	h.SetKeepaliveInterval(20 * time.Millisecond)
 
 	waitCh := make(chan struct{}, 16)
+	var waitCycles atomic.Uint64
+	var replayCycle atomic.Uint64
 	var replayPhase atomic.Bool
 	var deletePhase atomic.Bool
 	var postDeleteKeepalives atomic.Int64
-	replayWaitCh := make(chan struct{}, 16)
-	replayKeepaliveCh := make(chan struct{}, 16)
+	replayWaitCh := make(chan uint64, 16)
+	replayKeepaliveCh := make(chan uint64, 16)
 	onWait := func() {
+		cycle := waitCycles.Add(1)
 		if replayPhase.Load() {
+			replayCycle.Store(cycle)
 			select {
-			case replayWaitCh <- struct{}{}:
+			case replayWaitCh <- cycle:
 			default:
 			}
 			return
@@ -983,9 +1023,12 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 			postDeleteKeepalives.Add(1)
 		}
 		if replayPhase.Load() {
-			select {
-			case replayKeepaliveCh <- struct{}{}:
-			default:
+			cycle := waitCycles.Load()
+			if replayCycle.Load() == cycle {
+				select {
+				case replayKeepaliveCh <- cycle:
+				default:
+				}
 			}
 		}
 	}
@@ -1053,27 +1096,35 @@ func TestStreamClosesOnTerminalProjectorFailureBeforeKeepalive(t *testing.T) {
 
 	// Recoverable replay must keep the open stream alive across keepalive ticks.
 	// Wait for a server-side wait entered after BeginReplay and then a
-	// server-side keepalive completion recorded while replay is active.
+	// server-side keepalive completion recorded for that replay wait cycle.
 	svc.ready.Store(false)
+	svc.verifiedComplete.Store(false)
+	svc.replayInFlight.Store(true)
 	svc.hub.BeginReplay()
 	replayPhase.Store(true)
+	var replayWaitCycle uint64
 	select {
-	case <-replayWaitCh:
+	case replayWaitCycle = <-replayWaitCh:
 	case scanErr := <-doneCh:
 		t.Fatalf("stream exited during recoverable replay: %v", scanErr)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for post-BeginReplay idle tick")
 	}
 	select {
-	case <-replayKeepaliveCh:
+	case hbCycle := <-replayKeepaliveCh:
+		if hbCycle != replayWaitCycle {
+			t.Fatalf("keepalive cycle = %d, want replay wait cycle %d", hbCycle, replayWaitCycle)
+		}
 	case scanErr := <-doneCh:
 		t.Fatalf("stream closed during recoverable replay: %v", scanErr)
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for server-side keepalive write during recoverable replay")
 	}
 	replayPhase.Store(false)
+	svc.replayInFlight.Store(false)
 	svc.hub.EndReplay()
 	svc.ready.Store(true)
+	svc.verifiedComplete.Store(true)
 
 	// Deleting the durable consumer while the stream is parked inside an idle
 	// tick causes Ready() to latch projectorFailed before sending a heartbeat,

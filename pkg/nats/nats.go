@@ -130,21 +130,55 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						return "", err
 					}
 				}
-				prefix = next
-				for _, rem := range parts {
+				procRoot := next
+				prefix = procRoot
+				pending := append([]string(nil), parts...)
+				for len(pending) > 0 {
+					rem := pending[0]
+					pending = pending[1:]
 					if rem == "" || rem == "." {
 						continue
 					}
 					if rem == ".." {
-						return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
+						if prefix == procRoot || prefix == "" || prefix == "." || filepath.Base(prefix) == ".." {
+							return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
+						}
+						parent := filepath.Dir(prefix)
+						if parent != procRoot && syncChain != nil {
+							if err := syncChain(parent); err != nil {
+								return "", err
+							}
+						}
+						prefix = parent
+						continue
 					}
 					nextRem := filepath.Join(prefix, rem)
-					if fiRem, lerr := os.Lstat(nextRem); lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
+					fiRem, lerr := os.Lstat(nextRem)
+					if lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
 						if syncChain != nil {
 							if err := syncChain(filepath.Dir(nextRem)); err != nil {
 								return "", err
 							}
 						}
+						linksFollowed++
+						if linksFollowed > maxSymlinks {
+							return "", fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+						}
+						target, err := os.Readlink(nextRem)
+						if err != nil {
+							return "", fmt.Errorf("readlink nats store path %q: %w", nextRem, err)
+						}
+						tVol := filepath.VolumeName(target)
+						tRest := target[len(tVol):]
+						if filepath.IsAbs(target) || (len(tRest) > 0 && isPathSeparator(rune(tRest[0]))) {
+							// Resolve absolute targets through the same procfs root
+							// so lookup keeps the configured kernel path.
+							prefix = procRoot
+							tRest = strings.TrimLeftFunc(tRest, isPathSeparator)
+						}
+						tParts := strings.FieldsFunc(tRest, isPathSeparator)
+						pending = append(tParts, pending...)
+						continue
 					}
 					prefix = nextRem
 				}
@@ -496,6 +530,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}()
 			timer := time.NewTimer(timeout)
 			ready := false
+			timedOut := false
 			select {
 			case <-startDone:
 				if !timer.Stop() {
@@ -505,8 +540,18 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					ready = initNS.ReadyForConnections(rem)
 				}
 			case <-timer.C:
+				timedOut = true
 			}
-			<-startDone
+			if timedOut {
+				// Startup may be blocked in synchronous filesystem I/O.
+				// Stop it in the background so the ready timeout bounds the
+				// caller's wait and the serving listener stays closed.
+				go func() {
+					initNS.Shutdown()
+					initNS.WaitForShutdown()
+				}()
+				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
+			}
 			initNS.Shutdown()
 			initNS.WaitForShutdown()
 			if !ready {

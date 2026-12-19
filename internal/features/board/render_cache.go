@@ -125,23 +125,6 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 		return e.val, true, nil
 	}
 
-	if len(c.m) >= c.max {
-		// Evict only enough completed entries to admit this flight. Clearing
-		// every completed entry here would leave the cache empty if this
-		// render then fails; the completion path trims back to max after a
-		// successful render. If all entries are still in flight, admit
-		// above max and let completion trim.
-		for k, existing := range c.m {
-			if len(c.m) < c.max {
-				break
-			}
-			select {
-			case <-existing.ready:
-				delete(c.m, k)
-			default:
-			}
-		}
-	}
 	e := &flight[V]{ready: make(chan struct{})}
 	c.m[key] = e
 	c.mu.Unlock()

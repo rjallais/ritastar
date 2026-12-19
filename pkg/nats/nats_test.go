@@ -2,6 +2,7 @@ package nats
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -54,8 +55,12 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 	}
 
 	linkPath := filepath.Join(aDir, "link")
-	if _, err := syncIntermediateSymlinkParents(linkPath, syncChain); err != nil {
+	gotLink, err := syncIntermediateSymlinkParents(linkPath, syncChain)
+	if err != nil {
 		t.Fatalf("syncIntermediateSymlinkParents: %v", err)
+	}
+	if gotLink != xz {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) = %q, want %q", linkPath, gotLink, xz)
 	}
 	if _, ok := synced[aDir]; !ok {
 		t.Fatalf("expected symlink parent %q to be synced, got %v", aDir, synced)
@@ -70,11 +75,74 @@ func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T)
 
 	clear(synced)
 	nestedLinkPath := filepath.Join(aDir, "nested-link")
-	if _, err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain); err != nil {
+	gotNested, err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain)
+	if err != nil {
 		t.Fatalf("syncIntermediateSymlinkParents(nested-link): %v", err)
+	}
+	if gotNested != xz {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) = %q, want %q", nestedLinkPath, gotNested, xz)
 	}
 	if _, ok := synced[xDeep]; !ok {
 		t.Fatalf("expected traversed parent %q to be synced before .., got %v", xDeep, synced)
+	}
+}
+
+func TestSyncIntermediateSymlinkParentsFollowsProcRootChain(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	app := filepath.Join(tmp, "app")
+	redirect := filepath.Join(tmp, "redirect")
+	volume := filepath.Join(tmp, "volume", "nats")
+	for _, dir := range []string{app, redirect, volume} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", dir, err)
+		}
+	}
+	if err := os.Symlink("../redirect/link", filepath.Join(app, "store")); err != nil {
+		t.Fatalf("Symlink app/store: %v", err)
+	}
+	if err := os.Symlink("../volume/nats", filepath.Join(redirect, "link")); err != nil {
+		t.Fatalf("Symlink redirect/link: %v", err)
+	}
+
+	var synced []string
+	syncChain := func(dir string) error {
+		synced = append(synced, dir)
+		return nil
+	}
+	procRoot := fmt.Sprintf("/proc/%d/root", os.Getpid())
+	storePath := filepath.Join(procRoot, tmp, "app", "store")
+	got, err := syncIntermediateSymlinkParents(storePath, syncChain)
+	if err != nil {
+		t.Fatalf("syncIntermediateSymlinkParents(%q): %v", storePath, err)
+	}
+	resolvedGot, err := filepath.EvalSymlinks(got)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", got, err)
+	}
+	if resolvedGot != volume {
+		t.Fatalf("resolved path = %q, want %q", resolvedGot, volume)
+	}
+	seen := make(map[string]bool)
+	for _, dir := range synced {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			seen[filepath.Clean(resolved)] = true
+		} else {
+			seen[filepath.Clean(dir)] = true
+		}
+	}
+	if !seen[app] {
+		t.Fatalf("expected app parent %q to be synced, got %v", app, synced)
+	}
+	if !seen[redirect] {
+		t.Fatalf("expected target redirect parent %q to be synced, got %v", redirect, synced)
 	}
 }
 

@@ -296,6 +296,17 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 		t.Fatal("timed out waiting for canceled follower to exit")
 	}
 
+	select {
+	case leaderOut := <-leaderCh:
+		// The initiating request stops waiting as soon as its own context is
+		// canceled, while the shared fill (run without its cancellation)
+		// still runs for the surviving follower below.
+		if !errors.Is(leaderOut.err, context.Canceled) {
+			t.Fatalf("expected canceled leader to receive context.Canceled, got %+v", leaderOut)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for canceled leader outcome before releasing shared fill")
+	}
 	unblockLeader()
 	select {
 	case survivorOut := <-followerSurvivorCh:
@@ -304,16 +315,5 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for surviving follower")
-	}
-	select {
-	case leaderOut := <-leaderCh:
-		// The initiating request stops waiting as soon as its own context is
-		// canceled, while the shared fill (run without its cancellation)
-		// still completed for the surviving follower above.
-		if !errors.Is(leaderOut.err, context.Canceled) {
-			t.Fatalf("expected canceled leader to receive context.Canceled, got %+v", leaderOut)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for leader outcome")
 	}
 }

@@ -364,6 +364,15 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	rendered, hit, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
 	dur := time.Since(started)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				h.log.DebugContext(ctx, "load board snapshot timed out", slog.Any("error", err))
+				http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
+				return
+			}
+			h.log.DebugContext(ctx, "load board snapshot cancelled", slog.Any("error", err))
+			return
+		}
 		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
 		return
@@ -455,6 +464,15 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	})
 	dur := time.Since(started)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(ctxErr, context.DeadlineExceeded) {
+				h.log.DebugContext(ctx, "render guest board page timed out", slog.Any("error", err))
+				http.Error(w, http.StatusText(http.StatusGatewayTimeout), http.StatusGatewayTimeout)
+				return
+			}
+			h.log.DebugContext(ctx, "render guest board page cancelled", slog.Any("error", err))
+			return
+		}
 		h.log.ErrorContext(ctx, "render guest board page", slog.Any("error", err))
 		http.Error(w, "failed to load board", http.StatusInternalServerError)
 		return
@@ -515,9 +533,14 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	}
 	clientID := sigs.ClientID
 	if !isDatastar && sigs.NewSubmission != "" {
-		// Explicit no-JS recovery action: start a fresh submission with the
-		// preserved draft instead of resending the rejected client ID.
-		clientID = ""
+		// Explicit no-JS recovery action: use the pre-issued replacement ID
+		// rendered into the action so resends stay idempotent, while
+		// ordinary submits keep the rejected client ID.
+		if !IsValidItemID(sigs.NewSubmission) {
+			http.Error(w, ErrInvalidItemID.Error(), http.StatusBadRequest)
+			return
+		}
+		clientID = sigs.NewSubmission
 	}
 	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit)
 	if err != nil {
@@ -534,7 +557,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
-			h.respondCreateConflict(w, r, actor, sigs.Title, sigs.ClientID)
+			h.respondCreateConflict(w, r, actor, sigs.Title, clientID)
 			return
 		}
 		if errors.Is(err, ErrProjectorUnavailable) {
@@ -1944,8 +1967,10 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	}
 
 	formClientID := ""
+	formReplacementID := ""
 	if access >= boardAccessMember {
 		formClientID = uuid.New().String()
+		formReplacementID = uuid.New().String()
 	}
 	if opts.formClientID != nil {
 		formClientID = *opts.formClientID
@@ -1970,10 +1995,11 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		CanMutate:     access >= boardAccessMember,
 		Actor:         opts.actor,
 		HasSavedActor: opts.hasSavedActor,
-		FormTitle:     opts.formTitle,
-		FormClientID:  formClientID,
-		TitleError:    opts.titleError,
-		FormConflict:  opts.formConflict,
+		FormTitle:         opts.formTitle,
+		FormClientID:      formClientID,
+		FormReplacementID: formReplacementID,
+		TitleError:        opts.titleError,
+		FormConflict:      opts.formConflict,
 	}
 }
 

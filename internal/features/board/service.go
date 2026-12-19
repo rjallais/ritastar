@@ -1172,6 +1172,9 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 			if err := s.saveStreamCreatedNS(ctx, streamNS); err != nil {
 				return 0, false, fmt.Errorf("save stream identity: %w", err)
 			}
+			s.bindMu.Lock()
+			s.streamIdentityNS.Store(streamNS)
+			s.bindMu.Unlock()
 		} else if rebuilt {
 			return 0, false, err
 		}
@@ -1394,6 +1397,15 @@ func (s *Service) rebuildState() (rebuilding bool, resetCh <-chan struct{}) {
 
 func (s *Service) rebuildGeneration() uint64 {
 	return s.replayGen.Load()
+}
+
+// captureRebuildGeneration reads the generation and whether a reset is active
+// together, so a reset that starts before the capture is not mistaken for a
+// completed lifecycle.
+func (s *Service) captureRebuildGeneration() (uint64, bool) {
+	s.resetMu.Lock()
+	defer s.resetMu.Unlock()
+	return s.replayGen.Load(), s.resetDone != nil
 }
 
 // ProjectorStopped reports whether the projector was stopped by Close and
@@ -1686,6 +1698,19 @@ func (s *Service) decideWithDuplicateCreate(
 				if found && projLastSeq > int64(evolveSeq) {
 					return 0, false, sourceEpoch, false, fmt.Errorf("item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
 				}
+				if found && projLastSeq == int64(evolveSeq) && (!agg.Exists || agg.Deleted || agg.Title != projTitle || agg.Completed != projCompleted) {
+					return 0, false, sourceEpoch, false, fmt.Errorf("item %q fold disagrees with projection: %w", itemID, errStreamHistoryIncomplete)
+				}
+				if found && projLastSeq < int64(evolveSeq) {
+					projAgg := &ItemAggregate{ID: itemID}
+					projModel := rita.NewModel(projAgg)
+					if _, foldErr := s.es.Evolve(decideCtx, projModel, rita.WithFilters(EntityID(itemID)), rita.WithStopSequence(uint64(projLastSeq))); foldErr != nil {
+						return 0, false, sourceEpoch, false, fmt.Errorf("verify item %q fold at projection sequence: %w", itemID, foldErr)
+					}
+					if !projAgg.Exists || projAgg.Deleted || projAgg.Title != projTitle || projAgg.Completed != projCompleted {
+						return 0, false, sourceEpoch, false, fmt.Errorf("item %q fold at projected sequence disagrees with projection: %w", itemID, errStreamHistoryIncomplete)
+					}
+				}
 				if renameCmd, ok := payload.(*CmdRenameItem); ok && renameCmd.BaseTitle != "" && found && projLastSeq == int64(evolveSeq) && projTitle != renameCmd.BaseTitle {
 					return 0, false, sourceEpoch, false, ErrStaleTitle
 				}
@@ -1773,7 +1798,10 @@ func (s *Service) decideWithDuplicateCreate(
 				releaseGate()
 				synced := s.waitSyncedCtx(confirmCtx, waitSeq, sourceEpoch)
 				if synced && s.db != nil {
-					genAfterWait := s.rebuildGeneration()
+					genAfterWait, resetActive := s.captureRebuildGeneration()
+					if resetActive {
+						return waitSeq, false, sourceEpoch, false, nil
+					}
 					var checkpoint int64
 					var found bool
 					readErr := s.db.ReadTX(confirmCtx, func(tx *sqlite.Conn) error {
@@ -1873,7 +1901,10 @@ func (s *Service) decideWithDuplicateCreate(
 			releaseGate()
 			synced := s.waitSyncedCtx(confirmCtx, evolveSeq, sourceEpoch)
 			if synced && s.db != nil {
-				genAfterWait := s.rebuildGeneration()
+				genAfterWait, resetActive := s.captureRebuildGeneration()
+				if resetActive {
+					return evolveSeq, false, sourceEpoch, false, nil
+				}
 				var checkpoint int64
 				var found bool
 				var projTitle string
