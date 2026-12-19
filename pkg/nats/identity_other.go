@@ -1,0 +1,29 @@
+//go:build !linux
+
+package nats
+
+import "os"
+
+// identityKey identifies a filesystem entry by device+inode so a recreated
+// directory (same path, new inode) and an alias to the same inode are
+// distinguished from a genuinely different store.
+type identityKey struct {
+	dev, ino uint64
+}
+
+// identityOf falls back to the path when the platform does not expose
+// device/inode in FileInfo.Sys(). A path key still distinguishes aliases
+// through the caller's Tail/ancestor key but cannot detect recreation by
+// inode on platforms without Stat_t.
+func identityOf(info os.FileInfo) identityKey {
+	if info == nil {
+		return identityKey{}
+	}
+	if st, ok := info.Sys().(interface {
+		GetDev() uint64
+		GetIno() uint64
+	}); ok {
+		return identityKey{dev: st.GetDev(), ino: st.GetIno()}
+	}
+	return identityKey{}
+}

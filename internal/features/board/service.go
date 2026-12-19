@@ -422,6 +422,9 @@ func (s *Service) startWithLifecycleLock(ctx context.Context, forceReplay, advan
 		}
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
+		if errors.Is(err, errStreamHistoryIncomplete) {
+			return err
+		}
 		// Register late recovery instead of returning with no target:
 		// the retry worker re-attempts marker cleanup and publishes
 		// readiness on success.
@@ -660,6 +663,9 @@ func (s *Service) Replay(ctx context.Context) error {
 			s.readyMu.Unlock()
 			if completed {
 				if clearErr := s.clearReplayIncomplete(ctx); clearErr != nil {
+					if errors.Is(clearErr, errStreamHistoryIncomplete) {
+						return clearErr
+					}
 					// Defer marker cleanup to the retry worker (target
 					// already registered above) instead of failing on a
 					// synchronous write past the caller's deadline.
@@ -681,6 +687,9 @@ func (s *Service) Replay(ctx context.Context) error {
 		}
 	}
 	if err := s.clearReplayIncomplete(ctx); err != nil {
+		if errors.Is(err, errStreamHistoryIncomplete) {
+			return err
+		}
 		// Register late recovery instead of returning with no target:
 		// the retry worker re-attempts marker cleanup and publishes
 		// readiness on success.
@@ -2530,6 +2539,7 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 				continue
 			}
 		}
+		expectedNS := s.streamIdentityNS.Load()
 		opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
 		err := s.clearReplayIncompleteGen(opCtx, gen)
 		opCancel()
@@ -2560,30 +2570,61 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			}
 			continue
 		}
-		// History can be pruned after clearReplayIncompleteGen's pre-delete
-		// validation. Recheck after the committed delete; for a destructive
-		// rebuild (hadMarker) restore this generation's marker if history is
-		// now incomplete, while marker-free retained catch-up uses the
-		// retained completion rules without writing a marker.
+		// History can be pruned or the stream replaced after
+		// clearReplayIncompleteGen's pre-delete validation. Recheck both
+		// after the committed delete; for a destructive rebuild (hadMarker)
+		// conditionally restore this generation's marker if invalid (retrying
+		// on transient SQLite errors while this generation still owns it).
 		verifyCtx, verifyCancel = context.WithTimeout(ctx, 5*time.Second)
 		var verifyErr error
+		streamMismatch := false
 		if hadMarker {
 			verifyErr = s.verifyReplayHistory(verifyCtx)
+			if verifyErr == nil && expectedNS != 0 && s.streamJS != nil {
+				liveNS, idErr := s.liveStreamCreatedNS(verifyCtx)
+				if idErr != nil {
+					verifyErr = fmt.Errorf("verify replay stream %q: %w", s.streamName, idErr)
+				} else if liveNS != expectedNS {
+					s.bindMu.Lock()
+					if s.streamIdentityNS.Load() == expectedNS {
+						s.projectorFailed.Store(true)
+					}
+					s.bindMu.Unlock()
+					streamMismatch = true
+				}
+			}
 		} else {
 			verifyErr = s.verifyStartupHistory(verifyCtx, false)
 		}
 		verifyCancel()
-		if hadMarker && errors.Is(verifyErr, errStreamHistoryIncomplete) {
+		if hadMarker && (errors.Is(verifyErr, errStreamHistoryIncomplete) || streamMismatch) {
 			markCtx, markCancel := context.WithTimeout(ctx, 5*time.Second)
 			markErr := s.db.WriteTX(markCtx, func(tx *sqlite.Conn) error {
-				return markReplayIncompleteTx(tx, int64(gen))
+				if err := execRebuildStateDDL(tx); err != nil {
+					return err
+				}
+				stmt := tx.Prep(`INSERT INTO projection_rebuild_state (reactor_name, incomplete)
+					SELECT ?, ?
+					WHERE NOT EXISTS (SELECT 1 FROM projection_rebuild_state WHERE reactor_name = ?)
+					   OR (SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?) <= ?
+					ON CONFLICT(reactor_name) DO UPDATE SET incomplete = excluded.incomplete
+					WHERE projection_rebuild_state.incomplete <= excluded.incomplete`)
+				defer stmt.Reset()
+				stmt.BindText(1, ReactorName)
+				stmt.BindInt64(2, int64(gen))
+				stmt.BindText(3, ReactorName)
+				stmt.BindText(4, ReactorName)
+				stmt.BindInt64(5, int64(gen))
+				_, err := stmt.Step()
+				return err
 			})
 			markCancel()
 			if markErr != nil {
 				if ctx.Err() != nil {
 					return
 				}
-				s.log.WarnContext(ctx, "restore replay incomplete marker after history loss", slog.Any("error", markErr))
+				s.log.WarnContext(ctx, "restore replay incomplete marker after invalid completion; retrying", slog.Any("error", markErr))
+				continue
 			}
 			return
 		}

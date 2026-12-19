@@ -371,16 +371,18 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 // When the path itself exists, the missing suffix is empty and the prefix is
 // the resolved path.
 func splitExistingPrefix(path string) (prefix, missing string) {
-	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
+	vol := filepath.VolumeName(path)
+	clean := filepath.Clean(path)
+	parts := strings.Split(clean[len(vol):], string(filepath.Separator))
 	if len(parts) == 0 {
 		return path, ""
 	}
 	// Walk from the full path down to the root, resolving the first existing
 	// ancestor.
 	for i := len(parts); i > 0; i-- {
-		candidate := string(filepath.Separator) + filepath.Join(parts[1:i]...)
+		candidate := vol + string(filepath.Separator) + filepath.Join(parts[1:i]...)
 		if i == 1 {
-			candidate = string(filepath.Separator)
+			candidate = vol + string(filepath.Separator)
 		}
 		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
 			rest := parts[i:]
@@ -556,7 +558,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			// may be stale (e.g. a completed reset published a new inode).
 			// Re-stat and re-scan so a live owner's reservation is not
 			// overwritten based on an observation made before the reset.
-			if fresh, statErr := os.Stat(path); statErr == nil {
+			if fresh, statErr := os.Stat(root); statErr == nil {
 				info = fresh
 				want = identityOf(fresh)
 				current, busy = (*storeReservation)(nil), false
@@ -623,6 +625,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				dir = freshKey
 				info = freshInfo
 				root, tail, _ = strings.Cut(dir, "\x00")
+				path = root
 			}
 		case <-timer.C:
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
