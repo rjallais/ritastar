@@ -135,6 +135,9 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 					if rem == "" || rem == "." {
 						continue
 					}
+					if rem == ".." {
+						return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
+					}
 					prefix = filepath.Join(prefix, rem)
 				}
 				return prefix, nil
@@ -495,8 +498,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				}
 			case <-timer.C:
 			}
-			initNS.Shutdown()
 			<-startDone
+			initNS.Shutdown()
 			initNS.WaitForShutdown()
 			if !ready {
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)

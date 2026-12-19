@@ -1432,8 +1432,17 @@ func (s *Service) activeRecovery() bool {
 	if resetting {
 		return true
 	}
-	if s.replayTarget.Load() > 0 && s.hub.suppressingBroadcast() {
-		return true
+	if s.hub.suppressingBroadcast() {
+		if s.replayTarget.Load() > 0 {
+			return true
+		}
+		curGen := s.replayGen.Load()
+		s.replayRetryMu.Lock()
+		cleanupActive := s.replayRetryActive && s.replayRetryGen == curGen
+		s.replayRetryMu.Unlock()
+		if cleanupActive {
+			return true
+		}
 	}
 	s.rebindRetryMu.Lock()
 	retrying := s.rebindRetryActive
@@ -1638,6 +1647,7 @@ func (s *Service) decideWithDuplicateCreate(
 				var checkpoint int64
 				var projLastSeq int64
 				var projTitle string
+				var projCompleted bool
 				var found bool
 				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
 					cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
@@ -1645,7 +1655,7 @@ func (s *Service) decideWithDuplicateCreate(
 						return cpErr
 					}
 					checkpoint = cp
-					stmt := tx.Prep(`SELECT last_seq, title FROM items WHERE id = ?`)
+					stmt := tx.Prep(`SELECT last_seq, title, completed FROM items WHERE id = ?`)
 					defer func() { _ = stmt.Finalize() }()
 					stmt.BindText(1, itemID)
 					hasRow, stepErr := stmt.Step()
@@ -1655,6 +1665,7 @@ func (s *Service) decideWithDuplicateCreate(
 					found = true
 					projLastSeq = stmt.ColumnInt64(0)
 					projTitle = stmt.ColumnText(1)
+					projCompleted = stmt.ColumnInt64(2) != 0
 					return nil
 				})
 				if readErr != nil {
@@ -1668,6 +1679,9 @@ func (s *Service) decideWithDuplicateCreate(
 				}
 				if renameCmd, ok := payload.(*CmdRenameItem); ok && renameCmd.BaseTitle != "" && found && projLastSeq == int64(evolveSeq) && projTitle != renameCmd.BaseTitle {
 					return 0, false, sourceEpoch, false, ErrStaleTitle
+				}
+				if toggleCmd, ok := payload.(*CmdToggleItem); ok && toggleCmd.Completed == nil && found && projLastSeq == int64(evolveSeq) && projCompleted != agg.Completed {
+					return 0, false, sourceEpoch, false, fmt.Errorf("legacy toggle item %q state disagrees with projection: %w", itemID, errStreamHistoryIncomplete)
 				}
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
 				seq, err = s.es.Append(decideCtx, emitted)
@@ -1799,6 +1813,8 @@ func (s *Service) decideWithDuplicateCreate(
 			if s.db != nil {
 				var checkpoint int64
 				var projLastSeq int64
+				var projTitle string
+				var projCompleted bool
 				var found bool
 				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
 					cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
@@ -1806,7 +1822,7 @@ func (s *Service) decideWithDuplicateCreate(
 						return cpErr
 					}
 					checkpoint = cp
-					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
+					stmt := tx.Prep(`SELECT last_seq, title, completed FROM items WHERE id = ?`)
 					defer func() { _ = stmt.Finalize() }()
 					stmt.BindText(1, itemID)
 					hasRow, stepErr := stmt.Step()
@@ -1815,6 +1831,8 @@ func (s *Service) decideWithDuplicateCreate(
 					}
 					found = true
 					projLastSeq = stmt.ColumnInt64(0)
+					projTitle = stmt.ColumnText(1)
+					projCompleted = stmt.ColumnInt64(2) != 0
 					return nil
 				})
 				if readErr != nil {
@@ -1825,6 +1843,9 @@ func (s *Service) decideWithDuplicateCreate(
 				}
 				if found && projLastSeq > int64(evolveSeq) {
 					return 0, false, sourceEpoch, false, fmt.Errorf("no-op item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
+				}
+				if found && projLastSeq == int64(evolveSeq) && (projTitle != agg.Title || projCompleted != agg.Completed) {
+					return 0, false, sourceEpoch, false, fmt.Errorf("cannot verify no-op for item %q against projection: %w", itemID, errStreamHistoryIncomplete)
 				}
 			}
 			// No-op command (e.g. rename to the same title): nothing was
@@ -2600,6 +2621,9 @@ func (a *checkpointAggregate) Evolve(ctx context.Context, e *rita.Event) error {
 	}
 	if err := a.ItemAggregate.Evolve(ctx, e); err != nil {
 		return err
+	}
+	if ev, ok := e.Data.(*ItemCreated); ok && ev.CreatedBy == "" {
+		a.CreatedBy = NormalizeActor(e.Meta["actor"])
 	}
 	a.lastSeq = e.Sequence()
 	return nil

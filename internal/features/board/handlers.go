@@ -876,12 +876,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	access, authEnabled, authCtx := h.streamAccessAndAuthCtx(reqCtx)
-	if h.streams.Add(1) > maxBoardStreams {
-		h.streams.Add(-1)
-		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-		return
-	}
-	defer h.streams.Add(-1)
 	if access == boardAccessGuest {
 		if h.guestStreams.Add(1) > maxGuestBoardStreams {
 			h.guestStreams.Add(-1)
@@ -890,6 +884,12 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.guestStreams.Add(-1)
 	}
+	if h.streams.Add(1) > maxBoardStreams {
+		h.streams.Add(-1)
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
+	defer h.streams.Add(-1)
 
 	// A stopped, failed, or unverified-after-startup projector with no active
 	// rebuild must not admit live streams: report unavailable instead of
@@ -1211,7 +1211,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			if fn := h.onStreamIdleCheck.Load(); fn != nil && *fn != nil {
 				(*fn)()
 			}
-			if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load()) && !h.service.activeRecovery() {
+			if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.activeRecovery() {
 				exitReason = "projector_unavailable"
 				return
 			}
@@ -1231,7 +1231,7 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				readyErr := h.service.Ready(readyCtx)
 				cancelReady()
 				if readyErr != nil {
-					if h.service.ProjectorUnavailable() || (h.service.stoppedDuringReplay.Load() && !h.service.activeRecovery()) {
+					if (h.service.ProjectorUnavailable() || h.service.stoppedDuringReplay.Load() || (h.service.startAttempted.Load() && !h.service.verifiedComplete.Load())) && !h.service.activeRecovery() {
 						exitReason = "projector_unavailable"
 						return
 					}
