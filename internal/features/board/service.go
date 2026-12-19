@@ -1614,10 +1614,16 @@ func (s *Service) decideWithDuplicateCreate(
 				err = rita.ErrSequenceConflict
 			} else if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
 				return 0, false, sourceEpoch, false, verifyErr
-			} else if toggleCmd, ok := payload.(*CmdToggleItem); ok && toggleCmd.Completed == nil && s.db != nil {
+			} else if _, isCreate := payload.(*CmdCreateItem); !isCreate && s.db != nil {
+				var checkpoint int64
 				var projLastSeq int64
 				var found bool
 				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
+					cp, cpErr := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
+					if cpErr != nil {
+						return cpErr
+					}
+					checkpoint = cp
 					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
 					defer func() { _ = stmt.Finalize() }()
 					stmt.BindText(1, itemID)
@@ -1630,10 +1636,13 @@ func (s *Service) decideWithDuplicateCreate(
 					return nil
 				})
 				if readErr != nil {
-					return 0, false, sourceEpoch, false, fmt.Errorf("verify legacy toggle item %q projection: %w", itemID, readErr)
+					return 0, false, sourceEpoch, false, fmt.Errorf("verify item %q projection: %w", itemID, readErr)
+				}
+				if checkpoint >= int64(evolveSeq) && !found {
+					return 0, false, sourceEpoch, false, ErrItemNotFound
 				}
 				if found && projLastSeq > int64(evolveSeq) {
-					return 0, false, sourceEpoch, false, fmt.Errorf("legacy toggle item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
+					return 0, false, sourceEpoch, false, fmt.Errorf("item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
 				}
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
 				seq, err = s.es.Append(decideCtx, emitted)

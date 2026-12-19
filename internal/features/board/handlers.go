@@ -1738,6 +1738,7 @@ func (h *Handlers) respondRenameValidationError(
 
 	rebuildGenBefore := h.service.rebuildGeneration()
 	epochBefore := h.service.streamEpoch.Load()
+	srcBefore := uint64(h.service.streamIdentityNS.Load())
 	if decisionEpoch != epochBefore {
 		h.respondStaleEpochError(w, r, false, itemID, "", &decisionEpoch)
 		return
@@ -1763,7 +1764,8 @@ func (h *Handlers) respondRenameValidationError(
 	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding ||
 		h.service.rebuildGeneration() != rebuildGenBefore ||
-		h.service.streamEpoch.Load() != epochBefore {
+		h.service.streamEpoch.Load() != epochBefore ||
+		uint64(h.service.streamIdentityNS.Load()) != srcBefore {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1779,6 +1781,10 @@ func (h *Handlers) respondRenameValidationError(
 		snap:            snap,
 		hasStreamEpoch:  true,
 		streamEpoch:     epochBefore,
+		hasBoardGen:     true,
+		boardGen:        rebuildGenBefore,
+		hasBoardSrc:     true,
+		boardSrc:        srcBefore,
 		actor:           displayActor,
 		hasSavedActor:   h.savedActor(r) != "",
 		renameItemID:    itemID,
@@ -1811,6 +1817,10 @@ type indexRenderOpts struct {
 	access         boardAccess
 	hasStreamEpoch bool
 	streamEpoch    uint64
+	hasBoardGen    bool
+	boardGen       uint64
+	hasBoardSrc    bool
+	boardSrc       uint64
 }
 
 func (h *Handlers) accessForContextWithAuth(ctx context.Context, authEnabled bool) boardAccess {
@@ -1850,7 +1860,13 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	var boardHTML, boardDigest string
 	boardSeq := view.CheckpointSeq
 	boardGen := h.service.rebuildGeneration()
+	if opts.hasBoardGen {
+		boardGen = opts.boardGen
+	}
 	boardSrc := uint64(h.service.streamIdentityNS.Load())
+	if opts.hasBoardSrc {
+		boardSrc = opts.boardSrc
+	}
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
@@ -1868,6 +1884,11 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		}
 	}
 
+	formClientID := ""
+	if access >= boardAccessMember {
+		formClientID = uuid.New().String()
+	}
+
 	return pages.IndexProps{
 		Meta: common.PageMeta{
 			Title:       "Board",
@@ -1877,18 +1898,19 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 			AuthEnabled: authEnabled,
 			User:        navUserFromContext(ctx),
 		},
-		Board:       view,
-		BoardHTML:   boardHTML,
-		BoardDigest: boardDigest,
-		BoardSeq:    boardSeq,
-		BoardGen:    boardGen,
-		BoardSrc:    boardSrc,
-		AuthEnabled: authEnabled,
+		Board:         view,
+		BoardHTML:     boardHTML,
+		BoardDigest:   boardDigest,
+		BoardSeq:      boardSeq,
+		BoardGen:      boardGen,
+		BoardSrc:      boardSrc,
+		AuthEnabled:   authEnabled,
 		CanMutate:     access >= boardAccessMember,
 		Actor:         opts.actor,
 		HasSavedActor: opts.hasSavedActor,
 		FormTitle:     opts.formTitle,
-		TitleError:  opts.titleError,
+		FormClientID:  formClientID,
+		TitleError:    opts.titleError,
 	}
 }
 

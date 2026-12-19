@@ -48,6 +48,7 @@ type IndexProps struct {
 	Actor         string
 	HasSavedActor bool
 	FormTitle     string
+	FormClientID  string
 	TitleError  string
 }
 
@@ -244,6 +245,9 @@ templ Index(props IndexProps) {
 							data-on:datastar-fetch="if (evt.detail?.el === el) { const d = evt.detail; if (d.type === 'error' && String(d.argsRaw?.status) === '409' && el._unresolvedSubmit) { el._unresolvedSubmit.conflict = true; $_submitConflict = true; $_error = 'This submission ID is already in use, so resending it will fail. Start a new submission to append this as a separate item.'; } else if (d.type === 'error' && String(d.argsRaw?.status) === '413' && el._unresolvedSubmit) { el._unresolvedSubmit = undefined; $_error = 'Request is too large to send. Shorten the title or actor name and try again.'; } else if (d.type === 'finished' && $_error !== '' && !$_submitConflict) { el._unresolvedSubmit = undefined; } else if (d.type === 'finished' && $_createAcked && $_error === '' && $title === '') { el._unresolvedSubmit = undefined; const a = el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const t = el.elements.namedItem('title'); if (t) t.defaultValue = ''; el.reset(); } }"
 							novalidate
 						>
+							if props.FormClientID != "" {
+								<input type="hidden" name="clientId" value={ props.FormClientID }/>
+							}
 							if props.AuthEnabled {
 								<p class="actor-banner">
 									Signed in as <strong>{ props.Actor }</strong> · recorded as event actor
