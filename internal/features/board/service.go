@@ -122,6 +122,7 @@ type Service struct {
 	// responds. Cleared when Ready sees the expected identity again or
 	// a replacement binding passes verification in startLocked.
 	projectorFailed atomic.Bool
+	replayInFlight  atomic.Bool
 	replayTarget    atomic.Uint64
 	// replayGen identifies the current rebuild lifecycle: every
 	// destructive rebuild claims a fresh generation in
@@ -570,6 +571,8 @@ func (s *Service) Replay(ctx context.Context) error {
 	// Same reopen contract as Start: a Replay after Close must publish again.
 	s.hub.Reopen()
 
+	s.replayInFlight.Store(true)
+	defer s.replayInFlight.Store(false)
 	pending, _, err := s.startLocked(ctx, true)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -1140,7 +1143,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if rebuilt {
 		expectedCreatedNS = 0
 	}
-	reactor, pending, _, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS, streamNS)
+	reactor, pending, _, replayedBeforeBind, err := s.createAndBindReactor(ctx, expectedCreatedNS, streamNS, !rebuilt)
 	if errors.Is(err, errReactorIdentityMismatch) {
 		// createAndBindReactor returned before accepting any callbacks, so
 		// no events from an unvalidated source reached the projection and
@@ -1172,7 +1175,7 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		} else if rebuilt {
 			return 0, false, err
 		}
-		reactor, pending, _, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0, streamNS)
+		reactor, pending, _, replayedBeforeBind, err = s.createAndBindReactor(ctx, 0, streamNS, !rebuilt)
 		if err != nil {
 			return 0, false, err
 		}
@@ -1184,9 +1187,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.verifiedComplete.Store(true)
 	}
 	s.projectorStopped.Store(false)
-	s.bindMu.Lock()
-	s.projectorFailed.Store(false)
-	s.bindMu.Unlock()
 	// Wake streams waiting in WaitAfterGen: reopening reads without a
 	// rebuild (fallback/retained bind) changes no scope generation, and
 	// Seed does not release when the checkpoint matches the already
@@ -1225,7 +1225,7 @@ func reactorConfig() rita.ReactorConfig {
 // has cleared the read model: a successful retry rebinds a fresh consumer
 // that replays every event, and a persistent failure leaves the checkpoint
 // at 0 so the next Start/Replay always rebuilds from scratch.
-func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, expectedStreamNS int64) (rita.Reactor, uint64, int64, uint64, error) {
+func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, expectedStreamNS int64, retainSQLite bool) (rita.Reactor, uint64, int64, uint64, error) {
 	var lastErr error
 	for attempt := range maxProvisionAttempts {
 		if attempt > 0 {
@@ -1315,7 +1315,7 @@ func (s *Service) createAndBindReactor(ctx context.Context, expectedCreatedNS, e
 		streamReplaced := streamErr == nil && expectedStreamNS != 0 && postStreamNS != expectedStreamNS
 		var coverageErr error
 		retainedUncovered := false
-		if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && expectedCreatedNS != 0 {
+		if err == nil && streamErr == nil && !consumerReplaced && !streamReplaced && retainSQLite {
 			var covered bool
 			covered, coverageErr = s.unappliedEventsCovered(ctx)
 			if coverageErr == nil && !covered {
@@ -1429,7 +1429,7 @@ func (s *Service) activeRecovery() bool {
 	s.resetMu.Lock()
 	resetting := s.resetDone != nil
 	s.resetMu.Unlock()
-	if resetting {
+	if resetting || s.replayInFlight.Load() {
 		return true
 	}
 	if s.hub.suppressingBroadcast() {

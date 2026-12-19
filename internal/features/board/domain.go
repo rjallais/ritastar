@@ -196,7 +196,11 @@ func (a *ItemAggregate) Evolve(_ context.Context, e *rita.Event) error {
 		a.ID = id
 		a.Title = ev.Title
 		a.CreatedTitle = ev.Title
-		a.CreatedBy = ev.CreatedBy
+		if ev.CreatedBy != "" {
+			a.CreatedBy = ev.CreatedBy
+		} else {
+			a.CreatedBy = NormalizeActor(e.Meta["actor"])
+		}
 		a.CreatedByAccountID = ev.CreatedByAccountID
 		a.CreatedSeq = e.Sequence()
 		a.Completed = false

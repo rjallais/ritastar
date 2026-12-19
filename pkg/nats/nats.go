@@ -124,7 +124,7 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 		}
 		if fi.Mode()&os.ModeSymlink != 0 {
 			dir := filepath.Dir(next)
-			if part == "root" && filepath.Dir(dir) == "/proc" && filepath.Base(dir) != "self" {
+			if part == "root" && isProcFS(dir) && filepath.Base(dir) != "self" {
 				if syncChain != nil {
 					if err := syncChain(dir); err != nil {
 						return "", err
@@ -138,7 +138,15 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 					if rem == ".." {
 						return "", fmt.Errorf("resolve nats store dir %q: refusing ambiguous '..' under procfs root", path)
 					}
-					prefix = filepath.Join(prefix, rem)
+					nextRem := filepath.Join(prefix, rem)
+					if fiRem, lerr := os.Lstat(nextRem); lerr == nil && fiRem.Mode()&os.ModeSymlink != 0 {
+						if syncChain != nil {
+							if err := syncChain(filepath.Dir(nextRem)); err != nil {
+								return "", err
+							}
+						}
+					}
+					prefix = nextRem
 				}
 				return prefix, nil
 			}
