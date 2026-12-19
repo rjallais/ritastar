@@ -800,21 +800,27 @@ func (s *Service) probeActiveConsumer(ctx context.Context) error {
 	if err != nil {
 		if errors.Is(err, rita.ErrReactorNotFound) || errors.Is(err, jetstream.ErrConsumerNotFound) {
 			s.bindMu.Lock()
-			if s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected {
+			current := s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected
+			if current {
 				s.projectorFailed.Store(true)
 			}
 			s.bindMu.Unlock()
-			return fmt.Errorf("board projector reactor missing during replay: %w", err)
+			if current {
+				return fmt.Errorf("board projector reactor missing during replay: %w", err)
+			}
 		}
 		return nil
 	}
 	if info != nil && expected != 0 && info.Created.UnixNano() != expected {
 		s.bindMu.Lock()
-		if s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected {
+		current := s.activeReactor.Load() == rPtr && s.consumerCreatedNS.Load() == expected
+		if current {
 			s.projectorFailed.Store(true)
 		}
 		s.bindMu.Unlock()
-		return errors.New("board projector reactor consumer was replaced during replay")
+		if current {
+			return errors.New("board projector reactor consumer was replaced during replay")
+		}
 	}
 	return nil
 }
@@ -1608,6 +1614,29 @@ func (s *Service) decideWithDuplicateCreate(
 				err = rita.ErrSequenceConflict
 			} else if verifyErr := s.verifyLiveStreamForCommand(decideCtx); verifyErr != nil {
 				return 0, false, sourceEpoch, false, verifyErr
+			} else if toggleCmd, ok := payload.(*CmdToggleItem); ok && toggleCmd.Completed == nil && s.db != nil {
+				var projLastSeq int64
+				var found bool
+				readErr := s.db.ReadTX(decideCtx, func(tx *sqlite.Conn) error {
+					stmt := tx.Prep(`SELECT last_seq FROM items WHERE id = ?`)
+					defer func() { _ = stmt.Finalize() }()
+					stmt.BindText(1, itemID)
+					hasRow, stepErr := stmt.Step()
+					if stepErr != nil || !hasRow {
+						return stepErr
+					}
+					found = true
+					projLastSeq = stmt.ColumnInt64(0)
+					return nil
+				})
+				if readErr != nil {
+					return 0, false, sourceEpoch, false, fmt.Errorf("verify legacy toggle item %q projection: %w", itemID, readErr)
+				}
+				if found && projLastSeq > int64(evolveSeq) {
+					return 0, false, sourceEpoch, false, fmt.Errorf("legacy toggle item %q projection ahead of stream history: %w", itemID, errStreamHistoryIncomplete)
+				}
+				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
+				seq, err = s.es.Append(decideCtx, emitted)
 			} else {
 				emitted[0].Expect = rita.ExpectSequenceSubject(evolveSeq, EntityID(itemID))
 				seq, err = s.es.Append(decideCtx, emitted)
@@ -1656,10 +1685,10 @@ func (s *Service) decideWithDuplicateCreate(
 			}
 			if !agg.Deleted && agg.CreatedTitle == normTitle && actorMatches {
 				waitSeq := cmp.Or(agg.CreatedSeq, evolveSeq)
-				genBefore := s.rebuildGeneration()
 				releaseGate()
 				synced := s.waitSynced(ctx, waitSeq, sourceEpoch)
 				if synced && s.db != nil {
+					genAfterWait := s.rebuildGeneration()
 					var checkpoint int64
 					var found bool
 					readErr := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
@@ -1681,7 +1710,7 @@ func (s *Service) decideWithDuplicateCreate(
 					if readErr != nil {
 						return waitSeq, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
 					}
-					if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genBefore || checkpoint < int64(waitSeq) {
+					if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genAfterWait || checkpoint < int64(waitSeq) {
 						return waitSeq, false, sourceEpoch, false, nil
 					}
 					if !found {
@@ -1707,10 +1736,10 @@ func (s *Service) decideWithDuplicateCreate(
 			// appended, but still wait until the projection has caught
 			// up to the loaded sequence before reporting success.
 			// Release the gate before that wait (see append path).
-			genBefore := s.rebuildGeneration()
 			releaseGate()
 			synced := s.waitSynced(ctx, evolveSeq, sourceEpoch)
 			if synced && s.db != nil {
+				genAfterWait := s.rebuildGeneration()
 				var checkpoint int64
 				var found bool
 				var projTitle string
@@ -1738,7 +1767,7 @@ func (s *Service) decideWithDuplicateCreate(
 				if readErr != nil {
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
 				}
-				if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genBefore || checkpoint < int64(evolveSeq) {
+				if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genAfterWait || checkpoint < int64(evolveSeq) {
 					return evolveSeq, false, sourceEpoch, false, nil
 				}
 				if !found {

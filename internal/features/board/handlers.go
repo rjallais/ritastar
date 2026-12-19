@@ -324,13 +324,19 @@ func (h *Handlers) renderBoardForRevision(ctx context.Context, rev uint64, acces
 
 func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64, access boardAccess) (renderedBoard, bool, error) {
 	return h.renders.getWithHit(ctx, renderCacheKey{rev: rev, access: access}, func(readCtx context.Context) (renderedBoard, error) {
+		gen := h.service.rebuildGeneration()
 		snap, err := h.service.Snapshot(readCtx)
 		if err != nil {
 			return renderedBoard{}, err
 		}
 		view := toBoardView(snap, access)
 		view.StreamEpoch = h.service.streamEpoch.Load()
-		return renderBoardRegion(readCtx, view)
+		rendered, err := renderBoardRegion(readCtx, view)
+		if err != nil {
+			return renderedBoard{}, err
+		}
+		rendered.Gen = gen
+		return rendered, nil
 	})
 }
 
@@ -388,16 +394,17 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 	httpencode.Vary(w.Header(), "Cookie")
 	httpencode.VaryAcceptEncoding(w.Header())
 
-	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), httpencode.StaticOrder)
+	order := httpencode.StaticOrder
+	if h.cachedEncoders == nil {
+		// No encoders: negotiate against identity alone so cached bytes are
+		// never labelled with an unsupported encoding or served when the
+		// client explicitly excluded identity.
+		order = []string{"identity"}
+	}
+	coding, ok := httpencode.Negotiate(r.Header.Values("Accept-Encoding"), order)
 	if !ok {
 		http.Error(w, http.StatusText(http.StatusNotAcceptable), http.StatusNotAcceptable)
 		return
-	}
-	if h.cachedEncoders == nil {
-		// No encoders: serve (and cache under) identity only, so cached
-		// bytes are never labelled with a negotiated content encoding
-		// they were not actually encoded with.
-		coding = "identity"
 	}
 
 	key := guestPageCacheKey{
@@ -1833,16 +1840,21 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	view.RenameStale = opts.renameStale
 
 	var boardHTML, boardDigest string
+	boardSeq := view.CheckpointSeq
+	boardGen := h.service.rebuildGeneration()
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
 	case opts.rendered != nil:
 		boardHTML = opts.rendered.HTML
 		boardDigest = opts.rendered.Digest
+		boardSeq = opts.rendered.Seq
+		boardGen = opts.rendered.Gen
 	default:
 		if rendered, err := renderBoardRegion(ctx, view); err == nil {
 			boardHTML = rendered.HTML
 			boardDigest = rendered.Digest
+			boardSeq = rendered.Seq
 		}
 	}
 
@@ -1858,7 +1870,8 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		Board:       view,
 		BoardHTML:   boardHTML,
 		BoardDigest: boardDigest,
-		BoardGen:    h.service.rebuildGeneration(),
+		BoardSeq:    boardSeq,
+		BoardGen:    boardGen,
 		AuthEnabled: authEnabled,
 		CanMutate:     access >= boardAccessMember,
 		Actor:         opts.actor,

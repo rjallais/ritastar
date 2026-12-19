@@ -222,6 +222,16 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				sawNamed = true
 			}
 		}
+		if ambiguousDotDot && filepath.Separator == '\\' {
+			// On Windows, Win32 collapses ".." lexically before following
+			// symlinks; preserve that behavior for direct callers.
+			rawStoreDir = filepath.Clean(rawStoreDir)
+			volume = filepath.VolumeName(rawStoreDir)
+			rest = rawStoreDir[len(volume):]
+			parts = strings.FieldsFunc(rest, isPathSeparator)
+			isRooted = filepath.IsAbs(rawStoreDir) || (len(rest) > 0 && isPathSeparator(rune(rest[0])))
+			ambiguousDotDot = false
+		}
 		var traversedParents []string
 		if ambiguousDotDot {
 			walkTarget := rawStoreDir
