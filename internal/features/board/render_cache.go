@@ -147,8 +147,29 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 	c.mu.Unlock()
 
 	c.misses.Add(1)
+	// The shared fill runs independently of the initiating request (it keeps
+	// its own timeout), so every caller, including the one that started the
+	// miss, can stop waiting when its own context ends.
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sharedRenderTimeout)
-	defer cancel()
+	go func() {
+		defer cancel()
+		c.fill(key, e, readCtx, fn)
+	}()
+	select {
+	case <-e.ready:
+	case <-ctx.Done():
+		return zero, false, ctx.Err()
+	}
+	if e.err != nil {
+		return zero, false, e.err
+	}
+	return e.val, false, nil
+}
+
+// fill computes one flight's value, publishes it to waiters, and trims the
+// cache. A panic in fn is converted into the flight's error so the cache
+// never leaves an unpublished flight behind.
+func (c *flightCache[K, V]) fill(key K, e *flight[V], readCtx context.Context, fn func(context.Context) (V, error)) {
 	done := false
 	defer func() {
 		if !done {
@@ -160,7 +181,6 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 			}
 			c.mu.Unlock()
 			close(e.ready)
-			panic(rec)
 		}
 	}()
 	e.val, e.err = fn(readCtx)
@@ -189,28 +209,24 @@ func (c *flightCache[K, V]) getWithHit(ctx context.Context, key K, fn func(conte
 	}
 	close(e.ready)
 
-	if e.err != nil {
-		return zero, false, e.err
+	if e.err != nil || oversized {
+		return
 	}
-	if !oversized {
-		c.mu.Lock()
-		for k, existing := range c.m {
-			if len(c.m) <= c.max {
-				break
-			}
-			if existing == e {
-				continue
-			}
-			select {
-			case <-existing.ready:
-				delete(c.m, k)
-			default:
-			}
+	c.mu.Lock()
+	for k, existing := range c.m {
+		if len(c.m) <= c.max {
+			break
 		}
-		c.mu.Unlock()
+		if existing == e {
+			continue
+		}
+		select {
+		case <-existing.ready:
+			delete(c.m, k)
+		default:
+		}
 	}
-
-	return e.val, false, nil
+	c.mu.Unlock()
 }
 
 func (c *flightCache[K, V]) stats() RenderCacheStats {

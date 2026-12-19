@@ -1765,7 +1765,8 @@ func (s *Service) decideWithDuplicateCreate(
 					genAfterWait := s.rebuildGeneration()
 					var checkpoint int64
 					var found bool
-					readErr := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+					readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
+					readErr := s.db.ReadTX(readCtx, func(tx *sqlite.Conn) error {
 						cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 						if err != nil {
 							return err
@@ -1781,7 +1782,11 @@ func (s *Service) decideWithDuplicateCreate(
 						found = hasRow
 						return nil
 					})
+					cancelRead()
 					if readErr != nil {
+						if ctx.Err() == nil && errors.Is(readErr, context.DeadlineExceeded) {
+							return waitSeq, false, sourceEpoch, false, nil
+						}
 						return waitSeq, false, sourceEpoch, false, fmt.Errorf("verify duplicate item %q projection: %w", itemID, readErr)
 					}
 					if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genAfterWait || checkpoint < int64(waitSeq) {
@@ -1861,7 +1866,8 @@ func (s *Service) decideWithDuplicateCreate(
 				var projTitle string
 				var projCompleted bool
 				var projLastSeq int64
-				readErr := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+				readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
+				readErr := s.db.ReadTX(readCtx, func(tx *sqlite.Conn) error {
 					cp, err := zz.OnceGetProjectionCheckpoint(tx, ReactorName)
 					if err != nil {
 						return err
@@ -1880,7 +1886,11 @@ func (s *Service) decideWithDuplicateCreate(
 					projLastSeq = stmt.ColumnInt64(2)
 					return nil
 				})
+				cancelRead()
 				if readErr != nil {
+					if ctx.Err() == nil && errors.Is(readErr, context.DeadlineExceeded) {
+						return evolveSeq, false, sourceEpoch, false, nil
+					}
 					return evolveSeq, false, sourceEpoch, false, fmt.Errorf("verify no-op projection for item %q: %w", itemID, readErr)
 				}
 				if s.streamEpoch.Load() != sourceEpoch || s.rebuildGeneration() != genAfterWait || checkpoint < int64(evolveSeq) {

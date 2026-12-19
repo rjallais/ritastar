@@ -546,7 +546,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
-		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; } $_submitConflict = false; $_error = ''; f?.requestSubmit();`,
+		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) hi.value = ''; } $_submitConflict = false; $_error = ''; f?.requestSubmit();`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)

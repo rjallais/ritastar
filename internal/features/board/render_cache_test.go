@@ -307,8 +307,11 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 	}
 	select {
 	case leaderOut := <-leaderCh:
-		if leaderOut.err != nil || leaderOut.val != "shared-value" {
-			t.Fatalf("expected leader read to succeed via WithoutCancel, got %+v", leaderOut)
+		// The initiating request stops waiting as soon as its own context is
+		// canceled, while the shared fill (run without its cancellation)
+		// still completed for the surviving follower above.
+		if !errors.Is(leaderOut.err, context.Canceled) {
+			t.Fatalf("expected canceled leader to receive context.Canceled, got %+v", leaderOut)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for leader outcome")
