@@ -497,6 +497,9 @@ func (s *Service) Replay(ctx context.Context) error {
 	replacedCleanup := false
 	if cleanupActive && bound && !ready {
 		if !s.streamSourceReplaced(ctx) {
+			if verifyErr := s.verifyReplayCompletionSource(ctx); errors.Is(verifyErr, errStreamHistoryIncomplete) {
+				return verifyErr
+			}
 			if a2, b2, r2, g2 := cleanupPendingState(); a2 && b2 && !r2 && g2 == gen {
 				return ErrReplayPending
 			}
