@@ -386,12 +386,14 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
-	// While the first owner holds the reservation, replace the directory so
-	// the inode changes; the waiting caller must re-stat the filesystem path
-	// (not the encoded key) and record the new identity.
+	// While the first owner holds the reservation, rename the directory aside
+	// (keeping the old inode allocated) and recreate it so the waiting caller
+	// must re-stat the filesystem path and record the new identity.
+	retired := filepath.Join(base, "retired")
+	t.Cleanup(func() { _ = os.RemoveAll(retired) })
 	go func() {
 		time.Sleep(20 * time.Millisecond)
-		_ = os.RemoveAll(store)
+		_ = os.Rename(store, retired)
 		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
 		release1()
 	}()
