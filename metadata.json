@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MAA2ASEM2TYNFF48N8453HS3",
+  "strategy": "manual-commit",
+  "branch": "main",
+  "checkpoints_count": 88,
+  "files_touched": [
+    ".github/workflows/ci.yml",
+    ".gitignore",
+    "AGENTS.md",
+    "README.md",
+    "cmd/www/main.go",
+    "internal/db/queries/board.sql",
+    "internal/router/router.go",
+    "internal/router/router_prod_test.go",
+    "internal/router/router_test.go",
+    "mise.toml"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 4822376,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 343631460,
+    "output_tokens": 551008,
+    "api_call_count": 813
+  },
+  "redaction": {
+    "replacements": 1360,
+    "layers": {
+      "betterleaks": 2,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 26,
+      "credentialed_uri": 0,
+      "entropy": 1334,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
