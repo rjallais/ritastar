@@ -314,39 +314,59 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 
 	base := t.TempDir()
 	store := filepath.Join(base, "missing", "nats")
-	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(store), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	k, i := storeReservationKey(store)
-	_, release1, _, err := reserveStore(k, i, time.Second, store)
+	ancestorKey, ancestorInfo := storeReservationKey(store)
+	_, release1, _, err := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
-	// Remove the store so the key representation changes (ancestor key),
-	// then recreate it while the first owner releases.
+	type result struct {
+		res  *storeReservation
+		rel  func()
+		key  string
+		err  error
+	}
+	done := make(chan result, 1)
 	go func() {
-		time.Sleep(20 * time.Millisecond)
-		_ = os.RemoveAll(store)
-		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
-		release1()
+		res, rel, grantedKey, rerr := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
+		done <- result{res: res, rel: rel, key: grantedKey, err: rerr}
 	}()
-	// Start from a key that existed before creation (the ancestor form).
-	ancestorKey := filepath.Join(base, "missing") + "\x00missing"
-	_, release, _, err := reserveStore(ancestorKey, nil, time.Second, store)
-	if err != nil {
-		t.Fatalf("re-reserve after wait: %v", err)
-	}
-	defer release()
-	storeReserveMu.Lock()
-	found := false
-	for kk := range storeReservations {
-		if kk != ancestorKey {
-			found = true
+	// Confirm the second caller is blocked on the first owner's reservation
+	// before creating the store and releasing.
+	select {
+	case got := <-done:
+		if got.rel != nil {
+			got.rel()
 		}
+		release1()
+		t.Fatalf("expected second reserveStore to block on %q, got key=%q err=%v", ancestorKey, got.key, got.err)
+	case <-time.After(30 * time.Millisecond):
 	}
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		release1()
+		t.Fatal(err)
+	}
+	expectedKey, _ := storeReservationKey(store)
+	if expectedKey == ancestorKey {
+		release1()
+		t.Fatalf("expected created store key to differ from ancestor key %q", ancestorKey)
+	}
+	release1()
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("re-reserve after wait: %v", got.err)
+	}
+	defer got.rel()
+	if got.key != expectedKey {
+		t.Fatalf("granted key = %q, want recomputed key %q", got.key, expectedKey)
+	}
+	storeReserveMu.Lock()
+	recorded := storeReservations[expectedKey]
 	storeReserveMu.Unlock()
-	if !found {
-		t.Fatalf("expected a reservation under the recomputed key, not just the stale ancestor key")
+	if recorded != got.res {
+		t.Fatalf("expected reservation %p under recomputed key %q, got %p", got.res, expectedKey, recorded)
 	}
 }
 
