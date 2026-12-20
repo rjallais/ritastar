@@ -214,10 +214,13 @@ func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
-	// Explicit reset: RemoveAll + MkdirAll recreates the store with a new inode.
-	if err := os.RemoveAll(store); err != nil {
+	// Explicit reset: rename the old directory aside so its inode remains
+	// allocated while the recreated store receives a distinct inode.
+	retired := filepath.Join(base, "retired")
+	if err := os.Rename(store, retired); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.RemoveAll(retired) })
 	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
 		t.Fatal(err)
 	}

@@ -1000,42 +1000,39 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				var moveErr error
 				storeReserveMu.Lock()
 				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-					if newKey != reservationKey {
-						targetKey := newKey
-						// Re-stat under the mutex so the identity check cannot
-						// use a stale snapshot if the destination changed.
-						freshInfo, statErr := os.Stat(filepath.Join(storeDir, "jetstream"))
-						if statErr != nil {
-							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), statErr)
-						} else {
-							newInfo = freshInfo
-							newID := identityOf(newInfo)
-							// Recheck backing identity across all live reservations
-							// so two alias paths converging on the same newly created
-							// jetstream directory cannot both publish.
-							_, targetTail, _ := strings.Cut(newKey, "\x00")
-							for _, candidate := range storeReservations {
-								if candidate == existing || candidate == nil || !tailsMatch(candidate.tail, targetTail) {
-									continue
-								}
-								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
-									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-									break
-								}
+					// Re-stat and check backing-identity conflicts under the
+					// mutex on every publication, even when newKey equals
+					// reservationKey (e.g. a directory replaced in place).
+					freshInfo, statErr := os.Stat(filepath.Join(storeDir, "jetstream"))
+					if statErr != nil {
+						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), statErr)
+					} else {
+						newInfo = freshInfo
+						newID := identityOf(newInfo)
+						_, targetTail, _ := strings.Cut(newKey, "\x00")
+						for _, candidate := range storeReservations {
+							if candidate == existing || candidate == nil || !tailsMatch(candidate.tail, targetTail) {
+								continue
 							}
-							if moveErr == nil {
-								if other, occupied := storeReservations[targetKey]; occupied && other != existing {
-									if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
-										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-									} else {
-										// Keep the displaced live reservation discoverable
-										// under its original key by storing this reservation
-										// under a distinct identity-qualified map key.
-										targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
-										if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
-											moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-										}
-									}
+							if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+						}
+					}
+					if moveErr == nil && newKey != reservationKey {
+						targetKey := newKey
+						newID := identityOf(newInfo)
+						if other, occupied := storeReservations[targetKey]; occupied && other != existing {
+							if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							} else {
+								// Keep the displaced live reservation discoverable
+								// under its original key by storing this reservation
+								// under a distinct identity-qualified map key.
+								targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
+								if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 								}
 							}
 						}
