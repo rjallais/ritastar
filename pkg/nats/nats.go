@@ -551,12 +551,15 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				}
 			}
 		}
-		if !busy {
-			// Revalidate before admitting: the info captured before the wait
-			// may be stale (e.g. a completed reset published a new inode).
-			// Re-stat and re-scan so a live owner's reservation is not
-			// overwritten based on an observation made before the reset.
-			if fresh, statErr := os.Stat(root); statErr == nil {
+		// Revalidate before admitting or waiting: the info captured before
+		// the call (or before a wait) may be stale if the directory was
+		// replaced (e.g. a completed reset published a new inode). Re-stat
+		// and re-scan when uncontended or when a non-resetting match points
+		// to a displaced inode, so callers neither overwrite a live owner
+		// nor wait on a displaced one.
+		if fresh, statErr := os.Stat(root); statErr == nil {
+			staleMatch := busy && current != nil && !current.resetting && info != nil && !os.SameFile(fresh, info)
+			if !busy || staleMatch {
 				info = fresh
 				want = identityOf(fresh)
 				current, busy = (*storeReservation)(nil), false
