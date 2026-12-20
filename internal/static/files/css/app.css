@@ -204,9 +204,6 @@
     &::before {
       background-color: var(--success);
 
-      @media (prefers-reduced-motion: no-preference) {
-        animation: live-pulse calc(2.2s / max(var(--motion, 1), 0.001)) var(--ease-in-out-3) infinite;
-      }
     }
   }
 
@@ -451,6 +448,7 @@
   .item-list {
     > .item-row {
       border-radius: var(--border-radius);
+      contain: layout style;
       flex-wrap: wrap;
       justify-content: space-between;
       transition:
@@ -666,6 +664,7 @@
 
     > .event-row {
       align-items: stretch;
+      contain: layout style;
       contain-intrinsic-size: auto 4.5rem;
       content-visibility: auto;
       flex-direction: column;
