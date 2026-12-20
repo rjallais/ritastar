@@ -1445,6 +1445,11 @@ func (h *Handlers) runSessionLookup(ctx context.Context, lk *sessionLookup) {
 			// session must no longer authorize board frames. A live
 			// session whose account still exists keeps its access.
 			valid = h.sessionAccountStillValid(freshCtx)
+			if loadCtx.Err() != nil {
+				// Account lookup finished after the deadline expired:
+				// fail closed rather than publishing a late valid=true.
+				valid = false
+			}
 		}
 	case <-loadCtx.Done():
 		valid = false
@@ -2054,7 +2059,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		formClientID = uuid.New().String()
 		formReplacementID = uuid.New().String()
 	}
-	if opts.formClientID != nil {
+	if opts.formClientID != nil && *opts.formClientID != "" {
 		formClientID = *opts.formClientID
 	}
 

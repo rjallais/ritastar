@@ -1250,6 +1250,7 @@ func reactorConfig() rita.ReactorConfig {
 		MaxAckPending: 1,
 		MaxDeliver:    -1,
 		AckWait:       15 * time.Second,
+		BackOff:       []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second},
 	}
 }
 

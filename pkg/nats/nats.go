@@ -321,8 +321,9 @@ var (
 var errStoreBusy = errors.New("NATS store is busy")
 
 type storeReservation struct {
-	done chan struct{}
-	info os.FileInfo
+	done      chan struct{}
+	closeOnce sync.Once
+	info      os.FileInfo
 	tail string
 	// identity is the backing identity (device+inode) the reservation was
 	// acquired for. A recreated directory keeps the reservation's key but
@@ -566,7 +567,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					if !tailsMatch(candidate.tail, tail) {
 						continue
 					}
-					if candidate.identity == want || (candidate.info != nil && os.SameFile(fresh, candidate.info)) {
+					if (want != (identityKey{}) && candidate.identity == want) || (candidate.info != nil && os.SameFile(fresh, candidate.info)) {
 						current, busy = candidate, true
 						break
 					}
@@ -592,8 +593,10 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				storeReserveMu.Lock()
 				if storeReservations[dir] == reservation {
 					delete(storeReservations, dir)
-					close(reservation.done)
 				}
+				reservation.closeOnce.Do(func() {
+					close(reservation.done)
+				})
 				storeReserveMu.Unlock()
 			}, dir, nil
 		}
@@ -1012,6 +1015,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				}
 				if rem := time.Until(deadline); rem > 0 {
 					ready = initNS.ReadyForConnections(rem)
+				}
+				if !ready && time.Until(deadline) <= 0 {
+					timedOut = true
 				}
 			case <-timer.C:
 				timedOut = true

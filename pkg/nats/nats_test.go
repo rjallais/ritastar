@@ -394,7 +394,7 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 	}
 	// The granted reservation must reflect the inode current after the
 	// wait, not the pre-wait inode the caller passed.
-	if got.identity == identityOf(i) {
+	if prevID := identityOf(i); prevID != (identityKey{}) && got.identity == prevID {
 		t.Fatalf("reservation identity not refreshed after inode change: still %+v", got.identity)
 	}
 }
