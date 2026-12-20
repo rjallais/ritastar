@@ -969,19 +969,45 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			}
 		}
 		storeDir = resolvedDir
-		// An explicit reset removed and recreated the store directory, so
-		// the reservation captured earlier still holds the old backing
-		// identity. Publish the new identity and clear the resetting marker
-		// atomically under the reservation mutex before any other start can
-		// observe or overwrite it, so the reset directory stays exclusively
-		// reserved until this start owns it on the new inode.
-		if cfg.ClearData && explicitStoreDir {
-			if info, statErr := os.Stat(filepath.Join(storeDir, "jetstream")); statErr == nil {
+		// After ensuring storeDir and its jetstream child exist, publish the
+		// current reservation key and backing identity atomically under the
+		// reservation mutex (and clear resetting on an explicit reset). On a
+		// normal first start where jetstream did not yet exist, the earlier
+		// reservation held an ancestor or storeDir key; refreshing it ensures
+		// a concurrent retry (including after timeout while init/shutdown is
+		// still running) contends with this owner instead of bypassing it.
+		if reservation != nil {
+			newKey, newInfo := storeReservationKey(storeDir)
+			if newInfo != nil {
 				storeReserveMu.Lock()
 				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-					existing.info = info
-					existing.identity = identityOf(info)
-					existing.resetting = false
+					if newKey != reservationKey {
+						delete(storeReservations, reservationKey)
+						reservationKey = newKey
+						storeReservations[reservationKey] = existing
+						existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
+						movedKey := reservationKey
+						prevRelease := releaseStore
+						releaseStore = func() {
+							storeReserveMu.Lock()
+							if storeReservations[movedKey] == existing {
+								delete(storeReservations, movedKey)
+							}
+							existing.closeOnce.Do(func() {
+								close(existing.done)
+							})
+							storeReserveMu.Unlock()
+							if prevRelease != nil {
+								prevRelease()
+							}
+						}
+					}
+					existing.info = newInfo
+					existing.identity = identityOf(newInfo)
+					existing.storeDir = storeDir
+					if cfg.ClearData && explicitStoreDir {
+						existing.resetting = false
+					}
 				}
 				storeReserveMu.Unlock()
 			}
