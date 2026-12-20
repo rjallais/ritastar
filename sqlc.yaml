@@ -1,0 +1,16 @@
+version: "2"
+
+plugins:
+  - name: zz
+    process:
+      cmd: .bin/sqlc-gen-zombiezen
+
+sql:
+  - engine: sqlite
+    schema: internal/db/migrations
+    queries: internal/db/queries
+    codegen:
+      - out: internal/db/zz
+        plugin: zz
+        options:
+          disable_time_conversion: true
