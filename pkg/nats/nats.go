@@ -1007,16 +1007,31 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						} else {
 							newInfo = freshInfo
 							newID := identityOf(newInfo)
-							if other, occupied := storeReservations[targetKey]; occupied && other != existing {
-								if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
+							// Recheck backing identity across all live reservations
+							// so two alias paths converging on the same newly created
+							// jetstream directory cannot both publish.
+							_, targetTail, _ := strings.Cut(newKey, "\x00")
+							for _, candidate := range storeReservations {
+								if candidate == existing || candidate == nil || !tailsMatch(candidate.tail, targetTail) {
+									continue
+								}
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								} else {
-									// Keep the displaced live reservation discoverable
-									// under its original key by storing this reservation
-									// under a distinct identity-qualified map key.
-									targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
-									if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+									break
+								}
+							}
+							if moveErr == nil {
+								if other, occupied := storeReservations[targetKey]; occupied && other != existing {
+									if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
 										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									} else {
+										// Keep the displaced live reservation discoverable
+										// under its original key by storing this reservation
+										// under a distinct identity-qualified map key.
+										targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
+										if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+											moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										}
 									}
 								}
 							}

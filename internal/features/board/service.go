@@ -3017,6 +3017,9 @@ func (s *Service) verifyStartupHistory(ctx context.Context, forceReplay bool) er
 	if histErr == nil {
 		return nil
 	}
+	if errors.Is(histErr, errStreamUndecodable) {
+		return histErr
+	}
 	covered, covErr := s.unappliedEventsCovered(ctx)
 	if covErr != nil {
 		return covErr
@@ -3033,6 +3036,8 @@ func (s *Service) verifyStartupHistory(ctx context.Context, forceReplay bool) er
 	}
 	return nil
 }
+
+var errStreamUndecodable = errors.New("stream event undecodable")
 
 type decodeCheckEvolver struct{}
 
@@ -3076,6 +3081,10 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 		if _, err := s.es.Evolve(evolveCtx, decodeCheckEvolver{}, rita.WithFilters("item")); err != nil {
 			if evolveCtx.Err() != nil {
 				return evolveCtx.Err()
+			}
+			var evErr *rita.EvolveError
+			if errors.As(err, &evErr) {
+				return fmt.Errorf("cannot replay %q: %w: %w: %w", s.streamName, errStreamHistoryIncomplete, errStreamUndecodable, err)
 			}
 			return fmt.Errorf("cannot replay %q: %w: %w", s.streamName, errStreamHistoryIncomplete, err)
 		}
