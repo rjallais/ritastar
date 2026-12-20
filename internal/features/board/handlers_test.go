@@ -634,6 +634,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
+	if !strings.Contains(html, `type="submit"`) || !strings.Contains(html, `aria-describedby="replay-native-warning"`) || !strings.Contains(html, `id="replay-native-warning"`) {
+		t.Fatal("rendered replay form missing accessible native submit fallback")
+	}
 	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
 		start := strings.Index(html, `id="`+formID+`"`)
 		if start < 0 {
