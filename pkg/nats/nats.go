@@ -584,19 +584,36 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			}
 		}
 		if !busy {
-			reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir}
-			storeReservations[dir] = reservation
-			storeReserveMu.Unlock()
-			return reservation, func() {
-				storeReserveMu.Lock()
-				if storeReservations[dir] == reservation {
-					delete(storeReservations, dir)
+			mapKey := dir
+			if other, occupied := storeReservations[mapKey]; occupied && other != nil {
+				if want == (identityKey{}) || other.identity == (identityKey{}) || other.identity == want || other.resetting {
+					current, busy = other, true
+				} else {
+					// Keep the displaced reservation indexed under its original
+					// key so backup-path starts still discover it until its
+					// owner releases it; store the replacement under a distinct
+					// identity-qualified key.
+					mapKey = fmt.Sprintf("%s\x00%d:%d", dir, want.dev, want.ino)
+					if qOther, qOccupied := storeReservations[mapKey]; qOccupied && qOther != nil {
+						current, busy = qOther, true
+					}
 				}
-				reservation.closeOnce.Do(func() {
-					close(reservation.done)
-				})
+			}
+			if !busy {
+				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir}
+				storeReservations[mapKey] = reservation
 				storeReserveMu.Unlock()
-			}, dir, nil
+				return reservation, func() {
+					storeReserveMu.Lock()
+					if storeReservations[mapKey] == reservation {
+						delete(storeReservations, mapKey)
+					}
+					reservation.closeOnce.Do(func() {
+						close(reservation.done)
+					})
+					storeReserveMu.Unlock()
+				}, mapKey, nil
+			}
 		}
 		storeReserveMu.Unlock()
 		wait := time.Until(deadline)

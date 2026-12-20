@@ -3067,9 +3067,15 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	// via Evolve (which returns undecodableEvent on any unpack failure) before
 	// clearing SQLite or marking a rebuild complete.
 	if s.es != nil && info.State.Msgs > 0 {
-		if _, err := s.es.Evolve(ctx, decodeCheckEvolver{}, rita.WithFilters("item")); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
+		evolveCtx := ctx
+		var cancelEvolve context.CancelFunc
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			evolveCtx, cancelEvolve = context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+			defer cancelEvolve()
+		}
+		if _, err := s.es.Evolve(evolveCtx, decodeCheckEvolver{}, rita.WithFilters("item")); err != nil {
+			if evolveCtx.Err() != nil {
+				return evolveCtx.Err()
 			}
 			return fmt.Errorf("cannot replay %q: %w: %w", s.streamName, errStreamHistoryIncomplete, err)
 		}
