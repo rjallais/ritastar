@@ -3197,14 +3197,43 @@ func (s *Service) saveStreamCreatedNS(ctx context.Context, createdNS int64) erro
 				return err
 			}
 		}
+		var hasPrev bool
+		var prevCreatedNS int64
+		prevStmt := tx.Prep(`SELECT created_ns FROM projection_stream_identity WHERE reactor_name = ?`)
+		defer func() { _ = prevStmt.Finalize() }()
+		prevStmt.BindText(1, ReactorName)
+		if row, stepErr := prevStmt.Step(); stepErr != nil {
+			return stepErr
+		} else if row {
+			hasPrev = true
+			prevCreatedNS = prevStmt.ColumnInt64(0)
+		}
 		stmt := tx.Prep(`INSERT INTO projection_stream_identity (reactor_name, created_ns, identity_version) VALUES (?, ?, ?)
 			ON CONFLICT(reactor_name) DO UPDATE SET created_ns = excluded.created_ns, identity_version = excluded.identity_version`)
 		defer stmt.Reset()
 		stmt.BindText(1, ReactorName)
 		stmt.BindInt64(2, createdNS)
 		stmt.BindInt64(3, streamIdentityVersion)
-		_, err := stmt.Step()
-		return err
+		if _, err := stmt.Step(); err != nil {
+			return err
+		}
+		// When a verified source replacement changes created_ns, clear the
+		// predecessor stream's used-ID reservations atomically in the same
+		// transaction while preserving reservations across same-source replay.
+		if hasPrev && prevCreatedNS != createdNS {
+			tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_used_item_ids'`)
+			defer func() { _ = tblStmt.Finalize() }()
+			if hasTable, stepErr := tblStmt.Step(); stepErr != nil {
+				return stepErr
+			} else if hasTable {
+				delStmt := tx.Prep(`DELETE FROM projection_used_item_ids`)
+				defer func() { _ = delStmt.Finalize() }()
+				if _, err := delStmt.Step(); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	})
 	if err == nil {
 		s.bindMu.Lock()
