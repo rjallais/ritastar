@@ -178,8 +178,8 @@ github.com/natefinch/atomic v1.0.1 h1:ZPYKxkqQOx3KZ+RsbnP/YsgvxWQPGxjC0oBt2AhwV0
 github.com/natefinch/atomic v1.0.1/go.mod h1:N/D/ELrljoqDyT3rZrsUmtsuzvHkeB/wWjHV22AZRbM=
 github.com/nats-io/jwt/v2 v2.8.3 h1:pqImTmlqH2zPHKNdRXO0YRyWif2diGRlrtLFJ2RxM2I=
 github.com/nats-io/jwt/v2 v2.8.3/go.mod h1:OOY2rP/UU8tcfoqhbHmBKcNdpFMKvmxIkmFFa16M4wI=
-github.com/nats-io/nats-server/v2 v2.15.3 h1:IgHIKL4DYN9mEfwtPcdM39muvXG8v9FBADQn0f4Whs0=
-github.com/nats-io/nats-server/v2 v2.15.3/go.mod h1:6Xv7yIatdWlcqIzqFkW1uC78c5o8vG3dBrhazEF8WDA=
+github.com/nats-io/nats-server/v2 v2.15.4-RC.2 h1:7bGZ0B0423tWDTnW/ZZ/VJ7NzJg9qFIF2IdBBShSmVc=
+github.com/nats-io/nats-server/v2 v2.15.4-RC.2/go.mod h1:6Xv7yIatdWlcqIzqFkW1uC78c5o8vG3dBrhazEF8WDA=
 github.com/nats-io/nats.go v1.55.0 h1:Ng8QKHdvdHIWoaiq0+d/aH1BWkxvcJxWJ0Y/9BPKx3M=
 github.com/nats-io/nats.go v1.55.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.4.17 h1:JAJrlDhOyQqOt0a1eg4cbIZ1Kc7+vmkCigAltpwQpVA=
@@ -239,8 +239,8 @@ github.com/synadia-io/orbit.go/jetstreamext v0.3.2 h1:SF7G3PLXoW32CaClWJRhswwrLi
 github.com/synadia-io/orbit.go/jetstreamext v0.3.2/go.mod h1:PeBHdNytAj9cRuifmc9Ag+Y7gSK5R1kQYkvo0HBWCNA=
 github.com/synadia-io/orbit.go/natsext v0.1.3 h1:wOPYq/ntGXP/qxV4AyTd1ZS01KEM6ArSq0oDLBQUlFE=
 github.com/synadia-io/orbit.go/natsext v0.1.3/go.mod h1:9yMOycaywm4UF8gr5Rolx/+pjL1c8VXRgKAHW8/mVa8=
-github.com/synadia-labs/rita v0.0.0-20260824174240-05ffa420324f h1:MdL7K97pgsmtev9gX3/wAEnSy2p387H64IgdfN06v3o=
-github.com/synadia-labs/rita v0.0.0-20260824174240-05ffa420324f/go.mod h1:eEgbZDL2RG7Js2/wlxcvocTNHigbFwScV+IQuzwwYZU=
+github.com/synadia-labs/rita v0.0.0-20261215012002-6fe361dd1df4 h1:9ibayV4S9UdZpjT6eh9HTBUvm5yk9If38gJlrizG+Ts=
+github.com/synadia-labs/rita v0.0.0-20261215012002-6fe361dd1df4/go.mod h1:eEgbZDL2RG7Js2/wlxcvocTNHigbFwScV+IQuzwwYZU=
 github.com/tdewolff/minify/v2 v2.24.25 h1:KY1wnYYqW3xzeV8gWXgofpNGrdhivhZW3Pg7HNp/5PY=
 github.com/tdewolff/minify/v2 v2.24.25/go.mod h1:BYEE+vQMcMc8XacA2rmMUgw+WeN4K0XYZqYFECz4seg=
 github.com/tdewolff/parse/v2 v2.8.20 h1:eU+UStwuoeHnXdaSBIoEfNnj33URx24gJDdNViHHYwM=

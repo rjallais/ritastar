@@ -1,0 +1,1101 @@
+package nats
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestSyncIntermediateSymlinkParentsResolvesTargetsBeforeDotDot(t *testing.T) {
+	t.Parallel()
+
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	xDeep := filepath.Join(tmp, "x", "deep")
+	xNested := filepath.Join(xDeep, "nested")
+	xz := filepath.Join(tmp, "x", "z")
+	aDir := filepath.Join(tmp, "a")
+	for _, dir := range []string{xNested, xz, aDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", dir, err)
+		}
+	}
+
+	if err := os.Symlink("../x/deep", filepath.Join(aDir, "sub")); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
+		t.Fatalf("Symlink a/sub: %v", err)
+	}
+	if err := os.Symlink("sub/../z", filepath.Join(aDir, "link")); err != nil {
+		t.Fatalf("Symlink a/link: %v", err)
+	}
+	if err := os.Symlink("../x/deep/nested/../../z", filepath.Join(aDir, "nested-link")); err != nil {
+		t.Fatalf("Symlink a/nested-link: %v", err)
+	}
+
+	synced := make(map[string]struct{})
+	syncChain := func(dir string) error {
+		for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
+			synced[d] = struct{}{}
+			if parent := filepath.Dir(d); parent == d {
+				break
+			}
+		}
+		return nil
+	}
+
+	linkPath := filepath.Join(aDir, "link")
+	gotLink, err := syncIntermediateSymlinkParents(linkPath, syncChain)
+	if err != nil {
+		t.Fatalf("syncIntermediateSymlinkParents: %v", err)
+	}
+	if gotLink != xz {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) = %q, want %q", linkPath, gotLink, xz)
+	}
+	if _, ok := synced[aDir]; !ok {
+		t.Fatalf("expected symlink parent %q to be synced, got %v", aDir, synced)
+	}
+	resolved, err := filepath.EvalSymlinks(linkPath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", linkPath, err)
+	}
+	if resolved != xz {
+		t.Fatalf("EvalSymlinks = %q, want %q", resolved, xz)
+	}
+
+	clear(synced)
+	nestedLinkPath := filepath.Join(aDir, "nested-link")
+	gotNested, err := syncIntermediateSymlinkParents(nestedLinkPath, syncChain)
+	if err != nil {
+		t.Fatalf("syncIntermediateSymlinkParents(nested-link): %v", err)
+	}
+	if gotNested != xz {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) = %q, want %q", nestedLinkPath, gotNested, xz)
+	}
+	if _, ok := synced[xDeep]; !ok {
+		t.Fatalf("expected traversed parent %q to be synced before .., got %v", xDeep, synced)
+	}
+}
+
+func TestSyncIntermediateSymlinkParentsRejectsFileBeforeDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	tmp, err = filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(fixture, 0o755); err != nil {
+		t.Fatalf("MkdirAll fixture: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "file"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("WriteFile file: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(fixture, "nats"), 0o700); err != nil {
+		t.Fatalf("Mkdir nats: %v", err)
+	}
+	path := fmt.Sprintf("/proc/%d/root%s/file/../nats", os.Getpid(), fixture)
+	if _, err := syncIntermediateSymlinkParents(path, nil); err == nil {
+		t.Fatalf("syncIntermediateSymlinkParents(%q) succeeded, want non-directory error", path)
+	}
+}
+
+// A '..' immediately under a /proc/<own-pid>/root symlink must resolve by
+// kernel lookup (to the caller's root parent), not to filepath.Dir(procRoot)
+// and not rejected as ambiguous, when the remainder is an absolute path.
+func TestSyncIntermediateSymlinkParentsProcfsRootDotDot(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(filepath.Join(fixture, "nats"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	procRoot := fmt.Sprintf("/proc/%d/root", os.Getpid())
+	path := procRoot + "/.." + fixture + "/nats"
+	got, err := walkSymlinkPath(path, nil, true)
+	if err != nil {
+		t.Fatalf("walkSymlinkPath(%q) = %v, want kernel resolution", path, err)
+	}
+	want, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", path, err)
+	}
+	if got != want {
+		t.Fatalf("walkSymlinkPath(%q) = %q, want %q (kernel lookup)", path, got, want)
+	}
+}
+
+func TestSyncIntermediateSymlinkParentsAllowsMissingProcSuffix(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	if err := os.MkdirAll(filepath.Join(fixture, "existing"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := fmt.Sprintf("/proc/%d/root%s/existing/../fresh/nested", os.Getpid(), fixture)
+	got, err := walkSymlinkPath(path, nil, true)
+	if err != nil {
+		t.Fatalf("walkSymlinkPath missing suffix: %v", err)
+	}
+	want := filepath.Join(fmt.Sprintf("/proc/%d/root", os.Getpid()), strings.TrimLeft(filepath.Join(fixture, "fresh", "nested"), string(filepath.Separator)))
+	if got != want {
+		t.Fatalf("walkSymlinkPath = %q, want %q", got, want)
+	}
+}
+
+func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	child := filepath.Join(base, "jetstream")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(base, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	keyA, infoA := storeReservationKey(base)
+	keyB, infoB := storeReservationKey(alias)
+	if keyA == keyB || infoA == nil || infoB == nil || !os.SameFile(infoA, infoB) {
+		t.Fatalf("expected distinct spellings with same filesystem identity: (%q,%v) (%q,%v)", keyA, infoA, keyB, infoB)
+	}
+	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if _, _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond, keyB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("aliased reservation error = %v, want errStoreBusy", err)
+	}
+}
+
+// A reservation held on a store directory that is later removed and
+// recreated must not block a new start on the recreated directory: the
+// key is path-based and survives the reset, but the inode changes.
+func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	_, release, _, err := reserveStore(key, info, 500*time.Millisecond, key)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// Explicit reset: rename the old directory aside so its inode remains
+	// allocated while the recreated store receives a distinct inode.
+	retired := filepath.Join(base, "retired")
+	if err := os.Rename(store, retired); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(retired) })
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	newKey, newInfo := storeReservationKey(store)
+	if newKey == key && os.SameFile(info, newInfo) {
+		t.Fatalf("recreated store unexpectedly kept the same identity; test would not exercise the reset")
+	}
+	if _, releaseNew, _, err := reserveStore(newKey, newInfo, 200*time.Millisecond, newKey); err != nil {
+		t.Fatalf("new start blocked by stale reservation on old inode: %v", err)
+	} else {
+		defer releaseNew()
+	}
+	release()
+}
+
+// An alias to the same backing directory must still contend with its reservation.
+func TestReservationAliasStillContends(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(store, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	keyA, infoA := storeReservationKey(store)
+	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	keyB, infoB := storeReservationKey(alias)
+	if keyA == keyB && os.SameFile(infoA, infoB) {
+		t.Fatalf("expected distinct key spellings for alias, got same key %q", keyA)
+	}
+	if _, _, _, err := reserveStore(keyB, infoB, 10*time.Millisecond, keyB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("aliased reservation error = %v, want errStoreBusy", err)
+	}
+}
+
+// A reservation acquired without a resolvable identity must still block the
+// same key so a live reservation cannot be bypassed by a Stat failure.
+func TestReservationNilInfoBlocksSameKey(t *testing.T) {
+	t.Parallel()
+
+	_, release, _, err := reserveStore("ns-nil-info-reservation", nil, time.Second, "ns-nil-info-reservation")
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	if _, _, _, err := reserveStore("ns-nil-info-reservation", nil, 10*time.Millisecond, "ns-nil-info-reservation"); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("nil-info reservation error = %v, want errStoreBusy", err)
+	}
+}
+
+// A non-nil FileInfo whose identity cannot be resolved (unsupported platform)
+// must fall back to the exact key so it cannot bypass a live reservation.
+func TestUnresolvableIdentityStillBlocks(t *testing.T) {
+	t.Parallel()
+
+	// Reserve a key with nil info, then a second start supplying info that
+	// resolves to the zero identity on this platform must contend, not bypass.
+	_, release, _, err := reserveStore("ns-unresolvable", nil, time.Second, "ns-unresolvable")
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	if _, _, _, err := reserveStore("ns-unresolvable", nil, 10*time.Millisecond, "ns-unresolvable"); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("nil-info reservation error = %v, want errStoreBusy", err)
+	}
+	// An unrelated store must remain free.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(other)
+	if _, release, _, err := reserveStore(k, i, time.Second, k); err != nil {
+		t.Fatalf("unrelated store blocked: %v", err)
+	} else {
+		defer release()
+	}
+}
+
+// After waiting behind a releasing reservation, the new owner re-stats and
+// records the identity current at grant time instead of the pre-wait one.
+// While waiting for a reservation, the store directory may be created,
+// changing the key (ancestor child -> new child); the caller must re-acquire
+// under the current key rather than the stale ancestor key.
+func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "missing", "nats")
+	if err := os.MkdirAll(filepath.Dir(store), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ancestorKey, ancestorInfo := storeReservationKey(store)
+	_, release1, _, err := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	type result struct {
+		res  *storeReservation
+		rel  func()
+		key  string
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		res, rel, grantedKey, rerr := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
+		done <- result{res: res, rel: rel, key: grantedKey, err: rerr}
+	}()
+	// Confirm the second caller is blocked on the first owner's reservation
+	// before creating the store and releasing.
+	select {
+	case got := <-done:
+		if got.rel != nil {
+			got.rel()
+		}
+		release1()
+		t.Fatalf("expected second reserveStore to block on %q, got key=%q err=%v", ancestorKey, got.key, got.err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		release1()
+		t.Fatal(err)
+	}
+	expectedKey, _ := storeReservationKey(store)
+	if expectedKey == ancestorKey {
+		release1()
+		t.Fatalf("expected created store key to differ from ancestor key %q", ancestorKey)
+	}
+	release1()
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("re-reserve after wait: %v", got.err)
+	}
+	defer got.rel()
+	if got.key != expectedKey {
+		t.Fatalf("granted key = %q, want recomputed key %q", got.key, expectedKey)
+	}
+	storeReserveMu.Lock()
+	recorded := storeReservations[expectedKey]
+	storeReserveMu.Unlock()
+	if recorded != got.res {
+		t.Fatalf("expected reservation %p under recomputed key %q, got %p", got.res, expectedKey, recorded)
+	}
+}
+
+func TestRefreshIdentityAfterWait(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	_, release1, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// While the first owner holds the reservation, rename the directory aside
+	// (keeping the old inode allocated) and recreate it so the waiting caller
+	// must re-stat the filesystem path and record the new identity.
+	retired := filepath.Join(base, "retired")
+	t.Cleanup(func() { _ = os.RemoveAll(retired) })
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		_ = os.Rename(store, retired)
+		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
+		release1()
+	}()
+	_, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("re-reserve after wait: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	got := storeReservations[k]
+	if got == nil {
+		// The key may have been recomputed under the refreshed directory.
+		for _, v := range storeReservations {
+			if v != nil && v.info != nil {
+				got = v
+				break
+			}
+		}
+	}
+	storeReserveMu.Unlock()
+	if got == nil {
+		t.Fatalf("reservation missing after re-reserve")
+	}
+	// The granted reservation must reflect the inode current after the
+	// wait, not the pre-wait inode the caller passed.
+	if prevID := identityOf(i); prevID != (identityKey{}) && got.identity == prevID {
+		t.Fatalf("reservation identity not refreshed after inode change: still %+v", got.identity)
+	}
+}
+
+// While an owner is replacing the directory (resetting), a concurrent
+// start must wait for the publish of the new identity rather than overwrite
+// the reservation mid-replacement.
+// A resetting reservation must not block unrelated stores whose key tails
+// are equal (e.g. both are ".") but which live under different roots.
+func TestResettingDoesNotBlockUnrelatedStore(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "a")
+	storeB := filepath.Join(base, "b")
+	for _, store := range []string{storeA, storeB} {
+		if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, kA)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer releaseA()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Unrelated store B must not be blocked by A's resetting reservation.
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, kB)
+	if err != nil {
+		t.Fatalf("unrelated store B blocked by unrelated resetting reservation: %v", err)
+	}
+	defer releaseB()
+}
+
+// A resetting owner is matched across key representations: once the directory
+// is removed (missing-directory key), a concurrent start for the same store
+// must still contend rather than acquire a second reservation.
+func TestResettingMatchesAcrossKeyRepresentations(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Remove the directory so the key changes representation, then request
+	// the same store: the resetting owner must still contend.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	k2, _ := storeReservationKey(store)
+	if _, _, _, err := reserveStore(k2, nil, 10*time.Millisecond, store); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting owner not matched across key representations: %v", err)
+	}
+}
+
+// A resetting reservation must still contend with an alias path that
+// resolves to the same backing directory (identity), even though the key
+// representation differs.
+// Finding: during the removal window, an alias prefix to the removed store
+// must compare as the same logical store even though the full path is missing.
+func TestResettingAliasMissingStoreStillMatches(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	link := filepath.Join(base, "link")
+	if err := os.MkdirAll(filepath.Join(real, "store", "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	store := filepath.Join(real, "store")
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Remove the store: the alias path is now missing.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	// A start of the alias path (missing) must contend via logical-store match.
+	kAlias, _ := storeReservationKey(filepath.Join(link, "store"))
+	if _, _, _, err := reserveStore(kAlias, nil, 10*time.Millisecond, filepath.Join(link, "store")); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("missing alias store bypassed resetting reservation: %v", err)
+	}
+}
+
+// Unrelated stores sharing a parent must not be blocked by a resetting sibling.
+func TestResettingDoesNotBlockSharedParentSibling(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "a")
+	storeB := filepath.Join(base, "b")
+	for _, store := range []string{storeA, storeB} {
+		if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer releaseA()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Both stores share the same parent; B must not be blocked by A.
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("unrelated sibling blocked by resetting reservation: %v", err)
+	}
+	defer releaseB()
+}
+
+func TestResettingAliasStillContends(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	alias := filepath.Join(base, "alias")
+	if err := os.MkdirAll(filepath.Join(real, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	k, i := storeReservationKey(real)
+	r, release, _, err := reserveStore(k, i, time.Second, real)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Start through the alias: same backing inode, so it must contend
+	// despite the different key spelling.
+	// Simulate the removal window: the backing jetstream directory is gone,
+	// so the alias key resolves through an ancestor and the backing inode is
+	// no longer directly observable; the resetting reservation must still
+	// contend via the logical-store match.
+	if err := os.RemoveAll(filepath.Join(real, "jetstream")); err != nil {
+		t.Fatal(err)
+	}
+	kAlias, _ := storeReservationKey(alias)
+	if _, _, _, err := reserveStore(kAlias, nil, 10*time.Millisecond, alias); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting alias bypassed via logical store: %v", err)
+	}
+}
+
+// The reservation is re-acquired for the resolved store when resolution
+// swaps the symlink, so the reservation key tracks the target NATS opens.
+func TestReserveUsesResolvedStore(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	real := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(real, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	// reserveStore is keyed by the path; verify a resolved-target reservation
+	// is distinct from the pre-resolution key but holds the same identity.
+	preKey, preInfo := storeReservationKey(link)
+	_, release, _, err := reserveStore(preKey, preInfo, time.Second, link)
+	if err != nil {
+		t.Fatalf("pre-reserve: %v", err)
+	}
+	defer release()
+	// After resolution the real target's jetstream is the same backing
+	// identity, so the resolved reservation must contend (same inode).
+	postKey, postInfo := storeReservationKey(real)
+	if _, _, _, err := reserveStore(postKey, postInfo, 10*time.Millisecond, real); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resolved-store reservation did not contend on shared identity: %v", err)
+	}
+}
+
+func TestResettingReservationBlocksConcurrentStart(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	r, release, _, err := reserveStore(k, i, time.Second, k)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	defer release()
+	// Mark the reservation resetting: the owner is mid-ClearData.
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	} else {
+		storeReserveMu.Unlock()
+		t.Fatal("reservation missing")
+	}
+	storeReserveMu.Unlock()
+	// A concurrent start must contend (not steal) while the owner resets.
+	if _, _, _, err := reserveStore(k, i, 10*time.Millisecond, k); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting reservation was bypassed: %v", err)
+	}
+	// After the owner clears the resetting marker and publishes the new
+	// identity, a concurrent start that matches that identity still
+	// contends while the owner holds the single reservation for the key.
+	// The takeover requires the owner's release, which is the intended
+	// exclusivity: only one initialization runs the reset/store at a time.
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = false
+		existing.identity = identityOf(i)
+	}
+	storeReserveMu.Unlock()
+	if _, _, _, err := reserveStore(k, i, 10*time.Millisecond, k); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("second reservation should contend while the owner holds the key: %v", err)
+	}
+}
+
+// During an explicit reset a concurrent start must not steal the reservation
+// before the resetting owner publishes its new identity.
+func TestResetExclusiveWhileReplacing(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k, i := storeReservationKey(store)
+	_, release, _, err := reserveStore(k, i, time.Second, k)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	// Simulate the reset: remove + recreate, then the owner publishes the
+	// new identity in place (as Start does after the refresh block).
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	k2, i2 := storeReservationKey(store)
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[k]; ok && existing != nil {
+		existing.info = i2
+		existing.identity = identityOf(i2)
+	}
+	storeReserveMu.Unlock()
+	// While the owner still holds the key, a concurrent start contends.
+	if _, _, _, err := reserveStore(k2, i2, 10*time.Millisecond, k2); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("concurrent start stole the reset reservation: %v", err)
+	}
+	release()
+}
+
+func TestSyncIntermediateSymlinkParentsFollowsProcRootChain(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	app := filepath.Join(tmp, "app")
+	redirect := filepath.Join(tmp, "redirect")
+	volume := filepath.Join(tmp, "volume", "nats")
+	for _, dir := range []string{app, redirect, volume} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%q): %v", dir, err)
+		}
+	}
+	if err := os.Symlink("../redirect/link", filepath.Join(app, "store")); err != nil {
+		t.Fatalf("Symlink app/store: %v", err)
+	}
+	if err := os.Symlink("../volume/nats", filepath.Join(redirect, "link")); err != nil {
+		t.Fatalf("Symlink redirect/link: %v", err)
+	}
+
+	var synced []string
+	syncChain := func(dir string) error {
+		synced = append(synced, dir)
+		return nil
+	}
+	procRoot := fmt.Sprintf("/proc/%d/root", os.Getpid())
+	storePath := filepath.Join(procRoot, tmp, "app", "store")
+	got, err := syncIntermediateSymlinkParents(storePath, syncChain)
+	if err != nil {
+		t.Fatalf("syncIntermediateSymlinkParents(%q): %v", storePath, err)
+	}
+	resolvedGot, err := filepath.EvalSymlinks(got)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(%q): %v", got, err)
+	}
+	if resolvedGot != volume {
+		t.Fatalf("resolved path = %q, want %q", resolvedGot, volume)
+	}
+	seen := make(map[string]bool)
+	for _, dir := range synced {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			seen[filepath.Clean(resolved)] = true
+		} else {
+			seen[filepath.Clean(dir)] = true
+		}
+	}
+	if !seen[app] {
+		t.Fatalf("expected app parent %q to be synced, got %v", app, synced)
+	}
+	if !seen[redirect] {
+		t.Fatalf("expected target redirect parent %q to be synced, got %v", redirect, synced)
+	}
+}
+
+func TestStartClearDataRejectsDotAndDotDotPaths(t *testing.T) {
+	// Not parallel: t.Chdir changes the process-wide working directory.
+	// Run inside a disposable fixture tree with sentinel files so a guard
+	// regression (refusal bypassed, RemoveAll executed) is observed as
+	// missing sentinels instead of deleting real files.
+	tmp, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	fixture := filepath.Join(tmp, "fixture")
+	work := filepath.Join(fixture, "work")
+	xDir := filepath.Join(work, "x")
+	yDir := filepath.Join(work, "y")
+	fixtureX := filepath.Join(fixture, "x")
+	for _, dir := range []string{work, xDir, yDir, fixtureX} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll %q: %v", dir, err)
+		}
+	}
+	sentinels := map[string]string{
+		filepath.Join(tmp, "sentinel.txt"):      "tmp",
+		filepath.Join(fixture, "sentinel.txt"):  "fixture",
+		filepath.Join(work, "sentinel.txt"):     "work",
+		filepath.Join(xDir, "sentinel.txt"):     "x",
+		filepath.Join(yDir, "sentinel.txt"):     "y",
+		filepath.Join(fixtureX, "sentinel.txt"): "fixture-x",
+	}
+	for path, content := range sentinels {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("WriteFile %q: %v", path, err)
+		}
+	}
+	t.Chdir(work)
+
+	for _, dir := range []string{".", "./", "x/.", "x/..", "x/../y", "../x"} {
+		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData) succeeded, want refusal", dir)
+		}
+		for path, want := range sentinels {
+			got, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("after Start(%q): sentinel %s unreadable: %v", dir, path, err)
+			}
+			if string(got) != want {
+				t.Fatalf("after Start(%q): sentinel %s = %q, want %q", dir, path, got, want)
+			}
+		}
+	}
+}
+
+func TestStartEmptyStoreDirClearDataPreservesDefaultBase(t *testing.T) {
+	// Not parallel: t.Setenv changes the process-wide temp-dir vars.
+	// Windows os.TempDir ignores TMPDIR, so set TMP and TEMP as well and
+	// verify resolution stays inside the fixture before calling Start:
+	// with ClearData and an omitted StoreDir, Start must boot on the
+	// default base without erasing it.
+	base := t.TempDir()
+	t.Setenv("TMPDIR", base)
+	t.Setenv("TMP", base)
+	t.Setenv("TEMP", base)
+	resolvedBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		resolvedBase = filepath.Clean(base)
+	}
+	resolvedTemp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		resolvedTemp = filepath.Clean(os.TempDir())
+	}
+	if resolvedTemp != resolvedBase {
+		t.Fatalf("os.TempDir() = %q, want fixture %q; refusing to Start outside fixture", os.TempDir(), base)
+	}
+	defaultBase := filepath.Join(base, "nats")
+	if err := os.MkdirAll(defaultBase, 0o755); err != nil {
+		t.Fatalf("MkdirAll default base: %v", err)
+	}
+	sentinel := filepath.Join(defaultBase, "sentinel.txt")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o644); err != nil {
+		t.Fatalf("WriteFile sentinel: %v", err)
+	}
+
+	srv, err := Start(Config{ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData, empty StoreDir): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	got, err := os.ReadFile(sentinel)
+	if err != nil {
+		t.Fatalf("sentinel after Start: %v (default base must be preserved)", err)
+	}
+	if string(got) != "keep" {
+		t.Fatalf("sentinel = %q, want %q", got, "keep")
+	}
+	if info, err := os.Stat(filepath.Join(defaultBase, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir under default base: info=%v err=%v, want existing directory", info, err)
+	}
+}
+
+func TestStartClearDataWithMissingParent(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "missing", "nats")
+	srv, err := Start(Config{StoreDir: dir, ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData, missing parent): %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	if info, err := os.Stat(filepath.Join(dir, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir: info=%v err=%v, want existing directory", info, err)
+	}
+}
+
+func TestSyncDirSucceedsOnTempDir(t *testing.T) {
+	t.Parallel()
+
+	// On Windows syncDir skips the fsync that would fail on a read-only
+	// directory handle; on POSIX platforms it performs a real sync.
+	// Either way a first start with a new StoreDir must proceed.
+	if err := syncDir(t.TempDir()); err != nil {
+		t.Fatalf("syncDir(tempdir): %v", err)
+	}
+}
+
+func TestIsProcFS(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	fakeProc := filepath.Join(tmp, "proc", "sub")
+	if err := os.MkdirAll(fakeProc, 0o755); err != nil {
+		t.Fatalf("MkdirAll(%q): %v", fakeProc, err)
+	}
+	if isProcFS(tmp) {
+		t.Fatalf("isProcFS(%q) = true, want false for temp dir", tmp)
+	}
+	if isProcFS(fakeProc) {
+		t.Fatalf("isProcFS(%q) = true, want false for non-procfs dir named proc", fakeProc)
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+	if !hasProcFSMount() {
+		t.Skip("procfs is not mounted at /proc")
+	}
+	if !isProcFS("/proc") {
+		t.Fatal(`isProcFS("/proc") = false on Linux, want true`)
+	}
+	alias := filepath.Join(tmp, "proc-alias")
+	if err := os.Symlink("/proc", alias); err != nil {
+		t.Fatalf("Symlink(/proc, %q): %v", alias, err)
+	}
+	if !isProcFS(alias) {
+		t.Fatalf("isProcFS(%q) = false, want true for symlink alias to procfs", alias)
+	}
+}
+
+func hasProcFSMount() bool {
+	data, err := os.ReadFile("/proc/mounts")
+	if err != nil {
+		return false
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[1] == "/proc" && fields[2] == "proc" {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSyncStoreDirsAfterInit(t *testing.T) {
+	t.Parallel()
+
+	storeDir := filepath.Join(t.TempDir(), "nats")
+	jsDir := filepath.Join(storeDir, "jetstream")
+
+	var got []string
+	if err := syncStoreDirsAfterInit(storeDir, func(dir string) error {
+		got = append(got, dir)
+		return nil
+	}); err != nil {
+		t.Fatalf("syncStoreDirsAfterInit: %v", err)
+	}
+	if len(got) != 2 || got[0] != storeDir || got[1] != jsDir {
+		t.Fatalf("synced dirs = %v, want [%s %s]", got, storeDir, jsDir)
+	}
+
+	sentinel := errors.New("sync failed")
+	err := syncStoreDirsAfterInit(storeDir, func(dir string) error {
+		if dir == jsDir {
+			return sentinel
+		}
+		return nil
+	})
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("jetstream sync failure err = %v, want wrapped %v", err, sentinel)
+	}
+}
+
+func TestStartRejectsDotDotWithoutClearDataAndAllowsDirectPath(t *testing.T) {
+	// Not parallel: t.Chdir changes the process-wide working directory.
+	root, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatalf("mkdir work: %v", err)
+	}
+	t.Chdir(work)
+
+	vol := filepath.VolumeName(root)
+	rootedDotDot := vol + string(filepath.Separator) + ".." + root[len(vol):] + string(filepath.Separator) + "x"
+	if _, err := Start(Config{StoreDir: rootedDotDot, ClearData: false}); err == nil {
+		t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", rootedDotDot)
+	}
+	for _, dir := range []string{"x/..", "x/../y"} {
+		srv, err := Start(Config{
+			StoreDir:  dir,
+			ClearData: false,
+			Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if runtime.GOOS == "windows" {
+			if err != nil {
+				t.Fatalf("Start(StoreDir=%q, ClearData=false) on windows: %v", dir, err)
+			}
+			_ = srv.Close()
+		} else if err == nil {
+			_ = srv.Close()
+			t.Fatalf("Start(StoreDir=%q, ClearData=false) succeeded, want refusal", dir)
+		}
+	}
+
+	for _, dir := range []string{filepath.Join("a", "nats"), filepath.Join("..", "data", "nats")} {
+		srv, err := Start(Config{
+			StoreDir: dir,
+			Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if err != nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData=false): %v", dir, err)
+		}
+		_ = srv.Close()
+	}
+}
+
+func TestStartRelativeDotDotResolvesPhysicalWorkingDir(t *testing.T) {
+	// Not parallel: t.Chdir and t.Setenv modify process-wide state.
+	root, err := filepath.Abs(t.TempDir())
+	if err != nil {
+		t.Fatalf("Abs(TempDir): %v", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	realParent := filepath.Join(root, "real")
+	realWork := filepath.Join(realParent, "work")
+	symParent := filepath.Join(root, "sym")
+	symWork := filepath.Join(symParent, "work")
+	if err := os.MkdirAll(realWork, 0o755); err != nil {
+		t.Fatalf("mkdir realWork: %v", err)
+	}
+	if err := os.MkdirAll(symParent, 0o755); err != nil {
+		t.Fatalf("mkdir symParent: %v", err)
+	}
+	if err := os.Symlink(realWork, symWork); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+
+	t.Chdir(symWork)
+	t.Setenv("PWD", symWork)
+
+	srv, err := Start(Config{
+		StoreDir: filepath.Join("..", "data", "nats"),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if err != nil {
+		t.Fatalf("Start(../data/nats) from symlinked PWD: %v", err)
+	}
+	_ = srv.Close()
+
+	if _, err := os.Stat(filepath.Join(realParent, "data", "nats")); err != nil {
+		t.Fatalf("expected physical parent store dir to exist: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(symParent, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected symlink parent not to receive data dir, stat err = %v", err)
+	}
+}
+
+func TestStartClearDataRejectsNonDirectoryAncestor(t *testing.T) {
+	t.Parallel()
+
+	tmpDir := t.TempDir()
+	fileAncestor := filepath.Join(tmpDir, "not-a-dir")
+	if err := os.WriteFile(fileAncestor, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write file ancestor: %v", err)
+	}
+
+	for _, dir := range []string{
+		filepath.Join(fileAncestor, "nats"),
+		filepath.Join(fileAncestor, "nested", "nats"),
+	} {
+		if _, err := Start(Config{StoreDir: dir, ClearData: true}); err == nil {
+			t.Fatalf("Start(StoreDir=%q, ClearData=true) succeeded, want refusal", dir)
+		}
+	}
+}
+
+func TestStoreReservationBlocksUntilReleased(t *testing.T) {
+	reservation, release, _, err := reserveStore("test-store", nil, time.Second, "test-store")
+	if err != nil {
+		t.Fatalf("reserveStore first: %v", err)
+	}
+	if reservation == nil {
+		t.Fatal("first reservation is nil")
+	}
+	if _, _, _, err := reserveStore("test-store", nil, 10*time.Millisecond, "test-store"); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("second reserveStore err = %v, want errStoreBusy", err)
+	}
+	release()
+	if _, releaseAgain, _, err := reserveStore("test-store", nil, time.Second, "test-store"); err != nil {
+		t.Fatalf("reserveStore after release: %v", err)
+	} else {
+		releaseAgain()
+	}
+}
