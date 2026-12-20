@@ -541,14 +541,11 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			// backing directory (e.g. an alias), the backing identity blocks
 			// immediately.
 			for _, candidate := range storeReservations {
-				if !candidate.resetting {
-					continue
-				}
-				if sameBackingIdentity(info, candidate.info, tail, candidate.tail) {
+				if candidate.resetting && sameBackingIdentity(info, candidate.info, tail, candidate.tail) {
 					current, busy = candidate, true
 					break
 				}
-				if sameStoreDir(candidate.storeDir, storeDir) {
+				if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
 					current, busy = candidate, true
 					break
 				}
@@ -574,10 +571,11 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				}
 				if !busy {
 					for _, candidate := range storeReservations {
-						if !candidate.resetting {
-							continue
+						if candidate.resetting && sameBackingIdentity(fresh, candidate.info, tail, candidate.tail) {
+							current, busy = candidate, true
+							break
 						}
-						if sameBackingIdentity(fresh, candidate.info, tail, candidate.tail) || sameStoreDir(candidate.storeDir, storeDir) {
+						if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
 							current, busy = candidate, true
 							break
 						}
@@ -979,37 +977,68 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if reservation != nil {
 			newKey, newInfo := storeReservationKey(storeDir)
 			if newInfo != nil {
+				var moveErr error
 				storeReserveMu.Lock()
 				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 					if newKey != reservationKey {
-						delete(storeReservations, reservationKey)
-						reservationKey = newKey
-						storeReservations[reservationKey] = existing
-						existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
-						movedKey := reservationKey
-						prevRelease := releaseStore
-						releaseStore = func() {
-							storeReserveMu.Lock()
-							if storeReservations[movedKey] == existing {
-								delete(storeReservations, movedKey)
+						targetKey := newKey
+						// Re-stat under the mutex so the identity check cannot
+						// use a stale snapshot if the destination changed.
+						freshInfo, statErr := os.Stat(filepath.Join(storeDir, "jetstream"))
+						if statErr != nil {
+							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), statErr)
+						} else {
+							newInfo = freshInfo
+							newID := identityOf(newInfo)
+							if other, occupied := storeReservations[targetKey]; occupied && other != existing {
+								if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								} else {
+									// Keep the displaced live reservation discoverable
+									// under its original key by storing this reservation
+									// under a distinct identity-qualified map key.
+									targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
+									if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									}
+								}
 							}
-							existing.closeOnce.Do(func() {
-								close(existing.done)
-							})
-							storeReserveMu.Unlock()
-							if prevRelease != nil {
-								prevRelease()
+						}
+						if moveErr == nil {
+							delete(storeReservations, reservationKey)
+							reservationKey = targetKey
+							storeReservations[reservationKey] = existing
+							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
+							movedKey := reservationKey
+							prevRelease := releaseStore
+							releaseStore = func() {
+								storeReserveMu.Lock()
+								if storeReservations[movedKey] == existing {
+									delete(storeReservations, movedKey)
+								}
+								existing.closeOnce.Do(func() {
+									close(existing.done)
+								})
+								storeReserveMu.Unlock()
+								if prevRelease != nil {
+									prevRelease()
+								}
 							}
 						}
 					}
-					existing.info = newInfo
-					existing.identity = identityOf(newInfo)
-					existing.storeDir = storeDir
-					if cfg.ClearData && explicitStoreDir {
-						existing.resetting = false
+					if moveErr == nil {
+						existing.info = newInfo
+						existing.identity = identityOf(newInfo)
+						existing.storeDir = storeDir
+						if cfg.ClearData && explicitStoreDir {
+							existing.resetting = false
+						}
 					}
 				}
 				storeReserveMu.Unlock()
+				if moveErr != nil {
+					return nil, moveErr
+				}
 			}
 		}
 	}

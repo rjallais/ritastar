@@ -2137,7 +2137,7 @@ func (s *Service) projectEvent(ctx context.Context, e *rita.Event) error {
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, rita.ErrUnprocessable) {
+		if errors.Is(err, rita.ErrUnprocessable) || errors.Is(err, ErrItemNotFound) {
 			s.projectorFailed.Store(true)
 		}
 		return err
@@ -3034,6 +3034,10 @@ func (s *Service) verifyStartupHistory(ctx context.Context, forceReplay bool) er
 	return nil
 }
 
+type decodeCheckEvolver struct{}
+
+func (decodeCheckEvolver) Evolve(context.Context, *rita.Event) error { return nil }
+
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {
 		return errStreamIdentityUnconfigured
@@ -3057,6 +3061,18 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	}
 	if !(info.State.Msgs == 0 && info.State.LastSeq == 0) && (info.State.FirstSeq != 1 || info.State.Msgs != info.State.LastSeq) {
 		return fmt.Errorf("cannot replay %q: %w (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, errStreamHistoryIncomplete, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
+	}
+	// Rita's Reactor terminates undecodable records before calling the handler,
+	// so a later valid event can still advance the checkpoint to target. Verify
+	// via Evolve (which returns undecodableEvent on any unpack failure) before
+	// clearing SQLite or marking a rebuild complete.
+	if s.es != nil && info.State.Msgs > 0 {
+		if _, err := s.es.Evolve(ctx, decodeCheckEvolver{}, rita.WithFilters("item")); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("cannot replay %q: %w: %w", s.streamName, errStreamHistoryIncomplete, err)
+		}
 	}
 	return nil
 }
