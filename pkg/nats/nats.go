@@ -1147,8 +1147,37 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				}()
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
 			}
-			initNS.Shutdown()
-			initNS.WaitForShutdown()
+			shutdownDone := make(chan struct{})
+			go func() {
+				defer close(shutdownDone)
+				initNS.Shutdown()
+				initNS.WaitForShutdown()
+			}()
+			shutdownTimedOut := false
+			if rem := time.Until(deadline); rem > 0 {
+				shutdownTimer := time.NewTimer(rem)
+				select {
+				case <-shutdownDone:
+					if !shutdownTimer.Stop() {
+						<-shutdownTimer.C
+					}
+				case <-shutdownTimer.C:
+					shutdownTimedOut = true
+				}
+			} else {
+				shutdownTimedOut = true
+			}
+			if shutdownTimedOut {
+				released = true // transfer reservation ownership to cleanup
+				release := releaseStore
+				go func() {
+					<-shutdownDone
+					if release != nil {
+						release()
+					}
+				}()
+				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
+			}
 			if !ready {
 				return nil, fmt.Errorf("embedded NATS init server did not become ready within %s", timeout)
 			}
