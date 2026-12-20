@@ -1,0 +1,61 @@
+#:schema https://json.schemastore.org/any.json
+
+# Air live-reload configuration for ritastar.
+# Static files (.css/.js/.svg) trigger /reload directly without restarting the
+# Go server; .templ files run `templ generate` which writes *_templ.go and
+# triggers the Go build automatically.
+root = "."
+tmp_dir = "tmp"
+env_files = [".env"]
+
+[build]
+pre_cmd = ["go tool templ generate -path internal/features"]
+cmd = "go build -tags dev -o ./tmp/ritastar ./cmd/www"
+entrypoint = ["./tmp/ritastar"]
+include_ext = ["go"]
+exclude_dir = ["tmp", "bin", ".bin", "data", ".git", "internal/static/files"]
+exclude_regex = ["_test\\.go"]
+exclude_unchanged = true
+delay = 150
+stop_on_error = true
+send_interrupt = true
+kill_delay = 500000000 # 500ms so NATS JetStream, Rita reactors & SQLite flush cleanly
+
+[[build.rules]]
+name = "templ"
+cmd = "go tool templ generate -path internal/features"
+include_dir = ["internal/features"]
+include_ext = ["templ"]
+delay = 150
+
+[[build.rules]]
+name = "static"
+cmd = "sh -c 'curl -fsS -X POST \"http://${RITA_HOST:-127.0.0.1}:${RITA_PORT:-8080}/reload\" >/dev/null 2>&1 || true'"
+include_dir = ["internal/static/files"]
+include_ext = ["css", "js", "svg", "ico", "woff2"]
+delay = 100
+
+[log]
+time = false
+main_only = false
+
+[color]
+main = "magenta"
+watcher = "cyan"
+build = "yellow"
+runner = "green"
+
+[misc]
+clean_on_exit = true
+
+[screen]
+clear_on_rebuild = false
+keep_scroll = true
+
+# Optional: ritastar already exposes /reload + /hotreload SSE on the main app
+# port. Keep proxy disabled unless you prefer Air's proxy wrapper instead.
+[proxy]
+enabled = false
+proxy_port = 8090
+app_port = 8080
+app_start_timeout = 5000

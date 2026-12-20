@@ -1,0 +1,28 @@
+# Version control & editor state
+.git/
+.gitignore
+.idea/
+.entire/
+.DS_Store
+
+# Build & local runtime outputs
+.bin/
+bin/
+tmp/
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.log
+*.exe
+ritastar
+
+# Local env & agent tooling
+.env
+.env.*
+mise.local.toml
+mise.*.local.toml
+.mise.local.toml
+.mise.*.local.toml
+skills/
