@@ -503,7 +503,17 @@ func (s *Service) Replay(ctx context.Context) error {
 			if verifyErr := s.verifyReplayCompletionSource(ctx); errors.Is(verifyErr, errStreamHistoryIncomplete) {
 				return verifyErr
 			}
-			if a2, b2, r2, g2 := cleanupPendingState(); a2 && b2 && !r2 && g2 == gen {
+			consumerMissing := false
+			if s.reactor != nil {
+				info, infoErr := s.reactor.Info(ctx)
+				consumerMissing = errors.Is(infoErr, rita.ErrReactorNotFound) || errors.Is(infoErr, jetstream.ErrConsumerNotFound)
+				if info != nil && info.Created.UnixNano() != s.consumerCreatedNS.Load() {
+					consumerMissing = true
+				}
+			}
+			if consumerMissing {
+				replacedCleanup = true
+			} else if a2, b2, r2, g2 := cleanupPendingState(); a2 && b2 && !r2 && g2 == gen {
 				return ErrReplayPending
 			}
 		} else {
@@ -2960,7 +2970,7 @@ func (s *Service) liveRowsRecoverableAt(ctx context.Context, checkpoint uint64) 
 		evolveCtx, cancelEvolve = context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
 		defer cancelEvolve()
 	}
-	if _, err := s.es.Evolve(evolveCtx, all, rita.WithFilters("item")); err != nil {
+	if _, err := s.es.Evolve(evolveCtx, all, rita.WithFilters("item"), rita.WithStopSequence(checkpoint)); err != nil {
 		return false, fmt.Errorf("verify command history: %w", err)
 	}
 	liveIDs := make(map[string]struct{}, len(items))

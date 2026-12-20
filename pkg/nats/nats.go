@@ -934,6 +934,27 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					} else {
 						reservation, releaseStore, reservationKey = reservation2, release2, grantedKey
 					}
+					// Re-run durability sync checks with a fresh cache under
+					// the resolved reservation in case a concurrent reset
+					// recreated directories while we waited to transfer.
+					clear(synced)
+					if err := syncChain(resolvedDir); err != nil {
+						return nil, err
+					}
+					jetstreamDir := filepath.Join(resolvedDir, "jetstream")
+					if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
+						return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
+					}
+					if err := syncDir(resolvedDir); err != nil {
+						return nil, err
+					}
+					resolvedJetstreamDir, err := syncIntermediateSymlinkParents(jetstreamDir, syncChain)
+					if err != nil {
+						return nil, err
+					}
+					if err := syncChain(resolvedJetstreamDir); err != nil {
+						return nil, err
+					}
 				} else {
 					// Same key but the symlink target changed: refresh the
 					// backing identity to the resolved inode.
