@@ -645,6 +645,12 @@ templ BoardRegion(board BoardView, seq, gen, src uint64) {
 								data-on:submit__prevent="if (!$_confirmReplay) { $_confirmReplay = true; requestAnimationFrame(() => document.getElementById('replay-confirm')?.focus()); return; } if (!$_replayPending) { $_boardError = ''; @post('/board/replay', {filterSignals: {include: /^$/}, retry: 'never'}) }"
 							>
 								<button
+									type="submit"
+									class="ui-button ui-outlined ui-small"
+									data-attr:style="'display: none'"
+									aria-describedby="replay-native-warning"
+								>Replay Read Model</button>
+								<button
 									id="replay-trigger"
 									type="button"
 									disabled
@@ -671,6 +677,7 @@ templ BoardRegion(board BoardView, seq, gen, src uint64) {
 									data-show="$_confirmReplay && !$_replayPending"
 									data-on:click="$_confirmReplay = false; requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus());"
 								>Cancel</button>
+								<p id="replay-native-warning" class="replay-hint" style="display: none" data-show="false">Rebuilds SQLite projections from JetStream; sessions and users are preserved.</p>
 							</form>
 						}
 					</div>
