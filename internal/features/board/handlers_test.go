@@ -634,10 +634,33 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
-	for _, want := range []string{`type="submit"`, `aria-describedby="replay-native-warning"`, `id="replay-native-warning"`, `id="replay-native-warning" class="replay-hint" data-attr:style="'display: none'"`} {
-		if !strings.Contains(html, want) {
-			t.Errorf("rendered replay form missing %q", want)
+	nativeButtonFound := false
+	for offset := 0; ; {
+		rel := strings.Index(html[offset:], "<button")
+		if rel < 0 {
+			break
 		}
+		start := offset + rel
+		end := strings.Index(html[start:], ">")
+		if end < 0 {
+			t.Fatal("native replay button has no opening-tag end")
+		}
+		tag := html[start : start+end+1]
+		if strings.Contains(tag, `aria-describedby="replay-native-warning"`) {
+			nativeButtonFound = true
+			if !strings.Contains(tag, `type="submit"`) {
+				t.Fatalf("native replay button is not a submit control: %s", tag)
+			}
+			break
+		}
+		offset = start + end + 1
+	}
+	if !nativeButtonFound {
+		t.Fatal(`rendered replay form missing native replay button with aria-describedby="replay-native-warning"`)
+	}
+	const nativeWarning = `id="replay-native-warning" class="replay-hint" data-attr:style="'display: none'"`
+	if !strings.Contains(html, nativeWarning) {
+		t.Errorf("rendered replay form missing native replay warning paragraph %q", nativeWarning)
 	}
 	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
 		start := strings.Index(html, `id="`+formID+`"`)
@@ -946,6 +969,77 @@ func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
 	h.Replay(rec, req)
 	if rec.Code != http.StatusRequestTimeout {
 		t.Fatalf("Replay with canceled context status = %d, want %d", rec.Code, http.StatusRequestTimeout)
+	}
+}
+
+func TestReplayNativeFormPostRedirectsToBoard(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "native-replay.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-native-replay",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-native-replay"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	r := chi.NewRouter()
+	RegisterRoutes(r, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/board/replay", nil)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("native replay POST status = %d, want %d", rec.Code, http.StatusSeeOther)
+	}
+	if got := rec.Header().Get("Location"); got != "/" {
+		t.Fatalf("native replay POST Location = %q, want %q", got, "/")
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("native replay POST returned SSE Content-Type %q", rec.Header().Get("Content-Type"))
 	}
 }
 
