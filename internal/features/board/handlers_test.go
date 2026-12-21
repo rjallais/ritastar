@@ -634,6 +634,14 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
+	props.Board.ReplayFailed = true
+	buf.Reset()
+	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.Index recovery render: %v", err)
+	}
+	if html := buf.String(); !strings.Contains(html, "Replay failed. The board is available again") || strings.Contains(html, `id="replay-form"`) {
+		t.Fatal("replay recovery page must show failure notice without another replay form")
+	}
 	nativeButtonFound := false
 	for offset := 0; ; {
 		rel := strings.Index(html[offset:], "<button")

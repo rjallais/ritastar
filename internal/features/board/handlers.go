@@ -350,7 +350,11 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		w.Header().Set("Retry-After", "2")
-		http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
+		if r.URL.Query().Get("replay") == "failed" {
+			http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+		} else {
+			http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
+		}
 		return
 	}
 	rev := h.service.Broadcaster().Revision()
@@ -375,7 +379,12 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
-		http.Error(w, "failed to load board", http.StatusInternalServerError)
+		if r.URL.Query().Get("replay") == "failed" {
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+		} else {
+			http.Error(w, "failed to load board", http.StatusInternalServerError)
+		}
 		return
 	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
@@ -399,6 +408,7 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		hasAuthSnap:   true,
 		authEnabled:   authEnabled,
 		access:        access,
+		replayFailed:  r.URL.Query().Get("replay") == "failed",
 	})
 }
 
@@ -885,7 +895,11 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.log.ErrorContext(ctx, "replay read model failed", slog.Any("error", err))
-		http.Error(w, "failed to replay read model", http.StatusInternalServerError)
+		if isDatastar {
+			http.Error(w, "failed to replay read model", http.StatusInternalServerError)
+		} else {
+			http.Redirect(w, r, "/?replay=failed", http.StatusSeeOther)
+		}
 		return
 	}
 
@@ -1975,6 +1989,7 @@ type indexRenderOpts struct {
 	titleError      string
 	formClientID    *string
 	formConflict    bool
+	replayFailed    bool
 	renameItemID    string
 	renameTitle     string
 	renameBaseTitle string
@@ -2015,6 +2030,10 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		access = opts.access
 	}
 	view := toBoardView(opts.snap, access)
+	if opts.replayFailed {
+		view.CanReplay = false
+		view.ReplayFailed = true
+	}
 	if opts.hasStreamEpoch {
 		view.StreamEpoch = opts.streamEpoch
 	} else {
@@ -2039,7 +2058,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
-	case opts.rendered != nil:
+	case opts.rendered != nil && !opts.replayFailed:
 		boardHTML = opts.rendered.HTML
 		boardDigest = opts.rendered.Digest
 		boardSeq = opts.rendered.Seq
