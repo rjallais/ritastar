@@ -28,11 +28,17 @@ func (h *ReloadHub) Trigger() {
 	h.changed = make(chan struct{})
 }
 
-// Wait blocks until Trigger is called or ctx is canceled.
-func (h *ReloadHub) Wait(ctx context.Context) error {
+// Subscribe returns the current reload notification channel.
+func (h *ReloadHub) Subscribe() <-chan struct{} {
 	h.mu.Lock()
 	ch := h.changed
 	h.mu.Unlock()
+	return ch
+}
+
+// Wait blocks until Trigger is called or ctx is canceled.
+func (h *ReloadHub) Wait(ctx context.Context) error {
+	ch := h.Subscribe()
 
 	select {
 	case <-ctx.Done():
