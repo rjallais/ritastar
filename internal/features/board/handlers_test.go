@@ -634,30 +634,31 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
+	nativeHTML := html
 	props.Board.ReplayFailed = true
 	buf.Reset()
 	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
 		t.Fatalf("pages.Index recovery render: %v", err)
 	}
-	if html := buf.String(); !strings.Contains(html, "Replay failed. The board is available again") || strings.Contains(html, `id="replay-form"`) {
+	if recoveryHTML := buf.String(); !strings.Contains(recoveryHTML, "Replay failed. The board is available again") || strings.Contains(recoveryHTML, `id="replay-form"`) {
 		t.Fatal("replay recovery page must show failure notice without another replay form")
 	}
 	nativeButtonFound := false
 	for offset := 0; ; {
-		rel := strings.Index(html[offset:], "<button")
+		rel := strings.Index(nativeHTML[offset:], "<button")
 		if rel < 0 {
 			break
 		}
 		start := offset + rel
-		end := strings.Index(html[start:], ">")
+		end := strings.Index(nativeHTML[start:], ">")
 		if end < 0 {
 			t.Fatal("native replay button has no opening-tag end")
 		}
-		tag := html[start : start+end+1]
+		tag := nativeHTML[start : start+end+1]
 		if strings.Contains(tag, `aria-describedby="replay-native-warning"`) {
 			nativeButtonFound = true
-			if !strings.Contains(tag, `type="submit"`) {
-				t.Fatalf("native replay button is not a submit control: %s", tag)
+			if !strings.Contains(tag, `type="submit"`) || !strings.Contains(tag, `data-attr:style="'display: none'"`) {
+				t.Fatalf("native replay button must submit and hide after initialization: %s", tag)
 			}
 			break
 		}
@@ -667,7 +668,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		t.Fatal(`rendered replay form missing native replay button with aria-describedby="replay-native-warning"`)
 	}
 	const nativeWarning = `id="replay-native-warning" class="replay-hint" data-attr:style="'display: none'"`
-	if !strings.Contains(html, nativeWarning) {
+	if !strings.Contains(nativeHTML, nativeWarning) {
 		t.Errorf("rendered replay form missing native replay warning paragraph %q", nativeWarning)
 	}
 	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
