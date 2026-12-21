@@ -2101,16 +2101,6 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 	if opts.hasBoardSrc {
 		boardSrc = opts.boardSrc
 	}
-	renderErr := error(nil)
-	if opts.replayFailed && opts.hasSnapshot {
-		view.ReplayFailed = true
-		if _, err := renderBoardRegion(ctx, view, boardGen, boardSrc); err != nil {
-			renderErr = fmt.Errorf("render recovery board: %w", err)
-		}
-	}
-	if renderErr != nil {
-		return pages.IndexProps{}, renderErr
-	}
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
@@ -2119,7 +2109,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 			view.ReplayFailed = true
 			rendered, err := renderBoardRegion(ctx, view, boardGen, boardSrc)
 			if err != nil {
-				return pages.IndexProps{}, err
+				return pages.IndexProps{}, fmt.Errorf("render recovery board: %w", err)
 			}
 			boardHTML = rendered.HTML
 			boardDigest = rendered.Digest

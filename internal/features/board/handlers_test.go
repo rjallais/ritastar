@@ -1106,6 +1106,22 @@ func TestIndexRecoveryPageRendersSnapshotWithoutReplayForm(t *testing.T) {
 	}
 }
 
+func TestBuildIndexPropsRecoveryRenderError(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(NewService(nil, nil, slog.New(slog.DiscardHandler)), nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := h.buildIndexProps(ctx, indexRenderOpts{replayFailed: true, hasSnapshot: true, snap: Snapshot{}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("buildIndexProps error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "render recovery board") {
+		t.Fatalf("buildIndexProps error = %v, want render recovery board prefix", err)
+	}
+}
+
 func TestReplayNativeFormPostRedirectsToBoard(t *testing.T) {
 	t.Parallel()
 
