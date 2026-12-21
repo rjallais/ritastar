@@ -639,7 +639,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			"_createAcked": true,
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
-			patch["_boardError"] = "Item saved; board update may appear shortly."
+			patch["_boardNotice"] = "Item saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -758,7 +758,7 @@ func (h *Handlers) ToggleItem(w http.ResponseWriter, r *http.Request) {
 			"_toggleAcked": true,
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
-			patch["_boardError"] = "Update saved; board update may appear shortly."
+			patch["_boardNotice"] = "Update saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -858,7 +858,7 @@ func (h *Handlers) RenameItem(w http.ResponseWriter, r *http.Request) {
 			},
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
-			patch["_boardError"] = "Rename saved; board update may appear shortly."
+			patch["_boardNotice"] = "Rename saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
@@ -911,7 +911,7 @@ func (h *Handlers) Replay(w http.ResponseWriter, r *http.Request) {
 				}
 				defer h.closeSSE(ctx, sse)
 				_ = sse.MarshalAndPatchSignals(map[string]any{
-					"_boardError":          "Replay started; board update may appear shortly.",
+					"_boardNotice":         "Replay started; board update may appear shortly.",
 					"_replayPendingResult": true,
 				})
 				return
@@ -1726,7 +1726,7 @@ func (h *Handlers) mutateItem(
 			"_deleteAcked": map[string]string{id: strconv.FormatUint(epoch, 10)},
 		}
 		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
-			patch["_boardError"] = "Delete saved; board update may appear shortly."
+			patch["_boardNotice"] = "Delete saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
