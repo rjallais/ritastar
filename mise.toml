@@ -1,0 +1,65 @@
+[tools]
+go = "1.27"
+"aqua:sqlc-dev/sqlc" = "1.31.1"
+
+[env]
+RITA_ENV = "dev"
+RITA_HOST = "127.0.0.1"
+RITA_PORT = "8080"
+RITA_DATA_DIR = "./data"
+RITA_BASE_URL = "http://127.0.0.1:8080"
+RITA_LOG_LEVEL = "debug"
+RITA_LOG_FORMAT = "text"
+RITA_NATS_PORT = "-1"
+_.file = ".env"
+
+[tasks.templ]
+description = "Generate Go code from .templ templates"
+run = "go tool templ generate -path internal/features"
+
+[tasks.sqlc]
+description = "Generate pure-Go Zombiezen SQLite queries via sqlc"
+run = """
+mkdir -p .bin
+go build -o .bin/sqlc-gen-zombiezen github.com/delaneyj/toolbelt/sqlc-gen-zombiezen
+sqlc generate
+"""
+
+[tasks.generate]
+description = "Run all code generation (sqlc + templ)"
+depends = ["sqlc", "templ"]
+
+[tasks.dev]
+description = "Run live-reloading dev server with Air + Templ + Rita + Datastar"
+depends = ["sqlc", "templ"]
+run = "go tool air -c .air.toml"
+
+[tasks.build]
+description = "Build production binary with embedded static assets"
+depends = ["sqlc", "templ"]
+run = "CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o ./bin/ritastar ./cmd/www"
+
+[tasks.run]
+description = "Run dev build once without Air"
+depends = ["templ"]
+run = "go run -tags dev ./cmd/www"
+
+[tasks.test]
+description = "Run Go test suite with race detector"
+depends = ["templ"]
+run = "go test -race ./..."
+
+[tasks.vuln]
+description = "Check for known vulnerabilities with govulncheck"
+run = "go tool govulncheck ./..."
+
+[tasks.check]
+description = "Run codegen check, go vet, govulncheck, and race-enabled tests (prod and dev tags)"
+depends = ["templ"]
+run = """
+go vet ./...
+go vet -tags dev ./...
+go tool govulncheck ./...
+go test -race ./...
+go test -tags dev -race ./internal/static ./internal/router
+"""

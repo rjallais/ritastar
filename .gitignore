@@ -1,0 +1,43 @@
+# Build & dev artifacts
+tmp/
+bin/
+.bin/
+*.exe
+ritastar
+
+# Local runtime state (embedded NATS JetStream + SQLite)
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Local env & mise overrides
+.env
+.env.*
+mise.local.toml
+mise.*.local.toml
+.mise.local.toml
+.mise.*.local.toml
+
+# Keep SQL migrations & sqlc queries tracked even if global gitignore ignores *.sql
+!internal/db/migrations/*.sql
+!internal/db/queries/*.sql
+
+# OS / Editor
+.DS_Store
+*.log
+
+# Local tooling configuration
+.agents/hooks.json
+.claude/settings.json
+.codex/hooks.json
+.cursor/hooks.json
+.entire/
+.factory/settings.json
+.github/hooks/entire.json
+.opencode/plugin/entire.ts
+.pi/extensions/entire/index.ts
+skills/
+!.agents/skills/
+!.agents/skills/**

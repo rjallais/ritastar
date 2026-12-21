@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify generated templ files are up to date
+        run: |
+          go tool templ generate -path internal/features
+          git diff --exit-code -- '*_templ.go'
+
+      - name: Vet (prod and dev tags)
+        run: |
+          go vet ./...
+          go vet -tags dev ./...
+
+      - name: Vulnerability check
+        run: go tool govulncheck ./...
+
+      - name: Test with race detector (prod and dev tags)
+        run: |
+          go test -race ./...
+          go test -tags dev -race ./internal/static ./internal/router
+
+      - name: Build (prod and dev tags)
+        run: |
+          CGO_ENABLED=0 go build ./...
+          CGO_ENABLED=0 go build -tags dev ./...

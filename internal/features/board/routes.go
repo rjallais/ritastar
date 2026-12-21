@@ -12,6 +12,11 @@ import (
 type RouteOptions struct {
 	RequireAuth  func(http.Handler) http.Handler
 	RequireAdmin func(http.Handler) http.Handler
+	// TrustedOrigins are additional origins allowed to POST to board
+	// endpoints, matching the router-level CrossOriginProtection config.
+	// Without them, a trusted public origin is still rejected here when
+	// it differs from r.Host (e.g. behind a proxy or on a public domain).
+	TrustedOrigins []string
 }
 
 // RegisterRoutes mounts the board page, command endpoints, and live SSE stream on r.
@@ -72,6 +77,12 @@ func RegisterRoutes(r chi.Router, h *Handlers, opts ...RouteOptions) {
 		// groups, so cross-site browser requests carrying a session
 		// cookie cannot reach mutations regardless of mount wiring.
 		crossOrigin := http.NewCrossOriginProtection()
+		for _, origin := range opt.TrustedOrigins {
+			if err := crossOrigin.AddTrustedOrigin(origin); err != nil {
+				// Wiring error, like nil Handlers above: fail fast.
+				panic("board: invalid trusted origin " + origin + ": " + err.Error())
+			}
+		}
 		r.Group(func(r chi.Router) {
 			r.Use(crossOrigin.Handler)
 			if opt.RequireAuth != nil {

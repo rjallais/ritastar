@@ -23,16 +23,20 @@ import (
 func TestRouterPrecompressedStaticAndTelemetry(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	svc := board.NewService(nil, nil, log)
+	authSvc, sessions := newTestAuthFixture(t)
 
 	h, err := router.New(router.Options{
-		Config: config.Config{Env: string(config.EnvProd), Telemetry: true},
-		BootID: "boot-prod-static",
-		Board:  svc,
-		Logger: log,
+		Config:   config.Config{Env: string(config.EnvProd), Telemetry: true},
+		BootID:   "boot-prod-static",
+		Board:    svc,
+		Auth:     authSvc,
+		Sessions: sessions,
+		Logger:   log,
 	})
 	if err != nil {
 		t.Fatalf("router.New: %v", err)
 	}
+	adminCookies := registerSessionCookies(t, h, "admin@example.com", "Admin", "admin-pass-123")
 
 	// Pre-compressed static assets pass cleanly through router middleware without double compression.
 	jsURL := static.Path("vendor/datastar.js")
@@ -66,6 +70,9 @@ func TestRouterPrecompressedStaticAndTelemetry(t *testing.T) {
 	}
 
 	reqOn := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/telemetry", nil)
+	for _, c := range adminCookies {
+		reqOn.AddCookie(c)
+	}
 	recOn := httptest.NewRecorder()
 	h.ServeHTTP(recOn, reqOn)
 	if recOn.Code != http.StatusOK {
@@ -75,7 +82,7 @@ func TestRouterPrecompressedStaticAndTelemetry(t *testing.T) {
 	if err := json.Unmarshal(recOn.Body.Bytes(), &snap); err != nil {
 		t.Fatalf("decode telemetry JSON: %v", err)
 	}
-	if snap.Static.Assets < 4 || snap.Static.BrotliBytes == 0 || snap.Static.BrotliBytes >= snap.Static.RawBytes {
+	if snap.Static.Assets < 4 || snap.Static.BrotliBytes == 0 || snap.Static.ZstdBytes == 0 || snap.Static.BrotliBytes >= snap.Static.RawBytes || snap.Static.ZstdBytes >= snap.Static.RawBytes {
 		t.Fatalf("unexpected prod telemetry Static snapshot: %+v", snap.Static)
 	}
 }
