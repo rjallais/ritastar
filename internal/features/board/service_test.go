@@ -36,8 +36,12 @@ func streamIdentityOption(t *testing.T, conn *nats.Conn, eventStore string) Serv
 }
 
 func TestReactorConfigAllowsRejectedBindingsToRetry(t *testing.T) {
-	if got := reactorConfig().MaxDeliver; got != -1 {
-		t.Fatalf("reactor MaxDeliver = %d, want unlimited retries (-1)", got)
+	cfg := reactorConfig()
+	if cfg.MaxAckPending != 1 {
+		t.Fatalf("reactor MaxAckPending = %d, want serial delivery (1)", cfg.MaxAckPending)
+	}
+	if cfg.MaxDeliver != -1 {
+		t.Fatalf("reactor MaxDeliver = %d, want unlimited retries (-1)", cfg.MaxDeliver)
 	}
 }
 
