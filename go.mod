@@ -1,6 +1,6 @@
 module ritastar
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/CAFxX/httpcompression v0.0.9
@@ -19,6 +19,7 @@ require (
 	github.com/starfederation/datastar-go v1.2.2
 	github.com/synadia-labs/rita v0.0.0-20261215012002-6fe361dd1df4
 	golang.org/x/crypto v0.59.0
+	golang.org/x/sync v0.25.0
 	zombiezen.com/go/sqlite v1.4.2
 )
 
@@ -67,7 +68,6 @@ require (
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.63.0 // indirect
-	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb // indirect
 	golang.org/x/text v0.44.0 // indirect

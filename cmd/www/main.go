@@ -206,7 +206,6 @@ func runServe(args []string) error {
 		ReadyChecks: []router.ReadyCheck{
 			{Name: "sqlite", Check: store.Ping},
 			{Name: "nats", Check: func(context.Context) error { return natsSrv.Ready() }},
-			{Name: "board", Check: boardSvc.Ready},
 		},
 	})
 	if err != nil {

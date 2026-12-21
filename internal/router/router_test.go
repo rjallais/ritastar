@@ -462,14 +462,36 @@ func TestRouterLimitsAndTrustedProxy(t *testing.T) {
 		return rec
 	}
 
-	for i := range defaultBurst {
-		if rec := sendTheme("203.0.113.10"); rec.Code != http.StatusSeeOther {
-			t.Fatalf("trusted write %d status = %d, want 303", i+1, rec.Code)
+	// Fire 2x burst writes concurrently: sequentially, token refill
+	// (WriteRate/s) can replenish the bucket mid-loop on a loaded
+	// race-detector run and mask the cap.
+	codes := make([]int, defaultBurst*2)
+	retryAfters := make([]string, defaultBurst*2)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() {
+			rec := sendTheme("203.0.113.10")
+			codes[i] = rec.Code
+			retryAfters[i] = rec.Header().Get("Retry-After")
+		})
+	}
+	wg.Wait()
+	accepted, capped := 0, 0
+	for i, code := range codes {
+		switch code {
+		case http.StatusSeeOther:
+			accepted++
+		case http.StatusTooManyRequests:
+			capped++
+			if retryAfters[i] == "" {
+				t.Fatalf("429 response missing Retry-After")
+			}
+		default:
+			t.Fatalf("trusted write status = %d, want 303 or 429", code)
 		}
 	}
-	capped := sendTheme("203.0.113.10")
-	if capped.Code != http.StatusTooManyRequests || capped.Header().Get("Retry-After") == "" {
-		t.Fatalf("trusted write over burst status=%d Retry-After=%q, want 429 with Retry-After", capped.Code, capped.Header().Get("Retry-After"))
+	if accepted < defaultBurst || capped == 0 {
+		t.Fatalf("trusted writes accepted=%d capped=%d, want at least %d accepted and some capped", accepted, capped, defaultBurst)
 	}
 	if other := sendTheme("203.0.113.11"); other.Code != http.StatusSeeOther {
 		t.Fatalf("distinct trusted XFF client blocked: status=%d, want 303", other.Code)
@@ -645,7 +667,6 @@ func TestRouterReadinessAndShutdownDrain(t *testing.T) {
 		ShutdownCtx: midShutdownCtx,
 		ReadyChecks: []router.ReadyCheck{
 			{Name: "dep", Check: func(context.Context) error { cancelMid(); return nil }},
-			{Name: "board", Check: func(context.Context) error { return nil }},
 		},
 	})
 	if err != nil {
@@ -664,7 +685,9 @@ func TestRouterReadinessAndShutdownDrain(t *testing.T) {
 		t.Fatalf("unexpected mid-shutdown /readyz payload: %+v", midResp)
 	}
 
-	// 3. Passing ReadyChecks returns 200 on GET/HEAD, and ShutdownCtx drains SSE cleanly while keeping normal HTTP handlers working.
+	// 3. Caller checks pass but the always-registered board check fails for
+	// the unstarted service (503 on GET/HEAD), and ShutdownCtx drains SSE
+	// cleanly while keeping normal HTTP handlers working.
 	shutdownCtx, cancelShutdown := context.WithCancel(t.Context())
 	defer cancelShutdown()
 
@@ -679,7 +702,6 @@ func TestRouterReadinessAndShutdownDrain(t *testing.T) {
 		ReadyChecks: []router.ReadyCheck{
 			{Name: "sqlite", Check: func(context.Context) error { return nil }},
 			{Name: "nats", Check: func(context.Context) error { return nil }},
-			{Name: "board", Check: func(context.Context) error { return nil }},
 		},
 		Limits: &middleware.LimitPolicy{
 			StreamsPerIP: 1,
@@ -694,8 +716,8 @@ func TestRouterReadinessAndShutdownDrain(t *testing.T) {
 		req := httptest.NewRequestWithContext(t.Context(), method, "/readyz", nil)
 		rec := httptest.NewRecorder()
 		okHandler.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("%s /readyz status = %d, want 200", method, rec.Code)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s /readyz status = %d, want 503 (unstarted board)", method, rec.Code)
 		}
 		if ct := rec.Header().Get("Content-Type"); ct != "application/json; charset=utf-8" {
 			t.Fatalf("%s /readyz Content-Type = %q, want application/json; charset=utf-8", method, ct)
@@ -708,7 +730,7 @@ func TestRouterReadinessAndShutdownDrain(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &okResp); err != nil {
 				t.Fatalf("decode GET /readyz JSON: %v", err)
 			}
-			if okResp.Status != "ready" || okResp.Checks["sqlite"] != "ok" || okResp.Checks["nats"] != "ok" || okResp.Checks["board"] != "ok" {
+			if okResp.Status != "not_ready" || okResp.Checks["sqlite"] != "ok" || okResp.Checks["nats"] != "ok" || okResp.Checks["board"] != "failed" {
 				t.Fatalf("unexpected GET /readyz payload: %+v", okResp)
 			}
 		} else if rec.Body.Len() != 0 {
@@ -1223,5 +1245,29 @@ func TestRouterInspectRoutes(t *testing.T) {
 
 	if _, err := router.InspectRoutes(http.NotFoundHandler()); err == nil {
 		t.Fatal("expected InspectRoutes error for non-chi handler")
+	}
+}
+
+func TestRouterNewRejectsNilBoardAndReservedReadyCheck(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.DiscardHandler)
+	dummyAuth, dummySessions := newDummyAuthOptions(log)
+
+	if _, err := router.New(router.Options{Auth: dummyAuth, Sessions: dummySessions, Logger: log}); err == nil {
+		t.Fatal("router.New with nil Board = nil error, want rejection")
+	}
+
+	// A caller-supplied "board" check must not suppress Board.Ready.
+	_, err := router.New(router.Options{
+		Board:    board.NewService(nil, nil, log),
+		Auth:     dummyAuth,
+		Sessions: dummySessions,
+		Logger:   log,
+		ReadyChecks: []router.ReadyCheck{
+			{Name: "board", Check: func(context.Context) error { return nil }},
+		},
+	})
+	if err == nil {
+		t.Fatal("router.New with reserved board ReadyCheck = nil error, want rejection")
 	}
 }
