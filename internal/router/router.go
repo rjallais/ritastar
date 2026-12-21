@@ -348,6 +348,10 @@ func mountDevReload(r chi.Router, bootID string, shutdownCtx context.Context, lo
 		streamCtx, cancelStream := mergeShutdownContext(w, r.Context(), shutdownCtx, defaultShutdownWriteGrace)
 		defer cancelStream()
 
+		// Capture the reload channel before NewSSE flushes response headers so a
+		// Trigger fired during initialization is not missed.
+		reloadCh := hub.Subscribe()
+
 		sse, err := datastarstream.NewSSE(w, r)
 		if err != nil {
 			log.DebugContext(r.Context(), "initialize hot reload SSE", slog.Any("error", err))
@@ -365,8 +369,10 @@ func mountDevReload(r chi.Router, bootID string, shutdownCtx context.Context, lo
 			return
 		}
 
-		if err := hub.Wait(streamCtx); err != nil {
+		select {
+		case <-streamCtx.Done():
 			return
+		case <-reloadCh:
 		}
 		_ = sse.ExecuteScript("window.location.reload()")
 	})
