@@ -466,7 +466,7 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 		if err != nil {
 			return renderedGuestPage{}, err
 		}
-		props := h.buildIndexProps(readCtx, indexRenderOpts{
+		props, err := h.buildIndexProps(readCtx, indexRenderOpts{
 			rendered:    &rendered,
 			actor:       "anonymous",
 			status:      http.StatusOK,
@@ -474,6 +474,9 @@ func (h *Handlers) serveGuestIndex(w http.ResponseWriter, r *http.Request, rev u
 			authEnabled: key.authEnabled,
 			access:      boardAccessGuest,
 		})
+		if err != nil {
+			return renderedGuestPage{}, err
+		}
 		props.Meta.Theme = key.theme
 
 		buf := httpencode.AcquireBuffer()
@@ -2066,7 +2069,7 @@ func (h *Handlers) accessForContextWithAuth(ctx context.Context, authEnabled boo
 	}
 }
 
-func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pages.IndexProps {
+func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (pages.IndexProps, error) {
 	authEnabled := h.authEnabled.Load()
 	access := h.accessForContextWithAuth(ctx, authEnabled)
 	if opts.hasAuthSnap {
@@ -2098,16 +2101,25 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	if opts.hasBoardSrc {
 		boardSrc = opts.boardSrc
 	}
+	renderErr := error(nil)
+	if opts.replayFailed && opts.hasSnapshot {
+		view.ReplayFailed = true
+		if _, err := renderBoardRegion(ctx, view, boardGen, boardSrc); err != nil {
+			renderErr = fmt.Errorf("render recovery board: %w", err)
+		}
+	}
+	if renderErr != nil {
+		return pages.IndexProps{}, renderErr
+	}
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
 	case opts.replayFailed:
 		if opts.hasSnapshot {
-			snapView := toBoardView(opts.snap, access)
-			snapView.ReplayFailed = true
-			rendered, err := renderBoardRegion(ctx, snapView, boardGen, boardSrc)
+			view.ReplayFailed = true
+			rendered, err := renderBoardRegion(ctx, view, boardGen, boardSrc)
 			if err != nil {
-				panic(fmt.Errorf("render recovery board: %w", err))
+				return pages.IndexProps{}, err
 			}
 			boardHTML = rendered.HTML
 			boardDigest = rendered.Digest
@@ -2164,7 +2176,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 		FormReplacementID: formReplacementID,
 		TitleError:        opts.titleError,
 		FormConflict:      opts.formConflict,
-	}
+	}, nil
 }
 
 // respondIndexDeadline writes 504 when the server-side render deadline has
@@ -2182,7 +2194,16 @@ func respondIndexDeadline(w http.ResponseWriter, ctx context.Context) bool {
 
 func (h *Handlers) renderIndex(w http.ResponseWriter, r *http.Request, opts indexRenderOpts) {
 	ctx := r.Context()
-	props := h.buildIndexProps(ctx, opts)
+	props, err := h.buildIndexProps(ctx, opts)
+	if err != nil {
+		if respondIndexDeadline(w, ctx) {
+			h.log.DebugContext(ctx, "render recovery index cancelled", slog.Any("error", err))
+			return
+		}
+		h.log.ErrorContext(ctx, "render recovery index", slog.Any("error", err))
+		http.Error(w, "failed to render board", http.StatusInternalServerError)
+		return
+	}
 
 	buf := httpencode.AcquireBuffer()
 	defer httpencode.ReleaseBuffer(buf)

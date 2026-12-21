@@ -1980,7 +1980,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	// snapshot's captured epoch (including epoch 0) attached to its rows.
 	svc.streamEpoch.Store(7)
 	for _, captured := range []uint64{0, 3} {
-		props := h.buildIndexProps(t.Context(), indexRenderOpts{
+		props, err := h.buildIndexProps(t.Context(), indexRenderOpts{
 			snap:           snap,
 			hasStreamEpoch: true,
 			streamEpoch:    captured,
@@ -1992,6 +1992,9 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 			hasAuthSnap:    true,
 			access:         boardAccessAdmin,
 		})
+		if err != nil {
+			t.Fatalf("buildIndexProps: %v", err)
+		}
 		if props.Board.StreamEpoch != captured {
 			t.Fatalf("buildIndexProps StreamEpoch = %d, want captured %d (live=%d)", props.Board.StreamEpoch, captured, svc.streamEpoch.Load())
 		}
