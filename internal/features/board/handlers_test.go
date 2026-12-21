@@ -157,6 +157,19 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
+type synchronizedStreamWriter struct {
+	*syncBuffer
+	header http.Header
+}
+
+func newSynchronizedStreamWriter() *synchronizedStreamWriter {
+	return &synchronizedStreamWriter{syncBuffer: &syncBuffer{}, header: make(http.Header)}
+}
+
+func (w *synchronizedStreamWriter) Header() http.Header { return w.header }
+func (w *synchronizedStreamWriter) WriteHeader(int)     {}
+func (w *synchronizedStreamWriter) Flush()              {}
+
 func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
@@ -581,6 +594,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-src="`,
 		`id="board-region" class="stack" data-seq="0" data-gen="0" data-src="0"`,
 		`&amp;auth=0`,
+		`u.pathname + u.search`,
 		`without Datastar, item actions use your saved actor preference.`,
 		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
@@ -633,6 +647,61 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	}
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
+	}
+	nativeHTML := html
+	props.Board.CanReplay = true
+	props.Board.ReplayFailed = true
+	buf.Reset()
+	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.Index recovery render: %v", err)
+	}
+	recoveryHTML := buf.String()
+	if !strings.Contains(recoveryHTML, "Replay failed. The board is available again") || strings.Contains(recoveryHTML, `id="replay-form"`) {
+		t.Fatal("replay recovery page must show failure notice without another replay form")
+	}
+	if !strings.Contains(recoveryHTML, `replay=failed`) {
+		t.Fatal("replay recovery stream URL must preserve the recovery marker across reconnects")
+	}
+	view := props.Board
+	view.CanReplay = true
+	view.ReplayFailed = true
+	buf.Reset()
+	if err := pages.BoardRegion(view, 0, 0, 0).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.BoardRegion recovery render: %v", err)
+	}
+	if strings.Contains(buf.String(), `id="replay-form"`) {
+		t.Fatal("replay recovery stream patch must not restore the replay form")
+	}
+	if !strings.Contains(recoveryHTML, `/board/stream?a=admin`) {
+		t.Fatal("replay recovery stream must retain the admin access tier")
+	}
+	nativeButtonFound := false
+	for offset := 0; ; {
+		rel := strings.Index(nativeHTML[offset:], "<button")
+		if rel < 0 {
+			break
+		}
+		start := offset + rel
+		end := strings.Index(nativeHTML[start:], ">")
+		if end < 0 {
+			t.Fatal("native replay button has no opening-tag end")
+		}
+		tag := nativeHTML[start : start+end+1]
+		if strings.Contains(tag, `aria-describedby="replay-native-warning"`) {
+			nativeButtonFound = true
+			if !strings.Contains(tag, `type="submit"`) || !strings.Contains(tag, `data-attr:style="'display: none'"`) {
+				t.Fatalf("native replay button must submit and hide after initialization: %s", tag)
+			}
+			break
+		}
+		offset = start + end + 1
+	}
+	if !nativeButtonFound {
+		t.Fatal(`rendered replay form missing native replay button with aria-describedby="replay-native-warning"`)
+	}
+	const nativeWarning = `id="replay-native-warning" class="replay-hint" data-attr:style="'display: none'"`
+	if !strings.Contains(nativeHTML, nativeWarning) {
+		t.Errorf("rendered replay form missing native replay warning paragraph %q", nativeWarning)
 	}
 	for _, formID := range []string{"rename-form-item-1", "toggle-form-item-1", "delete-form-item-1"} {
 		start := strings.Index(html, `id="`+formID+`"`)
@@ -944,6 +1013,186 @@ func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
 	}
 }
 
+func TestIndexRecoveryResponseRequiresActiveRecovery(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(nil, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	req := httptest.NewRequest(http.MethodGet, "/?replay=failed", nil).WithContext(auth.WithUser(t.Context(), &auth.User{ID: "admin", Role: auth.RoleAdmin}))
+	rec := httptest.NewRecorder()
+	h.Index(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("recovery Index status = %d, want 503", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "still in progress") {
+		t.Fatalf("recovery Index claimed active recovery without recovery: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "not confirmed") {
+		t.Fatalf("recovery Index did not report unconfirmed recovery: %s", rec.Body.String())
+	}
+}
+
+func TestIndexRecoveryPageRendersSnapshotWithoutReplayForm(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "index-recovery.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	natsSrv, err := embeddednats.Start(embeddednats.Config{Host: "127.0.0.1", Port: -1, StoreDir: filepath.Join(tmpDir, "nats"), ReadyTimeout: 5 * time.Second, Logger: log})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-index-recovery", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-index-recovery"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Recovered item", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	itemID := ""
+	for {
+		snap, err := svc.Snapshot(ctx)
+		if err == nil && len(snap.Items) == 1 {
+			itemID = snap.Items[0].Id
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for projection")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	req := httptest.NewRequest(http.MethodGet, "/?replay=failed", nil)
+	rec := httptest.NewRecorder()
+	h.Index(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovery Index status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, itemID) {
+		t.Fatalf("recovery Index did not render the snapshot item; body: %s", body)
+	}
+	start := strings.Index(body, `<form id="replay-form"`)
+	if start >= 0 {
+		end := strings.Index(body[start:], ">")
+		if end < 0 {
+			t.Fatal("recovery replay form has no opening-tag end")
+		}
+		tag := body[start : start+end+1]
+		t.Fatalf("recovery replay form can submit before initialization: %s", tag)
+	}
+}
+
+func TestBuildIndexPropsRecoveryRenderError(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(NewService(nil, nil, slog.New(slog.DiscardHandler)), nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := h.buildIndexProps(ctx, indexRenderOpts{replayFailed: true, hasSnapshot: true, snap: Snapshot{}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("buildIndexProps error = %v, want context.Canceled", err)
+	}
+	if !strings.Contains(err.Error(), "render recovery board") {
+		t.Fatalf("buildIndexProps error = %v, want render recovery board prefix", err)
+	}
+}
+
+func TestReplayNativeFormPostRedirectsToBoard(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "native-replay.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    "ritastar-native-replay",
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-native-replay"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	r := chi.NewRouter()
+	RegisterRoutes(r, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/board/replay", nil)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("native replay POST status = %d, want %d", rec.Code, http.StatusSeeOther)
+	}
+	if got := rec.Header().Get("Location"); got != "/" {
+		t.Fatalf("native replay POST Location = %q, want %q", got, "/")
+	}
+	if strings.Contains(rec.Header().Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("native replay POST returned SSE Content-Type %q", rec.Header().Get("Content-Type"))
+	}
+}
+
 func TestReplayDatastarRequiresFlushCapability(t *testing.T) {
 	t.Parallel()
 
@@ -991,6 +1240,85 @@ func TestStreamRejectsFailedProjectorBeforeOpeningSSE(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
 		t.Fatalf("failed projector stream must not announce live, got:\n%s", rec.Body.String())
+	}
+}
+
+func TestStreamRecoveryMarkerKeepsReplayFormHidden(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "stream-recovery.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	natsSrv, err := embeddednats.Start(embeddednats.Config{Host: "127.0.0.1", Port: -1, StoreDir: filepath.Join(tmpDir, "nats"), ReadyTimeout: 5 * time.Second, Logger: log})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-recovery", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-recovery"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/board/stream?replay=failed", nil).WithContext(reqCtx)
+	rec := newSynchronizedStreamWriter()
+	done := make(chan struct{})
+	go func() { defer close(done); h.Stream(rec, req) }()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		body := rec.String()
+		if strings.Contains(body, "datastar-patch-elements") {
+			if strings.Contains(body, `id="replay-form"`) {
+				t.Fatal("recovery stream patch restored replay form")
+			}
+			if !strings.Contains(body, "No items projected yet") {
+				t.Fatalf("recovery stream patch omitted board content: %s", body)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not stop after request cancellation")
+			}
+			return
+		}
+		select {
+		case <-done:
+			t.Fatalf("recovery stream exited before board patch: %s", rec.String())
+		case <-deadline:
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not stop after patch timeout cancellation")
+			}
+			t.Fatal("timed out waiting for recovery board patch")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
@@ -1668,7 +1996,7 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 	// snapshot's captured epoch (including epoch 0) attached to its rows.
 	svc.streamEpoch.Store(7)
 	for _, captured := range []uint64{0, 3} {
-		props := h.buildIndexProps(t.Context(), indexRenderOpts{
+		props, err := h.buildIndexProps(t.Context(), indexRenderOpts{
 			snap:           snap,
 			hasStreamEpoch: true,
 			streamEpoch:    captured,
@@ -1680,6 +2008,9 @@ func TestRespondRenameValidationErrorCarriesVerifiedEpoch(t *testing.T) {
 			hasAuthSnap:    true,
 			access:         boardAccessAdmin,
 		})
+		if err != nil {
+			t.Fatalf("buildIndexProps: %v", err)
+		}
 		if props.Board.StreamEpoch != captured {
 			t.Fatalf("buildIndexProps StreamEpoch = %d, want captured %d (live=%d)", props.Board.StreamEpoch, captured, svc.streamEpoch.Load())
 		}
