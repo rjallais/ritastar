@@ -1013,6 +1013,99 @@ func TestReplayCanceledContextReturnsNonSuccessStatus(t *testing.T) {
 	}
 }
 
+func TestIndexRecoveryResponseRequiresActiveRecovery(t *testing.T) {
+	t.Parallel()
+
+	h := NewHandlers(nil, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	req := httptest.NewRequest(http.MethodGet, "/?replay=failed", nil).WithContext(auth.WithUser(t.Context(), &auth.User{ID: "admin", Role: auth.RoleAdmin}))
+	rec := httptest.NewRecorder()
+	h.Index(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("recovery Index status = %d, want 503", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "still in progress") {
+		t.Fatalf("recovery Index claimed active recovery without recovery: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "not confirmed") {
+		t.Fatalf("recovery Index did not report unconfirmed recovery: %s", rec.Body.String())
+	}
+}
+
+func TestIndexRecoveryPageRendersSnapshotWithoutReplayForm(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "index-recovery.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	natsSrv, err := embeddednats.Start(embeddednats.Config{Host: "127.0.0.1", Port: -1, StoreDir: filepath.Join(tmpDir, "nats"), ReadyTimeout: 5 * time.Second, Logger: log})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-index-recovery", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-index-recovery"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Recovered item", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	itemID := ""
+	for {
+		snap, err := svc.Snapshot(ctx)
+		if err == nil && len(snap.Items) == 1 {
+			itemID = snap.Items[0].Id
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for projection")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	req := httptest.NewRequest(http.MethodGet, "/?replay=failed", nil)
+	rec := httptest.NewRecorder()
+	h.Index(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovery Index status = %d, want 200", rec.Code)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, itemID) {
+		t.Fatalf("recovery Index did not render the snapshot item; body: %s", body)
+	}
+	start := strings.Index(body, `<form id="replay-form"`)
+	if start >= 0 {
+		end := strings.Index(body[start:], ">")
+		if end < 0 {
+			t.Fatal("recovery replay form has no opening-tag end")
+		}
+		tag := body[start : start+end+1]
+		t.Fatalf("recovery replay form can submit before initialization: %s", tag)
+	}
+}
+
 func TestReplayNativeFormPostRedirectsToBoard(t *testing.T) {
 	t.Parallel()
 

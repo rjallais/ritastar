@@ -347,11 +347,23 @@ func (h *Handlers) renderBoardForRevisionWithHit(ctx context.Context, rev uint64
 // Index renders the initial SSR board page from the SQLite read model.
 func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if h.service == nil {
+		if r.URL.Query().Get("replay") == "failed" {
+			http.Error(w, "Replay failed; board recovery is not confirmed. Investigate the board and retry.", http.StatusServiceUnavailable)
+		} else {
+			http.Error(w, "failed to load board", http.StatusInternalServerError)
+		}
+		return
+	}
 	rebuildGenBefore := h.service.rebuildGeneration()
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		w.Header().Set("Retry-After", "2")
 		if r.URL.Query().Get("replay") == "failed" {
-			http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+			if h.service != nil && h.service.activeRecovery() {
+				http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "Replay failed; board recovery is not confirmed. Investigate the board and retry.", http.StatusServiceUnavailable)
+			}
 		} else {
 			http.Error(w, "board is currently rebuilding", http.StatusServiceUnavailable)
 		}
@@ -367,6 +379,10 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 
 	started := time.Now()
 	rendered, hit, err := h.renderBoardForRevisionWithHit(ctx, rev, access)
+	snap := Snapshot{}
+	if err == nil && r.URL.Query().Get("replay") == "failed" {
+		snap, err = h.service.Snapshot(ctx)
+	}
 	dur := time.Since(started)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -381,7 +397,11 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 		h.log.ErrorContext(ctx, "load board snapshot", slog.Any("error", err))
 		if r.URL.Query().Get("replay") == "failed" {
 			w.Header().Set("Retry-After", "2")
-			http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+			if h.service.activeRecovery() {
+				http.Error(w, "Replay failed; board recovery is still in progress. Wait and reload this page.", http.StatusServiceUnavailable)
+			} else {
+				http.Error(w, "Replay failed; board recovery is not confirmed. Investigate the board and retry.", http.StatusServiceUnavailable)
+			}
 		} else {
 			http.Error(w, "failed to load board", http.StatusInternalServerError)
 		}
@@ -402,6 +422,8 @@ func (h *Handlers) Index(w http.ResponseWriter, r *http.Request) {
 	actor := h.actorForDisplay(r, authEnabled)
 	h.renderIndex(w, r, indexRenderOpts{
 		rendered:      &rendered,
+		snap:          snap,
+		hasSnapshot:   err == nil && r.URL.Query().Get("replay") == "failed",
 		actor:         actor,
 		hasSavedActor: h.savedActor(r) != "",
 		status:        http.StatusOK,
@@ -2002,6 +2024,7 @@ func (h *Handlers) respondRenameValidationError(
 
 type indexRenderOpts struct {
 	snap            Snapshot
+	hasSnapshot     bool
 	rendered        *renderedBoard
 	actor           string
 	hasSavedActor   bool
@@ -2078,7 +2101,21 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	switch {
 	case opts.renameItemID != "":
 		// Inline rename errors/drafts are per-request; bypass the shared clean board digest.
-	case opts.rendered != nil && !opts.replayFailed:
+	case opts.replayFailed:
+		if opts.hasSnapshot {
+			snapView := toBoardView(opts.snap, access)
+			snapView.ReplayFailed = true
+			rendered, err := renderBoardRegion(ctx, snapView, boardGen, boardSrc)
+			if err != nil {
+				panic(fmt.Errorf("render recovery board: %w", err))
+			}
+			boardHTML = rendered.HTML
+			boardDigest = rendered.Digest
+			boardSeq = rendered.Seq
+			boardGen = rendered.Gen
+			boardSrc = rendered.Src
+		}
+	case opts.rendered != nil:
 		boardHTML = opts.rendered.HTML
 		boardDigest = opts.rendered.Digest
 		boardSeq = opts.rendered.Seq
