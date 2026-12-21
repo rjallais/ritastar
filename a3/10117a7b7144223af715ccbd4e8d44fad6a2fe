@@ -1,0 +1,33 @@
+internal/features/board/pages/index.templ
+  s_adcf0f2211ce05::t_155dc8729c4815 376-382
+  s_adcf0f2211ce05::t_00bd369bdec9e7 71
+  s_adcf0f2211ce05::t_2dee4ccc9458e8 481
+  s_adcf0f2211ce05::t_af6b3796759548 129
+  s_adcf0f2211ce05::t_63ea9c6eb66c92 260
+  s_adcf0f2211ce05::t_125a3ee9d4cbce 435
+  s_adcf0f2211ce05::t_a9976e8b03430f 658
+internal/features/board/pages/index_templ.go
+  s_adcf0f2211ce05::t_6302382cbbef41 80,140,256,277,289,308,326,359,382,413,431,452,459,518,531,544,557,578,609,625,656,669,696,709,722,740,763,776,789,802,815,828,841,854,867,880,893,899,906,919,932,945,958,976,994,1007,1020,1033,1046,1059,1072,1085,1098,1111,1124,1148,1162,1175,1208,1221,1234,1247,1260,1278,1291,1304,1330,1343,1356,1382,1395,1408,1421,1434,1447,1460,1473,1494,1507,1520,1533,1546,1559,1595,1606,1639,1652,1665,1678,1691,1704,1717
+internal/features/board/handlers.go
+  s_adcf0f2211ce05::t_e78c9504d199eb 914
+  s_adcf0f2211ce05::t_eda0887a257536 1729
+  s_adcf0f2211ce05::t_675ce02eafa1e0 642
+  s_adcf0f2211ce05::t_9008095855c589 761
+  s_adcf0f2211ce05::t_2945df60830cfe 861
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a310117a7b7144223af715ccbd4e8d44fad6a2fe",
+  "prompts": {},
+  "sessions": {
+    "s_adcf0f2211ce05": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "chestnut-broker",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
