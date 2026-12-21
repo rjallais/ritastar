@@ -118,7 +118,7 @@ func New(opts Options) (http.Handler, error) {
 	readyChecks := slices.Clone(opts.ReadyChecks)
 	hasBoardCheck := false
 	for _, c := range readyChecks {
-		if c.Name == "board" {
+		if c.Name == "board" && c.Check != nil {
 			hasBoardCheck = true
 			break
 		}
