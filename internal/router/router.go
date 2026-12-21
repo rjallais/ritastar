@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -61,6 +62,9 @@ type Options struct {
 
 // New builds the application HTTP handler using Chi and the core middleware stack.
 func New(opts Options) (http.Handler, error) {
+	if opts.Board == nil {
+		return nil, errors.New("router: board service is required")
+	}
 	log := cmp.Or(opts.Logger, slog.Default())
 
 	trustedOrigins := slices.Clone(opts.TrustedOrigins)
@@ -119,7 +123,7 @@ func New(opts Options) (http.Handler, error) {
 			break
 		}
 	}
-	if !hasBoardCheck && opts.Board != nil {
+	if !hasBoardCheck {
 		readyChecks = append(readyChecks, ReadyCheck{Name: "board", Check: opts.Board.Ready})
 	}
 	isShuttingDown := func() bool {
