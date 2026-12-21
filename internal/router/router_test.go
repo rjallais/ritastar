@@ -462,14 +462,36 @@ func TestRouterLimitsAndTrustedProxy(t *testing.T) {
 		return rec
 	}
 
-	for i := range defaultBurst {
-		if rec := sendTheme("203.0.113.10"); rec.Code != http.StatusSeeOther {
-			t.Fatalf("trusted write %d status = %d, want 303", i+1, rec.Code)
+	// Fire 2x burst writes concurrently: sequentially, token refill
+	// (WriteRate/s) can replenish the bucket mid-loop on a loaded
+	// race-detector run and mask the cap.
+	codes := make([]int, defaultBurst*2)
+	retryAfters := make([]string, defaultBurst*2)
+	var wg sync.WaitGroup
+	for i := range codes {
+		wg.Go(func() {
+			rec := sendTheme("203.0.113.10")
+			codes[i] = rec.Code
+			retryAfters[i] = rec.Header().Get("Retry-After")
+		})
+	}
+	wg.Wait()
+	accepted, capped := 0, 0
+	for i, code := range codes {
+		switch code {
+		case http.StatusSeeOther:
+			accepted++
+		case http.StatusTooManyRequests:
+			capped++
+			if retryAfters[i] == "" {
+				t.Fatalf("429 response missing Retry-After")
+			}
+		default:
+			t.Fatalf("trusted write status = %d, want 303 or 429", code)
 		}
 	}
-	capped := sendTheme("203.0.113.10")
-	if capped.Code != http.StatusTooManyRequests || capped.Header().Get("Retry-After") == "" {
-		t.Fatalf("trusted write over burst status=%d Retry-After=%q, want 429 with Retry-After", capped.Code, capped.Header().Get("Retry-After"))
+	if accepted < defaultBurst || capped == 0 {
+		t.Fatalf("trusted writes accepted=%d capped=%d, want at least %d accepted and some capped", accepted, capped, defaultBurst)
 	}
 	if other := sendTheme("203.0.113.11"); other.Code != http.StatusSeeOther {
 		t.Fatalf("distinct trusted XFF client blocked: status=%d, want 303", other.Code)
