@@ -82,6 +82,31 @@ func TestRegisterRoutesRejectsCrossOriginPosts(t *testing.T) {
 	}
 }
 
+func TestRegisterRoutesTrustedOriginReachesAuthGuard(t *testing.T) {
+	t.Parallel()
+
+	r := chi.NewRouter()
+	h := &Handlers{}
+	RegisterRoutes(r, h, RouteOptions{TrustedOrigins: []string{"https://app.example"}})
+	h.SetAuthEnabled(true)
+
+	// Trusted public origin differing from r.Host passes origin protection
+	// (reaches the auth guard); untrusted origins are still rejected.
+	for origin, want := range map[string]int{
+		"https://app.example":  http.StatusUnauthorized,
+		"https://evil.example": http.StatusForbidden,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+		req.Header.Set("Datastar-Request", "true")
+		req.Header.Set("Origin", origin)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		if rec.Code != want {
+			t.Fatalf("POST /board/items Origin=%q = %d, want %d", origin, rec.Code, want)
+		}
+	}
+}
+
 func TestRegisterRoutesPanicsOnMultipleOptions(t *testing.T) {
 	t.Parallel()
 

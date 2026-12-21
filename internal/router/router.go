@@ -67,6 +67,9 @@ type Options struct {
 // New builds the application HTTP handler using Chi and the core middleware stack.
 func New(opts Options) (http.Handler, error) {
 	log := cmp.Or(opts.Logger, slog.Default())
+	if opts.Board == nil {
+		return nil, errors.New("router requires Board service")
+	}
 	if opts.Auth == nil {
 		return nil, errors.New("router requires Auth service")
 	}
@@ -126,17 +129,15 @@ func New(opts Options) (http.Handler, error) {
 		_, _ = w.Write([]byte("ok\n"))
 	})
 
-	readyChecks := slices.Clone(opts.ReadyChecks)
-	hasBoardCheck := false
-	for _, c := range readyChecks {
+	// The board readiness check always runs: "board" is reserved, so a
+	// caller-supplied check cannot suppress (or impersonate) Board.Ready.
+	for _, c := range opts.ReadyChecks {
 		if c.Name == "board" {
-			hasBoardCheck = true
-			break
+			return nil, errors.New(`router: ReadyChecks name "board" is reserved for the board service check`)
 		}
 	}
-	if !hasBoardCheck && opts.Board != nil {
-		readyChecks = append(readyChecks, ReadyCheck{Name: "board", Check: opts.Board.Ready})
-	}
+	readyChecks := slices.Clone(opts.ReadyChecks)
+	readyChecks = append(readyChecks, ReadyCheck{Name: "board", Check: opts.Board.Ready})
 	isShuttingDown := func() bool {
 		return opts.ShutdownCtx != nil && opts.ShutdownCtx.Err() != nil
 	}
@@ -215,8 +216,9 @@ func New(opts Options) (http.Handler, error) {
 		authHandlers := auth.NewHandlers(opts.Auth, opts.Sessions, log, opts.Config.IsDev(), opts.BootID)
 		auth.RegisterRoutes(r, authHandlers)
 		board.RegisterRoutes(r, boardHandlers, board.RouteOptions{
-			RequireAuth:  auth.RequirePolicy(board.CanMutate),
-			RequireAdmin: auth.RequirePolicy(board.CanReplay),
+			RequireAuth:    auth.RequirePolicy(board.CanMutate),
+			RequireAdmin:   auth.RequirePolicy(board.CanReplay),
+			TrustedOrigins: trustedOrigins,
 		})
 
 		if opts.Config.Telemetry {

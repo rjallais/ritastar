@@ -160,7 +160,6 @@ func New(t testing.TB, opts Options) *App {
 		ReadyChecks: []router.ReadyCheck{
 			{Name: "sqlite", Check: store.Ping},
 			{Name: "nats", Check: func(context.Context) error { return natsSrv.Ready() }},
-			{Name: "board", Check: boardSvc.Ready},
 		},
 	})
 	if err != nil {
