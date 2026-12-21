@@ -1,0 +1,16 @@
+internal/router/reload.go
+  h_5f9163df4afaee 31-32,36-41
+internal/router/router.go
+  h_5f9163df4afaee 351-354,372-373,375
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0ddf7cc197b134cae6ada89314a8aba1c9c3a6a8",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
