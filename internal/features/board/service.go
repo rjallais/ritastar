@@ -1132,7 +1132,6 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 	if err != nil {
 		return 0, false, fmt.Errorf("read stream identity: %w", err)
 	}
-	s.streamEpoch.Store(uint64(streamNS))
 	legacyConsumerMatch := savedStreamVersion < streamIdentityVersion &&
 		savedStreamNS != 0 &&
 		preflightCreatedNS != 0 &&
@@ -1176,6 +1175,10 @@ func (s *Service) startLocked(ctx context.Context, forceReplay bool) (uint64, bo
 		s.hub.Seed(checkpoint)
 	}
 
+	// Publish the source epoch only after any destructive replacement reset has
+	// claimed its generation and installed the reset barrier. Stream renderers
+	// can then never pair old SQLite rows with the new source epoch.
+	s.streamEpoch.Store(uint64(streamNS))
 	if rebuilt || savedStreamNS != streamNS || savedStreamVersion < streamIdentityVersion {
 		if err := s.saveStreamCreatedNS(ctx, streamNS); err != nil {
 			return 0, false, fmt.Errorf("save stream identity: %w", err)

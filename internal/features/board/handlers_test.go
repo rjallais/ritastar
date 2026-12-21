@@ -157,6 +157,19 @@ func (b *syncBuffer) String() string {
 	return b.b.String()
 }
 
+type synchronizedStreamWriter struct {
+	*syncBuffer
+	header http.Header
+}
+
+func newSynchronizedStreamWriter() *synchronizedStreamWriter {
+	return &synchronizedStreamWriter{syncBuffer: &syncBuffer{}, header: make(http.Header)}
+}
+
+func (w *synchronizedStreamWriter) Header() http.Header { return w.header }
+func (w *synchronizedStreamWriter) WriteHeader(int)     {}
+func (w *synchronizedStreamWriter) Flush()              {}
+
 func TestSetAuthEnabledClosesActiveStream(t *testing.T) {
 	ctx := t.Context()
 	tmpDir := t.TempDir()
@@ -581,6 +594,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-src="`,
 		`id="board-region" class="stack" data-seq="0" data-gen="0" data-src="0"`,
 		`&amp;auth=0`,
+		`u.pathname + u.search`,
 		`without Datastar, item actions use your saved actor preference.`,
 		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
@@ -635,13 +649,31 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
 	nativeHTML := html
+	props.Board.CanReplay = true
 	props.Board.ReplayFailed = true
 	buf.Reset()
 	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
 		t.Fatalf("pages.Index recovery render: %v", err)
 	}
-	if recoveryHTML := buf.String(); !strings.Contains(recoveryHTML, "Replay failed. The board is available again") || strings.Contains(recoveryHTML, `id="replay-form"`) {
+	recoveryHTML := buf.String()
+	if !strings.Contains(recoveryHTML, "Replay failed. The board is available again") || strings.Contains(recoveryHTML, `id="replay-form"`) {
 		t.Fatal("replay recovery page must show failure notice without another replay form")
+	}
+	if !strings.Contains(recoveryHTML, `replay=failed`) {
+		t.Fatal("replay recovery stream URL must preserve the recovery marker across reconnects")
+	}
+	view := props.Board
+	view.CanReplay = true
+	view.ReplayFailed = true
+	buf.Reset()
+	if err := pages.BoardRegion(view, 0, 0, 0).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.BoardRegion recovery render: %v", err)
+	}
+	if strings.Contains(buf.String(), `id="replay-form"`) {
+		t.Fatal("replay recovery stream patch must not restore the replay form")
+	}
+	if !strings.Contains(recoveryHTML, `/board/stream?a=admin`) {
+		t.Fatal("replay recovery stream must retain the admin access tier")
 	}
 	nativeButtonFound := false
 	for offset := 0; ; {
@@ -1099,6 +1131,85 @@ func TestStreamRejectsFailedProjectorBeforeOpeningSSE(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), `"_streamState":"live"`) {
 		t.Fatalf("failed projector stream must not announce live, got:\n%s", rec.Body.String())
+	}
+}
+
+func TestStreamRecoveryMarkerKeepsReplayFormHidden(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "stream-recovery.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	natsSrv, err := embeddednats.Start(embeddednats.Config{Host: "127.0.0.1", Port: -1, StoreDir: filepath.Join(tmpDir, "nats"), ReadyTimeout: 5 * time.Second, Logger: log})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-recovery", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-recovery"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/board/stream?replay=failed", nil).WithContext(reqCtx)
+	rec := newSynchronizedStreamWriter()
+	done := make(chan struct{})
+	go func() { defer close(done); h.Stream(rec, req) }()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		body := rec.String()
+		if strings.Contains(body, "datastar-patch-elements") {
+			if strings.Contains(body, `id="replay-form"`) {
+				t.Fatal("recovery stream patch restored replay form")
+			}
+			if !strings.Contains(body, "No items projected yet") {
+				t.Fatalf("recovery stream patch omitted board content: %s", body)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not stop after request cancellation")
+			}
+			return
+		}
+		select {
+		case <-done:
+			t.Fatalf("recovery stream exited before board patch: %s", rec.String())
+		case <-deadline:
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not stop after patch timeout cancellation")
+			}
+			t.Fatal("timed out waiting for recovery board patch")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 

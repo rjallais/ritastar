@@ -1178,7 +1178,25 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 		}
 		if !rebuilding {
 			rev := h.service.Broadcaster().Revision()
-			rendered, err := h.renderBoardForRevision(streamCtx, rev, access)
+			srcBefore := uint64(h.service.streamIdentityNS.Load())
+			epochBefore := h.service.streamEpoch.Load()
+			var rendered renderedBoard
+			var err error
+			if r.URL.Query().Get("replay") == "failed" {
+				snap, snapErr := h.service.Snapshot(streamCtx)
+				err = snapErr
+				if err == nil && (h.service.rebuildGeneration() != rebuildGenBefore || uint64(h.service.streamIdentityNS.Load()) != srcBefore || h.service.streamEpoch.Load() != epochBefore) {
+					continue
+				}
+				if err == nil {
+					view := toBoardView(snap, access)
+					view.StreamEpoch = epochBefore
+					view.ReplayFailed = true
+					rendered, err = renderBoardRegion(streamCtx, view, rebuildGenBefore, srcBefore)
+				}
+			} else {
+				rendered, err = h.renderBoardForRevision(streamCtx, rev, access)
+			}
 			if err != nil {
 				if streamCtx.Err() == nil {
 					h.log.ErrorContext(reqCtx, "render board for SSE stream", slog.Any("error", err))
@@ -1198,6 +1216,9 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 			firstRender := primedPending
 			primedPending = false
 			currentSrc := uint64(h.service.streamIdentityNS.Load())
+			if r.URL.Query().Get("replay") == "failed" && (currentSrc != srcBefore || h.service.streamEpoch.Load() != epochBefore || h.service.rebuildGeneration() != rebuildGenBefore) {
+				continue
+			}
 			if (hasSent || hasSSRBaseline) && currentSrc != 0 && currentSrc == lastSentSrc && rebuildGenBefore == lastSentGen && rendered.Seq < lastSentSeq {
 				// Older frame within the same rebuild generation (a
 				// delayed render racing a newer cached frame): skip it
@@ -2031,7 +2052,6 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) pa
 	}
 	view := toBoardView(opts.snap, access)
 	if opts.replayFailed {
-		view.CanReplay = false
 		view.ReplayFailed = true
 	}
 	if opts.hasStreamEpoch {
