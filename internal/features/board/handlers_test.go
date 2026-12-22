@@ -677,6 +677,15 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `data-stream-url=`) || !strings.Contains(recoveryHTML, `ritastar-stream-reconnect`) {
 		t.Fatal("rendered page must carry a reconnectable stream URL and reconnect handler")
 	}
+	if strings.Count(recoveryHTML, "openWhenHidden: true") != 2 {
+		t.Fatal("initial and reconnect streams must disable stale automatic visibility resumes")
+	}
+	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
+		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
+	}
+	if !strings.Contains(recoveryHTML, "attempt > 10") {
+		t.Fatal("automatic stream reconnects must stop after the bounded retry budget")
+	}
 	view := props.Board
 	view.CanReplay = true
 	view.ReplayFailed = true
