@@ -407,8 +407,20 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 		}
 	})
 	defer unnotify()
+	stop := make(chan struct{})
+	workerDone := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		release1()
+		<-workerDone
+	})
 	go func() {
-		<-waiting
+		defer close(workerDone)
+		select {
+		case <-waiting:
+		case <-stop:
+			return
+		}
 		_ = os.Rename(store, retired)
 		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
 		release1()
