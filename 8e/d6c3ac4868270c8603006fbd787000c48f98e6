@@ -1,0 +1,27 @@
+pkg/nats/nats_test.go
+  s_adcf0f2211ce05::t_c1468686d280ae 335,340-341,356
+  s_adcf0f2211ce05::t_589f25f40454e1 336-339,342
+  s_adcf0f2211ce05::t_5e438fb93d0978 403-406,409
+  s_adcf0f2211ce05::t_bc1ca6405cbd5c 402,407-408,411
+pkg/nats/nats.go
+  s_adcf0f2211ce05::t_cd26a99fe94621 662,667,670
+  s_adcf0f2211ce05::t_3bd682af8ac83c 663-666,668-669
+  s_adcf0f2211ce05::t_c1c9519df2fc68 326,356-357
+  s_adcf0f2211ce05::t_d9711f1ad9e769 323-325,327-355
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8ed6c3ac4868270c8603006fbd787000c48f98e6",
+  "prompts": {},
+  "sessions": {
+    "s_adcf0f2211ce05": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "chestnut-broker",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
