@@ -332,6 +332,14 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 		err  error
 	}
 	done := make(chan result, 1)
+	waiting := make(chan struct{}, 1)
+	unnotify := reserveWaitNotify(ancestorKey, func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	})
+	defer unnotify()
 	go func() {
 		res, rel, grantedKey, rerr := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
 		done <- result{res: res, rel: rel, key: grantedKey, err: rerr}
@@ -345,7 +353,7 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 		}
 		release1()
 		t.Fatalf("expected second reserveStore to block on %q, got key=%q err=%v", ancestorKey, got.key, got.err)
-	case <-time.After(30 * time.Millisecond):
+	case <-waiting:
 	}
 	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
 		release1()
@@ -391,8 +399,16 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 	// must re-stat the filesystem path and record the new identity.
 	retired := filepath.Join(base, "retired")
 	t.Cleanup(func() { _ = os.RemoveAll(retired) })
+	waiting := make(chan struct{}, 1)
+	unnotify := reserveWaitNotify(k, func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	})
+	defer unnotify()
 	go func() {
-		time.Sleep(20 * time.Millisecond)
+		<-waiting
 		_ = os.Rename(store, retired)
 		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
 		release1()
