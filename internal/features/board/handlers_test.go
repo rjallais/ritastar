@@ -622,7 +622,7 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; }`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.';`,
 		`!$_pendingRenameIds.includes(id) && !($_pendingItemId === id && $_itemsPending)`,
-		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.') $_boardError = '';`,
+		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.' || $_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
 		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) hi.value = ''; } $_submitConflict = false; $_error = ''; f?.requestSubmit();`,
