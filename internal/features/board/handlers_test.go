@@ -648,6 +648,18 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(html, `data-confirm-delete`) || !strings.Contains(html, `$_confirmReplay = true`) {
 		t.Fatal("rendered click handlers do not arm Delete and Replay confirmation")
 	}
+	delFormStart := strings.Index(html, `id="delete-form-item-1"`)
+	if delFormStart < 0 {
+		t.Fatal("rendered HTML missing delete form")
+	}
+	delFormEnd := strings.Index(html[delFormStart:], "</form>")
+	if delFormEnd < 0 {
+		t.Fatal("rendered delete form has no closing tag")
+	}
+	delFormHTML := html[delFormStart : delFormStart+delFormEnd]
+	if !strings.Contains(delFormHTML, `delete-native-btn`) || !strings.Contains(delFormHTML, `data-attr:style="'display: none'"`) {
+		t.Fatal("rendered delete form missing native submit fallback that hides after initialization")
+	}
 	nativeHTML := html
 	props.Board.CanReplay = true
 	props.Board.ReplayFailed = true

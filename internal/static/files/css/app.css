@@ -536,6 +536,12 @@
       }
     }
 
+    /* Without Datastar the trigger stays disabled; hide it so the native
+       submit fallback is the only delete control. */
+    .delete-trigger-btn:disabled {
+      display: none;
+    }
+
     /* Once the delete POST is in flight, Cancel can no longer dismiss
        the confirmation (the click handler ignores it): hide it instead
        of leaving a focusable dead control. */
