@@ -147,7 +147,7 @@ func formatEventTime(raw string) string {
 	if err != nil {
 		return raw
 	}
-	return t.Local().Format(time.TimeOnly)
+	return t.Local().Format("15:04:05 -07:00")
 }
 
 func renameDraftTitle(item *zz.ItemModel, board BoardView) string {
