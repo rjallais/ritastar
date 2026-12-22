@@ -320,6 +320,41 @@ var (
 
 var errStoreBusy = errors.New("NATS store is busy")
 
+// reserveWaitProbe holds per-key listeners invoked when a reserveStore
+// caller commits to waiting on a busy reservation. Test-only
+// instrumentation for deterministic wait-boundary synchronization.
+var reserveWaitProbe struct {
+	mu  sync.Mutex
+	fns map[string]map[*reserveWaitListener]struct{}
+}
+
+type reserveWaitListener struct{ fn func() }
+
+// reserveWaitNotify registers fn to run when a reserveStore caller commits
+// to waiting under reservation key dir, and returns an unregister func.
+func reserveWaitNotify(dir string, fn func()) func() {
+	l := &reserveWaitListener{fn: fn}
+	reserveWaitProbe.mu.Lock()
+	defer reserveWaitProbe.mu.Unlock()
+	if reserveWaitProbe.fns == nil {
+		reserveWaitProbe.fns = map[string]map[*reserveWaitListener]struct{}{}
+	}
+	if reserveWaitProbe.fns[dir] == nil {
+		reserveWaitProbe.fns[dir] = map[*reserveWaitListener]struct{}{}
+	}
+	reserveWaitProbe.fns[dir][l] = struct{}{}
+	return func() {
+		reserveWaitProbe.mu.Lock()
+		defer reserveWaitProbe.mu.Unlock()
+		if fns := reserveWaitProbe.fns[dir]; fns != nil {
+			delete(fns, l)
+			if len(fns) == 0 {
+				delete(reserveWaitProbe.fns, dir)
+			}
+		}
+	}
+}
+
 type storeReservation struct {
 	done      chan struct{}
 	closeOnce sync.Once
@@ -624,6 +659,15 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 		timer := time.NewTimer(wait)
+		reserveWaitProbe.mu.Lock()
+		listeners := make([]*reserveWaitListener, 0, len(reserveWaitProbe.fns[dir]))
+		for l := range reserveWaitProbe.fns[dir] {
+			listeners = append(listeners, l)
+		}
+		reserveWaitProbe.mu.Unlock()
+		for _, l := range listeners {
+			l.fn()
+		}
 		select {
 		case <-current.done:
 			// The previous owner released. Re-read the directory so the
