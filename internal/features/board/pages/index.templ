@@ -621,6 +621,12 @@ templ BoardRegion(board BoardView, seq, gen, src uint64) {
 													aria-label={ fmt.Sprintf("Cancel delete %s", item.Title) }
 													data-cancel-delete={ item.Id }
 												>Cancel</button>
+												<button
+													type="submit"
+													class="ui-button ui-critical ui-filled ui-small delete-native-btn"
+													aria-label={ fmt.Sprintf("Delete %s", item.Title) }
+													data-attr:style="'display: none'"
+												>Delete</button>
 											</form>
 										</div>
 									}
