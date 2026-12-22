@@ -674,6 +674,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `replay=failed`) {
 		t.Fatal("replay recovery stream URL must preserve the recovery marker across reconnects")
 	}
+	if !strings.Contains(recoveryHTML, `data-stream-url=`) || !strings.Contains(recoveryHTML, `ritastar-stream-reconnect`) {
+		t.Fatal("rendered page must carry a reconnectable stream URL and reconnect handler")
+	}
 	view := props.Board
 	view.CanReplay = true
 	view.ReplayFailed = true
