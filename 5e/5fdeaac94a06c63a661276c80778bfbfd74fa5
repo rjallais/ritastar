@@ -1,0 +1,21 @@
+internal/features/board/pages/index.templ
+  s_adcf0f2211ce05::t_5c95acad9aeed5 213
+internal/features/board/pages/index_templ.go
+  s_adcf0f2211ce05::t_a8d83346a13105 262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e5fdeaac94a06c63a661276c80778bfbfd74fa5",
+  "prompts": {},
+  "sessions": {
+    "s_adcf0f2211ce05": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "chestnut-broker",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
