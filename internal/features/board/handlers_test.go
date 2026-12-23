@@ -683,6 +683,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
+	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamRetry = 0; }") {
+		t.Fatal("only a delivered board patch should reset the stream retry backoff")
+	}
 	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
 		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") {
 		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget")
