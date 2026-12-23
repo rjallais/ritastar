@@ -683,8 +683,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
-	if !strings.Contains(recoveryHTML, "attempt > 10") {
-		t.Fatal("automatic stream reconnects must stop after the bounded retry budget")
+	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
+		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") {
+		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget")
 	}
 	view := props.Board
 	view.CanReplay = true
