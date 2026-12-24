@@ -214,6 +214,7 @@ func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
+	defer release()
 	// Explicit reset: rename the old directory aside so its inode remains
 	// allocated while the recreated store receives a distinct inode.
 	retired := filepath.Join(base, "retired")
@@ -326,10 +327,10 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 		t.Fatalf("first reserve: %v", err)
 	}
 	type result struct {
-		res  *storeReservation
-		rel  func()
-		key  string
-		err  error
+		res *storeReservation
+		rel func()
+		key string
+		err error
 	}
 	done := make(chan result, 1)
 	waiting := make(chan struct{}, 1)
@@ -510,6 +511,7 @@ func TestResettingMatchesAcrossKeyRepresentations(t *testing.T) {
 		existing.resetting = true
 	}
 	storeReserveMu.Unlock()
+	clearResetIdentity(k, r)
 	// Remove the directory so the key changes representation, then request
 	// the same store: the resetting owner must still contend.
 	if err := os.RemoveAll(store); err != nil {
@@ -550,6 +552,7 @@ func TestResettingAliasMissingStoreStillMatches(t *testing.T) {
 		existing.resetting = true
 	}
 	storeReserveMu.Unlock()
+	clearResetIdentity(k, r)
 	// Remove the store: the alias path is now missing.
 	if err := os.RemoveAll(store); err != nil {
 		t.Fatal(err)
@@ -621,6 +624,7 @@ func TestResettingAliasStillContends(t *testing.T) {
 	// Simulate the removal window: the backing jetstream directory is gone,
 	// so the alias key resolves through an ancestor and the backing inode is
 	// no longer directly observable; the resetting reservation must still
+	clearResetIdentity(k, r)
 	// contend via the logical-store match.
 	if err := os.RemoveAll(filepath.Join(real, "jetstream")); err != nil {
 		t.Fatal(err)
@@ -715,12 +719,20 @@ func TestResetExclusiveWhileReplacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	_, release, _, err := reserveStore(k, i, time.Second, k)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
-	// Simulate the reset: remove + recreate, then the owner publishes the
-	// new identity in place (as Start does after the refresh block).
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Simulate the reset: clear pre-removal identity before RemoveAll so the
+	// freed inode cannot collide with unrelated parallel stores, recreate, and
+	// publish the new identity in place (as Start does after the refresh block).
+	clearResetIdentity(k, r)
 	if err := os.RemoveAll(store); err != nil {
 		t.Fatal(err)
 	}
@@ -729,9 +741,10 @@ func TestResetExclusiveWhileReplacing(t *testing.T) {
 	}
 	k2, i2 := storeReservationKey(store)
 	storeReserveMu.Lock()
-	if existing, ok := storeReservations[k]; ok && existing != nil {
+	if existing, ok := storeReservations[k]; ok && existing == r {
 		existing.info = i2
 		existing.identity = identityOf(i2)
+		existing.resetting = false
 	}
 	storeReserveMu.Unlock()
 	// While the owner still holds the key, a concurrent start contends.
@@ -1125,5 +1138,103 @@ func TestStoreReservationBlocksUntilReleased(t *testing.T) {
 		t.Fatalf("reserveStore after release: %v", err)
 	} else {
 		releaseAgain()
+	}
+}
+
+// Clearing the pre-removal backing identity before RemoveAll ensures a freed
+// inode recycled by the OS for a completely unrelated store never triggers a
+// false errStoreBusy collision, while the resetting store itself still contends.
+func TestClearDataResetDoesNotBlockUnrelatedStoreOnReusedInode(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(storeB, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store A itself must still contend during the removal window.
+	kA2, _ := storeReservationKey(storeA)
+	if _, _, _, err := reserveStore(kA2, nil, 10*time.Millisecond, storeA); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting storeA was bypassed: %v", err)
+	}
+
+	// An unrelated store B whose directory synthetically reuses store A's
+	// freed FileInfo/inode must NOT collide with store A's resetting entry.
+	kB, _ := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iA, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("unrelated storeB blocked by freed inode of resetting storeA: %v", err)
+	}
+	releaseB()
+}
+
+// Clearing the pre-removal backing identity must still exclude a concurrent
+// start whose jetstream child symlinks to the resetting store's jetstream dir,
+// both before and after RemoveAll runs.
+func TestClearDataResetExcludesJetStreamChildAlias(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(storeA, "jetstream"), filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+
+	// Before RemoveAll: B/jetstream -> A/jetstream must still be excluded.
+	kB, iB := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("jetstream-child alias bypassed resetting reservation before removal: %v", err)
+	}
+
+	// After RemoveAll: B/jetstream is a dangling symlink to A/jetstream and
+	// must remain excluded while storeA holds the resetting reservation.
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+	kB2, iB2 := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB2, iB2, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("jetstream-child alias bypassed resetting reservation after removal: %v", err)
 	}
 }

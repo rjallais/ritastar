@@ -359,7 +359,7 @@ type storeReservation struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	info      os.FileInfo
-	tail string
+	tail      string
 	// identity is the backing identity (device+inode) the reservation was
 	// acquired for. A recreated directory keeps the reservation's key but
 	// gains a new identity, so a later start on the new inode is not
@@ -380,6 +380,11 @@ type storeReservation struct {
 	// during removal (the key root becomes an ancestor with the store as
 	// its missing child).
 	storeDir string
+	// jetstreamPath is the resolved logical path of "<storeDir>/jetstream"
+	// (following any JetStream-child symlink). Kept across clearResetIdentity
+	// so a resetting store still excludes JetStream-child symlink aliases
+	// without retaining the retired inode.
+	jetstreamPath string
 }
 
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
@@ -506,6 +511,63 @@ func sameStoreDir(storedDir, storeDir string) bool {
 // storeDir from the live filesystem so a wait that coincided with the
 // directory being created observes the new representation rather than a
 // stale ancestor key.
+// logicalJetstreamPath resolves the logical backing path of "<storeDir>/jetstream",
+// following any symlink on storeDir or its jetstream child (including dangling
+// symlinks or missing suffixes during ClearData removal). Non-absolute synthetic
+// keys return "".
+func logicalJetstreamPath(storeDir string) string {
+	if storeDir == "" {
+		return ""
+	}
+	path, _, hadSep := strings.Cut(storeDir, "\x00")
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	jsPath := clean
+	if !hadSep || filepath.Base(clean) != "jetstream" {
+		jsPath = filepath.Join(clean, "jetstream")
+	}
+	if resolved, err := walkSymlinkPath(jsPath, nil, true); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	prefix, missing := splitExistingPrefix(jsPath)
+	return filepath.Clean(prefix + missing)
+}
+
+// sameReservationTarget reports whether candidate covers the same logical store
+// as storeDir, either at the store root or via a JetStream-child symlink alias.
+func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
+	if sameStoreDir(candidate.storeDir, storeDir) {
+		return true
+	}
+	if (candidate.resetting || candidate.tail != ".") && candidate.jetstreamPath != "" {
+		if target := logicalJetstreamPath(storeDir); target != "" && target == candidate.jetstreamPath {
+			return true
+		}
+	}
+	return false
+}
+
+// clearResetIdentity drops the pre-removal FileInfo and inode identity from a
+// resetting reservation immediately before os.RemoveAll unlinks storeDir.
+// Without clearing, the freed inode can be recycled by the OS for a completely
+// unrelated store created concurrently, causing a false backing-identity
+// collision in reserveStore or post-creation publication. Concurrent starts on
+// the same store or its symlink aliases remain blocked via resetting +
+// sameStoreDir.
+func clearResetIdentity(key string, res *storeReservation) {
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
+		if jsPath := logicalJetstreamPath(existing.storeDir); jsPath != "" {
+			existing.jetstreamPath = jsPath
+		}
+		existing.info = nil
+		existing.identity = identityKey{}
+	}
+	storeReserveMu.Unlock()
+}
+
 func currentReservationKey(storeDir string) (string, os.FileInfo, error) {
 	if storeDir == "" {
 		return "", nil, nil
@@ -580,7 +642,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					current, busy = candidate, true
 					break
 				}
-				if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
+				if (candidate.resetting || candidate.tail != tail) && sameReservationTarget(candidate, storeDir) {
 					current, busy = candidate, true
 					break
 				}
@@ -613,7 +675,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 							current, busy = candidate, true
 							break
 						}
-						if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
+						if (candidate.resetting || candidate.tail != tail) && sameReservationTarget(candidate, storeDir) {
 							current, busy = candidate, true
 							break
 						}
@@ -638,7 +700,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				}
 			}
 			if !busy {
-				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir}
+				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJetstreamPath(storeDir)}
 				storeReservations[mapKey] = reservation
 				storeReserveMu.Unlock()
 				return reservation, func() {
@@ -908,6 +970,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if err := syncChain(resolvedExisting); err != nil {
 				return nil, err
 			}
+			clearResetIdentity(reservationKey, reservation)
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
@@ -1025,6 +1088,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						existing.info = info
 						existing.identity = identityOf(info)
 						existing.storeDir = resolvedDir
+						existing.jetstreamPath = logicalJetstreamPath(resolvedDir)
 					}
 					storeReserveMu.Unlock()
 				}
@@ -1055,7 +1119,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						newID := identityOf(newInfo)
 						_, targetTail, _ := strings.Cut(newKey, "\x00")
 						for _, candidate := range storeReservations {
-							if candidate == existing || candidate == nil || !tailsMatch(candidate.tail, targetTail) {
+							if candidate == existing || candidate == nil {
+								continue
+							}
+							if candidate.resetting && sameReservationTarget(candidate, storeDir) {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+							if !tailsMatch(candidate.tail, targetTail) {
 								continue
 							}
 							if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
@@ -1106,6 +1177,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						existing.info = newInfo
 						existing.identity = identityOf(newInfo)
 						existing.storeDir = storeDir
+						existing.jetstreamPath = logicalJetstreamPath(storeDir)
 						if cfg.ClearData && explicitStoreDir {
 							existing.resetting = false
 						}
