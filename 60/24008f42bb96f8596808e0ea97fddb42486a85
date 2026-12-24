@@ -1,0 +1,20 @@
+internal/features/board/handlers.go
+  h_5f9163df4afaee 1055,1149-1177,1285-1287,1339,1347-1349
+internal/features/board/handlers_test.go
+  h_5f9163df4afaee 9,688-689,691,693-697,2109-2262
+internal/features/board/pages/index.templ
+  h_5f9163df4afaee 86,130,214
+internal/features/board/pages/index_templ.go
+  h_5f9163df4afaee 95,141,257,263,290,309,327,360,383,414,432,460,473,532,545,558,571,592,639,670,683,710,723,736,754,777,790,803,816,829,842,855,868,881,894,907,920,933,946,959,972,990,1008,1021,1034,1047,1060,1073,1086,1099,1112,1125,1138,1162,1176,1189,1222,1235,1248,1261,1274,1292,1305,1318,1344,1357,1370,1396,1409,1422,1435,1448,1461,1474,1487,1508,1521,1534,1547,1560,1573,1586,1622,1666,1679,1692,1705,1718,1731,1744
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6024008f42bb96f8596808e0ea97fddb42486a85",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
