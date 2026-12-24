@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -684,12 +685,16 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
 	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; host._streamRetry = 0; }") ||
-		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; }") {
-		t.Fatal("board patches reset retry backoff while signal patches only mark the stream admitted")
+		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { if ($_streamSynced) { host._streamSynced = true; host._streamRetry = 0; } }") {
+		t.Fatal("board patches and explicit _streamSynced signals reset retry backoff while admission signals alone do not")
 	}
-	if !strings.Contains(recoveryHTML, "host._streamSawSignal && Date.now() - (host._streamOpenedAt || 0) > 5000") ||
+	if !strings.Contains(recoveryHTML, "const streamHealthy = host._streamSawBoard || host._streamSynced || $_streamSynced;") ||
 		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
-		t.Fatal("a signal-only stream must stay open before the finished handler resets the stream retry backoff")
+		t.Fatal("the finished handler must reset retry backoff only after a board patch or explicit _streamSynced acknowledgment")
+	}
+	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
+		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
+		t.Fatal("non-transient 4xx stream responses must suppress automatic retries")
 	}
 	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
 		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") {
@@ -2099,5 +2104,159 @@ func TestReadCommandInputRejectsRepeatedClientID(t *testing.T) {
 	sigs, err = h.readCommandInput(httptest.NewRecorder(), omittedJSON, true)
 	if err != nil || sigs.ClientID != "" {
 		t.Fatalf("omitted JSON clientId = (%+v, %v), want ClientID=\"\"", sigs, err)
+	}
+}
+
+func TestStreamEmitsSyncedSignalWhenInitialRenderIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "board.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:     "127.0.0.1",
+		Port:     -1,
+		StoreDir: filepath.Join(t.TempDir(), "nats"),
+		Logger:   log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-synced", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-synced"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	reqCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	target := fmt.Sprintf("/board/stream?d=prime&s=999&g=%d&src=%d", svc.rebuildGeneration(), uint64(svc.streamIdentityNS.Load()))
+	req := httptest.NewRequest(http.MethodGet, target, nil).WithContext(reqCtx)
+	rec := newSynchronizedStreamWriter()
+	done := make(chan struct{})
+	go func() { defer close(done); h.Stream(rec, req) }()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		body := rec.String()
+		if strings.Contains(body, `"_streamSynced":true`) {
+			if !strings.Contains(body, `"_streamState":"live"`) {
+				t.Fatalf("stream omitted live signal before _streamSynced: %s", body)
+			}
+			if strings.Contains(body, "datastar-patch-elements") {
+				t.Fatalf("ahead-of-state reconnect must skip PatchElements, got: %s", body)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("stream did not stop after request cancellation")
+			}
+			return
+		}
+		select {
+		case <-done:
+			t.Fatalf("stream exited before emitting _streamSynced: %s", rec.String())
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatalf("timed out waiting for _streamSynced signal: %s", rec.String())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestStreamDoesNotEmitSyncedSignalOnInitialRenderError(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, err := db.Open(ctx, filepath.Join(t.TempDir(), "board.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:     "127.0.0.1",
+		Port:     -1,
+		StoreDir: filepath.Join(t.TempDir(), "nats"),
+		Logger:   log,
+	})
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("rita.New: %v", err)
+	}
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-render-err", Storage: jetstream.MemoryStorage})
+	if err != nil {
+		_ = store.Close()
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-render-err"))
+	t.Cleanup(func() {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = svc.Close(closeCtx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		_ = store.Close()
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	// Close SQLite after startup so stream admission succeeds (sending the live
+	// signal), then the initial board snapshot fails with render_error.
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	req := httptest.NewRequest(http.MethodGet, "/board/stream?d=prime", nil).WithContext(ctx)
+	rec := newSynchronizedStreamWriter()
+	h.Stream(rec, req)
+
+	body := rec.String()
+	if !strings.Contains(body, `"_streamState":"live"`) {
+		t.Fatalf("expected admission live signal before render error, got: %s", body)
+	}
+	if strings.Contains(body, `"_streamSynced":true`) {
+		t.Fatalf("render-error stream must not emit _streamSynced: %s", body)
+	}
+	if strings.Contains(body, "datastar-patch-elements") {
+		t.Fatalf("render-error stream must not emit board patch: %s", body)
 	}
 }

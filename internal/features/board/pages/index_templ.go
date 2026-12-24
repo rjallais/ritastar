@@ -92,6 +92,7 @@ type formSignals struct {
 	AcceptedDeleteIDs   []string                     `json:"_acceptedDeleteIds"`
 	AccessMismatch      bool                         `json:"_accessMismatch"`
 	StreamState         string                       `json:"_streamState"`
+	StreamSynced        bool                         `json:"_streamSynced"`
 	ConfirmReplay       bool                         `json:"_confirmReplay"`
 	CreateAcked         bool                         `json:"_createAcked"`
 	SubmitConflict      bool                         `json:"_submitConflict"`
@@ -137,7 +138,7 @@ func initialSignalsJSON(props IndexProps) string {
 	}
 	raw, err := json.Marshal(sigs)
 	if err != nil {
-		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_boardNotice":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_renameSaved":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_deleteAcked":{},"_deleteStale":{},"_acceptedDeleteIds":[],"_accessMismatch":false,"_streamState":"connecting","_confirmReplay":false,"_createAcked":false,"_submitConflict":false,"_replayPendingResult":false}`
+		return `{"title":"","actor":"anonymous","_error":"","_boardError":"","_boardNotice":"","_statusNotice":"","_editingId":"","_renameErrors":{},"_pendingRenameIds":[],"_renameAcked":{},"_renameSaved":{},"_lastRenameId":"","_pendingItemId":"","_pendingDeleteId":"","_deleteAcked":{},"_deleteStale":{},"_acceptedDeleteIds":[],"_accessMismatch":false,"_streamState":"connecting","_streamSynced":false,"_confirmReplay":false,"_createAcked":false,"_submitConflict":false,"_replayPendingResult":false}`
 	}
 	return string(raw)
 }
@@ -253,13 +254,13 @@ func Index(props IndexProps) templ.Component {
 			var templ_7745c5c3_Var3 string
 			templ_7745c5c3_Var3, templ_7745c5c3_Err = templruntime.NewAttributeExpression(initialSignalsJSON(props)).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 210, Col: 43}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 211, Col: 43}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var3)
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "\" data-effect=\"if ($_accessMismatch) window.location.href = '/'\" data-on:focusin__window=\"const h = document.getElementById('board-stream-host'); if (h) { const row = evt.target?.closest?.('#items-list > li.item-row'); if (row && row.id.startsWith('item-')) { const rid = row.id.slice('item-'.length); const rows = [...document.querySelectorAll('#items-list > li.item-row')]; const idx = rows.indexOf(row); const candidates = [...rows.slice(idx + 1), ...rows.slice(0, idx).reverse()].map(r => r.id.slice('item-'.length)); h._delFocus = { [rid]: { id: rid, active: true, el: evt.target, elId: evt.target?.id || '', candidates } }; } else { h._delFocus = {}; } }\" data-on:datastar-fetch__window=\"const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-region' && t === 'datastar-patch-elements') { const host = document.getElementById('board-stream-host'); const region = document.getElementById('board-region'); if (host && region) { const u = new URL(host.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); host.setAttribute('data-stream-url', u.pathname + u.search); } return; } if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.href = '/'; return; } const host = d.el; if (t === 'started') { host._streamInflight = (host._streamInflight || 0) + 1; host._streamOpenedAt = Date.now(); host._streamSawBoard = false; host._streamSawSignal = false; clearTimeout(host._streamTimer); host._streamTimer = null; $_streamState = 'connecting'; } else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; host._streamRetry = 0; } else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; } else if (t === 'retrying') { $_streamState = 'reconnecting'; } else if (t === 'error' || t === 'retries-failed') { host._streamBadStatus = t === 'error' ? String(d.argsRaw?.status ?? '') : ''; $_streamState = 'offline'; } else if (t === 'finished') { host._streamInflight = Math.max(0, (host._streamInflight || 0) - 1); const badStatus = host._streamBadStatus || ''; host._streamBadStatus = ''; const streamHealthy = host._streamSawBoard || (host._streamSawSignal && Date.now() - (host._streamOpenedAt || 0) > 5000); host._streamSawBoard = false; host._streamSawSignal = false; if (streamHealthy) host._streamRetry = 0; if (host._streamPaused) { $_streamState = 'reconnecting'; if (!document.hidden && host.isConnected) { host._streamPaused = false; host.dispatchEvent(new Event('ritastar-stream-reconnect')); } return; } $_streamState = 'offline'; if ((host._streamInflight || 0) === 0 && badStatus !== '401' && badStatus !== '403') { const attempt = (host._streamRetry = Math.min((host._streamRetry || 0) + 1, 11)); const delay = (attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)) * (0.5 + Math.random()); $_streamState = 'reconnecting'; clearTimeout(host._streamTimer); host._streamTimer = setTimeout(() => { host._streamTimer = null; if (!host.isConnected || (host._streamInflight || 0) > 0) return; if (document.hidden) { if (!host._streamVisWait) { host._streamVisWait = true; document.addEventListener('visibilitychange', () => { host._streamVisWait = false; if (!document.hidden && host.isConnected && !(host._streamInflight > 0)) host.dispatchEvent(new Event('ritastar-stream-reconnect')); }, {once: true}); } return; } host.dispatchEvent(new Event('ritastar-stream-reconnect')); }, delay); } } return; } if (id === 'new-item-form') { if (t === 'started') { $_statusNotice = ''; $_createAcked = false; } if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.'; if ($_error === '' && $title === '') { d.el._unresolvedSubmit = undefined; const hi = d.el.elements.namedItem('clientId'); if (hi) hi.value = ''; const a = d.el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const ti = d.el.elements.namedItem('title'); if (ti) ti.defaultValue = ''; d.el.reset(); } } else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; } else if ($_error === '' && !$_submitConflict) $_boardError = 'Could not confirm the new item. Check the board or try again.'; $_createAcked = false; } if (t === 'error' || t === 'retries-failed') { const st = String(d.argsRaw?.status ?? ''); if (t === 'error' && st === '409') { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit.conflict = true; $_submitConflict = true; $_error = 'This submission ID is already in use, so resending it will fail. Start a new submission to append this as a separate item.'; } else if (t === 'error' && st === '413') { d.el._unresolvedSubmit = undefined; $_error = 'Request is too large to send. Shorten the title or actor name and try again.'; } else $_boardError = 'Could not confirm the new item. Check the board or try again.'; } return; } if (id === 'replay-form') { if (t === 'started') { d.el._replayStarted = true; d.el._replayFailed = false; $_replayPendingResult = false; $_statusNotice = ''; } if (t === 'error' || t === 'retries-failed') { d.el._replayFailed = true; $_boardError = 'Could not confirm the read-model replay. Try again.'; } if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); const h = document.getElementById('board-stream-host'); const hasAck = !!($_renameAcked && Object.hasOwn($_renameAcked, renameId) && $_renameAcked[renameId] != null && $_renameAcked[renameId] !== false); const hasRenameErr = !!($_renameErrors && Object.hasOwn($_renameErrors, renameId) && $_renameErrors[renameId]); if (t === 'finished' && !hasAck && !hasRenameErr && !d.el._renameTooLarge) { $_boardError = 'Could not confirm the rename. Check the board or try again.'; if (h) h._renameAlertOwner = renameId; } if (t === 'finished' || t === 'error' || t === 'retries-failed') { const saved = ($_renameSaved && Object.hasOwn($_renameSaved, renameId)) ? $_renameSaved[renameId] : null; const savedEpochStr = (saved && typeof saved === 'object' && saved.epoch != null && saved.epoch !== '') ? String(saved.epoch) : ''; const sum = document.getElementById('rename-summary-' + renameId); const rowEpochStr = sum?.dataset.epoch ?? ''; const ackVal = hasAck ? $_renameAcked[renameId] : null; const ackEpochStr = (typeof ackVal === 'number' || (typeof ackVal === 'string' && ackVal !== '')) ? String(ackVal) : savedEpochStr; const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr; if (hasAck && h?._renameAlertOwner === renameId && ($_boardError === 'Could not confirm the rename. Check the board or try again.' || $_boardError === 'Rename rejected: request is too large to send. Shorten the title or actor name and try again.')) { $_boardError = ''; delete h._renameAlertOwner; } if (hasAck && !hasRenameErr && epochMatches) { if (h?._renameDrafts) delete h._renameDrafts[renameId]; if ($_editingId === renameId) { $_editingId = ''; const det = document.getElementById('rename-panel-' + renameId); const restoreFocus = det?.contains(document.activeElement); if (det) det.open = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('rename-summary-' + renameId)?.focus()); } } if (saved && (rowEpochStr === '' || savedEpochStr !== rowEpochStr)) { const nextSaved = { ...$_renameSaved }; delete nextSaved[renameId]; $_renameSaved = nextSaved; } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if (hasAck) { const acks = { ...$_renameAcked }; delete acks[renameId]; $_renameAcked = acks; } } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; if (t === 'error' && String(d.argsRaw?.status) === '413') { d.el._renameTooLarge = true; $_boardError = 'Rename rejected: request is too large to send. Shorten the title or actor name and try again.'; if (h) h._renameAlertOwner = renameId; } return; } if (id === 'items-list') { const h = document.getElementById('board-stream-host'); if (t === 'started') { if (!d.el._reqId && h?._itemsActiveReqId) d.el._reqId = h._itemsActiveReqId; if (d.el._delId === undefined) d.el._delId = $_pendingDeleteId; d.el._delRejected = false; d.el._hadStatus = false; return; } if (t === 'datastar-patch-signals' || t === 'datastar-patch-elements' || (d.argsRaw?.status != null && String(d.argsRaw.status) !== '')) d.el._hadStatus = true; const isCurrent = !h || !h._itemsActiveReqId || !d.el._reqId || d.el._reqId === h._itemsActiveReqId; const delId = (d.el._delId !== undefined && d.el._delId !== '') ? d.el._delId : (isCurrent ? $_pendingDeleteId : ''); if (t === 'finished' && delId) { if ($_deleteAcked && Object.hasOwn($_deleteAcked, delId) && $_deleteAcked[delId] != null) { const r = document.getElementById('item-' + delId); const sum = r?.querySelector('summary[data-epoch]'); if (r && sum && sum.dataset.epoch !== undefined && sum.dataset.epoch !== '' && String($_deleteAcked[delId]) === sum.dataset.epoch) { $_acceptedDeleteIds = [...new Set([...($_acceptedDeleteIds || []), delId])]; r.setAttribute('data-delete-accepted', 'true'); } const acks = { ...$_deleteAcked }; delete acks[delId]; $_deleteAcked = acks; } else if ($_deleteStale && Object.hasOwn($_deleteStale, delId) && $_deleteStale[delId]) { const r = document.getElementById('item-' + delId); const sum = r?.querySelector('summary[data-epoch]'); const staleVal = $_deleteStale[delId]; const staleEpochMatch = (typeof staleVal === 'string' || typeof staleVal === 'number') ? (!!sum && sum.dataset.epoch !== undefined && sum.dataset.epoch !== '' && String(staleVal) === sum.dataset.epoch) : true; if (isCurrent && staleEpochMatch && r && r.hasAttribute('data-confirm-delete')) { const aeDel = document.activeElement; const confirmFocused = !!aeDel && r.contains(aeDel) && (aeDel.id === 'delete-confirm-' + delId || aeDel.dataset?.cancelDelete === delId); r.removeAttribute('data-confirm-delete'); if (confirmFocused) { requestAnimationFrame(() => { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) document.getElementById('delete-trigger-' + delId)?.focus(); }); } } const stales = { ...$_deleteStale }; delete stales[delId]; $_deleteStale = stales; } else if (!d.el._delRejected) { if (isCurrent) $_boardError = 'Could not confirm the delete. Check the board or try again.'; } } else if (t === 'finished' && !delId && isCurrent && !d.el._delRejected && !d.el._hadStatus) { $_boardError = 'Could not confirm the update. Check the board or try again.'; } if (isCurrent && (t === 'error' || t === 'retries-failed')) { if (delId && t === 'error' && d.argsRaw?.status != null && String(d.argsRaw.status) !== '') d.el._delRejected = true; $_boardError = 'Could not confirm the update. Check the board or try again.'; if (t === 'error' && String(d.argsRaw?.status) === '413') $_boardError = 'Request is too large to send. Shorten the actor name and try again.'; } if ((t === 'finished' || t === 'error' || t === 'retries-failed') && isCurrent) { $_pendingDeleteId = ''; $_pendingItemId = ''; } }\"><p class=\"ui-sr-only\" role=\"status\" aria-live=\"polite\" data-text=\"$_statusNotice\"></p>")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 2, "\" data-effect=\"if ($_accessMismatch) window.location.href = '/'\" data-on:focusin__window=\"const h = document.getElementById('board-stream-host'); if (h) { const row = evt.target?.closest?.('#items-list > li.item-row'); if (row && row.id.startsWith('item-')) { const rid = row.id.slice('item-'.length); const rows = [...document.querySelectorAll('#items-list > li.item-row')]; const idx = rows.indexOf(row); const candidates = [...rows.slice(idx + 1), ...rows.slice(0, idx).reverse()].map(r => r.id.slice('item-'.length)); h._delFocus = { [rid]: { id: rid, active: true, el: evt.target, elId: evt.target?.id || '', candidates } }; } else { h._delFocus = {}; } }\" data-on:datastar-fetch__window=\"const d = evt.detail; if (!d || !d.el) return; const id = d.el.id; const t = d.type; if (id === 'board-region' && t === 'datastar-patch-elements') { const host = document.getElementById('board-stream-host'); const region = document.getElementById('board-region'); if (host && region) { const u = new URL(host.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); host.setAttribute('data-stream-url', u.pathname + u.search); } return; } if (id === 'board-stream-host') { if ($_accessMismatch && (t === 'finished' || t === 'error' || t === 'retries-failed')) { window.location.href = '/'; return; } const host = d.el; if (t === 'started') { host._streamInflight = (host._streamInflight || 0) + 1; host._streamSawBoard = false; host._streamSynced = false; $_streamSynced = false; clearTimeout(host._streamTimer); host._streamTimer = null; $_streamState = 'connecting'; } else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; host._streamRetry = 0; } else if (t === 'datastar-patch-signals') { if ($_streamSynced) { host._streamSynced = true; host._streamRetry = 0; } } else if (t === 'retrying') { $_streamState = 'reconnecting'; } else if (t === 'error' || t === 'retries-failed') { host._streamBadStatus = t === 'error' ? String(d.argsRaw?.status ?? '') : ''; $_streamState = 'offline'; } else if (t === 'finished') { host._streamInflight = Math.max(0, (host._streamInflight || 0) - 1); const badStatus = host._streamBadStatus || ''; host._streamBadStatus = ''; const streamHealthy = host._streamSawBoard || host._streamSynced || $_streamSynced; host._streamSawBoard = false; host._streamSynced = false; $_streamSynced = false; if (streamHealthy) host._streamRetry = 0; if (host._streamPaused) { $_streamState = 'reconnecting'; if (!document.hidden && host.isConnected) { host._streamPaused = false; host.dispatchEvent(new Event('ritastar-stream-reconnect')); } return; } $_streamState = 'offline'; const statusCode = Number(badStatus); const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429; if ((host._streamInflight || 0) === 0 && !nonRetryable4xx) { const attempt = (host._streamRetry = Math.min((host._streamRetry || 0) + 1, 11)); const delay = (attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)) * (0.5 + Math.random()); $_streamState = 'reconnecting'; clearTimeout(host._streamTimer); host._streamTimer = setTimeout(() => { host._streamTimer = null; if (!host.isConnected || (host._streamInflight || 0) > 0) return; if (document.hidden) { if (!host._streamVisWait) { host._streamVisWait = true; document.addEventListener('visibilitychange', () => { host._streamVisWait = false; if (!document.hidden && host.isConnected && !(host._streamInflight > 0)) host.dispatchEvent(new Event('ritastar-stream-reconnect')); }, {once: true}); } return; } host.dispatchEvent(new Event('ritastar-stream-reconnect')); }, delay); } } return; } if (id === 'new-item-form') { if (t === 'started') { $_statusNotice = ''; $_createAcked = false; } if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.'; if ($_error === '' && $title === '') { d.el._unresolvedSubmit = undefined; const hi = d.el.elements.namedItem('clientId'); if (hi) hi.value = ''; const a = d.el.elements.namedItem('actor'); if (a) a.defaultValue = $actor; const ti = d.el.elements.namedItem('title'); if (ti) ti.defaultValue = ''; d.el.reset(); } } else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; } else if ($_error === '' && !$_submitConflict) $_boardError = 'Could not confirm the new item. Check the board or try again.'; $_createAcked = false; } if (t === 'error' || t === 'retries-failed') { const st = String(d.argsRaw?.status ?? ''); if (t === 'error' && st === '409') { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit.conflict = true; $_submitConflict = true; $_error = 'This submission ID is already in use, so resending it will fail. Start a new submission to append this as a separate item.'; } else if (t === 'error' && st === '413') { d.el._unresolvedSubmit = undefined; $_error = 'Request is too large to send. Shorten the title or actor name and try again.'; } else $_boardError = 'Could not confirm the new item. Check the board or try again.'; } return; } if (id === 'replay-form') { if (t === 'started') { d.el._replayStarted = true; d.el._replayFailed = false; $_replayPendingResult = false; $_statusNotice = ''; } if (t === 'error' || t === 'retries-failed') { d.el._replayFailed = true; $_boardError = 'Could not confirm the read-model replay. Try again.'; } if (t === 'finished' || t === 'error' || t === 'retries-failed') { const restoreFocus = document.activeElement?.id === 'replay-confirm'; $_confirmReplay = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('replay-trigger')?.focus()); } if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.'; return; } if (id.startsWith('rename-form-')) { const renameId = id.slice('rename-form-'.length); const h = document.getElementById('board-stream-host'); const hasAck = !!($_renameAcked && Object.hasOwn($_renameAcked, renameId) && $_renameAcked[renameId] != null && $_renameAcked[renameId] !== false); const hasRenameErr = !!($_renameErrors && Object.hasOwn($_renameErrors, renameId) && $_renameErrors[renameId]); if (t === 'finished' && !hasAck && !hasRenameErr && !d.el._renameTooLarge) { $_boardError = 'Could not confirm the rename. Check the board or try again.'; if (h) h._renameAlertOwner = renameId; } if (t === 'finished' || t === 'error' || t === 'retries-failed') { const saved = ($_renameSaved && Object.hasOwn($_renameSaved, renameId)) ? $_renameSaved[renameId] : null; const savedEpochStr = (saved && typeof saved === 'object' && saved.epoch != null && saved.epoch !== '') ? String(saved.epoch) : ''; const sum = document.getElementById('rename-summary-' + renameId); const rowEpochStr = sum?.dataset.epoch ?? ''; const ackVal = hasAck ? $_renameAcked[renameId] : null; const ackEpochStr = (typeof ackVal === 'number' || (typeof ackVal === 'string' && ackVal !== '')) ? String(ackVal) : savedEpochStr; const epochMatches = rowEpochStr !== '' && ackEpochStr !== '' && ackEpochStr === rowEpochStr; if (hasAck && h?._renameAlertOwner === renameId && ($_boardError === 'Could not confirm the rename. Check the board or try again.' || $_boardError === 'Rename rejected: request is too large to send. Shorten the title or actor name and try again.')) { $_boardError = ''; delete h._renameAlertOwner; } if (hasAck && !hasRenameErr && epochMatches) { if (h?._renameDrafts) delete h._renameDrafts[renameId]; if ($_editingId === renameId) { $_editingId = ''; const det = document.getElementById('rename-panel-' + renameId); const restoreFocus = det?.contains(document.activeElement); if (det) det.open = false; if (restoreFocus) requestAnimationFrame(() => document.getElementById('rename-summary-' + renameId)?.focus()); } } if (saved && (rowEpochStr === '' || savedEpochStr !== rowEpochStr)) { const nextSaved = { ...$_renameSaved }; delete nextSaved[renameId]; $_renameSaved = nextSaved; } $_pendingRenameIds = $_pendingRenameIds.filter(x => x !== renameId); if ($_lastRenameId === renameId) $_lastRenameId = ''; if (hasAck) { const acks = { ...$_renameAcked }; delete acks[renameId]; $_renameAcked = acks; } } if (t === 'error' || t === 'retries-failed') $_boardError = 'Could not confirm the update. Check the board or try again.'; if (t === 'error' && String(d.argsRaw?.status) === '413') { d.el._renameTooLarge = true; $_boardError = 'Rename rejected: request is too large to send. Shorten the title or actor name and try again.'; if (h) h._renameAlertOwner = renameId; } return; } if (id === 'items-list') { const h = document.getElementById('board-stream-host'); if (t === 'started') { if (!d.el._reqId && h?._itemsActiveReqId) d.el._reqId = h._itemsActiveReqId; if (d.el._delId === undefined) d.el._delId = $_pendingDeleteId; d.el._delRejected = false; d.el._hadStatus = false; return; } if (t === 'datastar-patch-signals' || t === 'datastar-patch-elements' || (d.argsRaw?.status != null && String(d.argsRaw.status) !== '')) d.el._hadStatus = true; const isCurrent = !h || !h._itemsActiveReqId || !d.el._reqId || d.el._reqId === h._itemsActiveReqId; const delId = (d.el._delId !== undefined && d.el._delId !== '') ? d.el._delId : (isCurrent ? $_pendingDeleteId : ''); if (t === 'finished' && delId) { if ($_deleteAcked && Object.hasOwn($_deleteAcked, delId) && $_deleteAcked[delId] != null) { const r = document.getElementById('item-' + delId); const sum = r?.querySelector('summary[data-epoch]'); if (r && sum && sum.dataset.epoch !== undefined && sum.dataset.epoch !== '' && String($_deleteAcked[delId]) === sum.dataset.epoch) { $_acceptedDeleteIds = [...new Set([...($_acceptedDeleteIds || []), delId])]; r.setAttribute('data-delete-accepted', 'true'); } const acks = { ...$_deleteAcked }; delete acks[delId]; $_deleteAcked = acks; } else if ($_deleteStale && Object.hasOwn($_deleteStale, delId) && $_deleteStale[delId]) { const r = document.getElementById('item-' + delId); const sum = r?.querySelector('summary[data-epoch]'); const staleVal = $_deleteStale[delId]; const staleEpochMatch = (typeof staleVal === 'string' || typeof staleVal === 'number') ? (!!sum && sum.dataset.epoch !== undefined && sum.dataset.epoch !== '' && String(staleVal) === sum.dataset.epoch) : true; if (isCurrent && staleEpochMatch && r && r.hasAttribute('data-confirm-delete')) { const aeDel = document.activeElement; const confirmFocused = !!aeDel && r.contains(aeDel) && (aeDel.id === 'delete-confirm-' + delId || aeDel.dataset?.cancelDelete === delId); r.removeAttribute('data-confirm-delete'); if (confirmFocused) { requestAnimationFrame(() => { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) document.getElementById('delete-trigger-' + delId)?.focus(); }); } } const stales = { ...$_deleteStale }; delete stales[delId]; $_deleteStale = stales; } else if (!d.el._delRejected) { if (isCurrent) $_boardError = 'Could not confirm the delete. Check the board or try again.'; } } else if (t === 'finished' && !delId && isCurrent && !d.el._delRejected && !d.el._hadStatus) { $_boardError = 'Could not confirm the update. Check the board or try again.'; } if (isCurrent && (t === 'error' || t === 'retries-failed')) { if (delId && t === 'error' && d.argsRaw?.status != null && String(d.argsRaw.status) !== '') d.el._delRejected = true; $_boardError = 'Could not confirm the update. Check the board or try again.'; if (t === 'error' && String(d.argsRaw?.status) === '413') $_boardError = 'Request is too large to send. Shorten the actor name and try again.'; } if ((t === 'finished' || t === 'error' || t === 'retries-failed') && isCurrent) { $_pendingDeleteId = ''; $_pendingItemId = ''; } }\"><p class=\"ui-sr-only\" role=\"status\" aria-live=\"polite\" data-text=\"$_statusNotice\"></p>")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}
@@ -286,7 +287,7 @@ func Index(props IndexProps) templ.Component {
 					var templ_7745c5c3_Var4 string
 					templ_7745c5c3_Var4, templ_7745c5c3_Err = templruntime.NewAttributeExpression(props.FormClientID).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 264, Col: 71}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 265, Col: 71}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var4)
 					if templ_7745c5c3_Err != nil {
@@ -305,7 +306,7 @@ func Index(props IndexProps) templ.Component {
 					var templ_7745c5c3_Var5 string
 					templ_7745c5c3_Var5, templ_7745c5c3_Err = templ.JoinStringErrs(props.Actor)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 268, Col: 43}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 269, Col: 43}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var5))
 					if templ_7745c5c3_Err != nil {
@@ -323,7 +324,7 @@ func Index(props IndexProps) templ.Component {
 					var templ_7745c5c3_Var6 string
 					templ_7745c5c3_Var6, templ_7745c5c3_Err = templruntime.NewAttributeExpression(formActorValue(props)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 278, Col: 40}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 279, Col: 40}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var6)
 					if templ_7745c5c3_Err != nil {
@@ -356,7 +357,7 @@ func Index(props IndexProps) templ.Component {
 				var templ_7745c5c3_Var7 string
 				templ_7745c5c3_Var7, templ_7745c5c3_Err = templruntime.NewAttributeExpression(props.FormTitle).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 301, Col: 34}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 302, Col: 34}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var7)
 				if templ_7745c5c3_Err != nil {
@@ -379,7 +380,7 @@ func Index(props IndexProps) templ.Component {
 				var templ_7745c5c3_Var8 string
 				templ_7745c5c3_Var8, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(props.TitleError != "" && !props.FormConflict)).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 310, Col: 91}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 311, Col: 91}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var8)
 				if templ_7745c5c3_Err != nil {
@@ -410,7 +411,7 @@ func Index(props IndexProps) templ.Component {
 				var templ_7745c5c3_Var9 string
 				templ_7745c5c3_Var9, templ_7745c5c3_Err = templ.JoinStringErrs(props.TitleError)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 334, Col: 27}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 335, Col: 27}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var9))
 				if templ_7745c5c3_Err != nil {
@@ -428,7 +429,7 @@ func Index(props IndexProps) templ.Component {
 					var templ_7745c5c3_Var10 string
 					templ_7745c5c3_Var10, templ_7745c5c3_Err = templruntime.NewAttributeExpression(props.FormReplacementID).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 347, Col: 41}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 348, Col: 41}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var10)
 					if templ_7745c5c3_Err != nil {
@@ -456,7 +457,7 @@ func Index(props IndexProps) templ.Component {
 			var templ_7745c5c3_Var11 string
 			templ_7745c5c3_Var11, templ_7745c5c3_Err = templruntime.NewAttributeExpression(streamURL(props.BoardDigest, accessTier(props), accountID(props), props.AuthEnabled, props.Board.ReplayFailed, props.BoardSeq, props.BoardGen, props.BoardSrc)).ResolveURL(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 385, Col: 180}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 386, Col: 180}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var11)
 			if templ_7745c5c3_Err != nil {
@@ -469,7 +470,7 @@ func Index(props IndexProps) templ.Component {
 			var templ_7745c5c3_Var12 string
 			templ_7745c5c3_Var12, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("if (!el._streamVisBound) { el._streamVisBound = true; document.addEventListener('visibilitychange', () => { if (!el.isConnected) return; if (document.hidden) { if ((el._streamInflight || 0) > 0 && !el._streamPaused) { el._streamPaused = true; el._streamController?.abort(); } } else if (el._streamPaused && (el._streamInflight || 0) === 0) { el._streamPaused = false; el.dispatchEvent(new Event('ritastar-stream-reconnect')); } }); } if (!el._delMo) { const openRename = el.querySelector('details[id^=\"rename-panel-\"][open]'); if (openRename) $_editingId = openRename.id.slice('rename-panel-'.length); el._delFocus = {}; el._renameDrafts = el._renameDrafts || Object.create(null); document.querySelectorAll('#items-list input[id^=\"rename-title-\"]').forEach(inp => { if (inp.getAttribute('aria-invalid') === 'true' || inp.value !== inp.defaultValue) { const rid = inp.id.slice('rename-title-'.length); const pan = document.getElementById('rename-panel-' + rid); const sum = document.getElementById('rename-summary-' + rid); const baseInp = pan?.querySelector('input[name=baseTitle]'); const epochInp = pan?.querySelector('input[name=epoch]'); el._renameDrafts[rid] = { title: inp.value, base: baseInp ? baseInp.value : '', epoch: (epochInp && epochInp.value !== '') ? epochInp.value : (sum?.dataset.epoch ?? '') }; } }); el._rowSeqs = Object.create(null); el._rowEpochs = Object.create(null); document.querySelectorAll('#items-list summary[data-seq]').forEach(sum => { const rid = sum.dataset.itemId; if (!rid) return; el._rowSeqs[rid] = Number(sum.dataset.seq || 0); el._rowEpochs[rid] = Number(sum.dataset.epoch || 0); }); el._delMo = new MutationObserver(() => { const region = document.getElementById('board-region'); const hasBoard = !!region; if (region) { const u = new URL(el.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); const nextGet = u.pathname + u.search; if (el.getAttribute('data-stream-url') !== nextGet) el.setAttribute('data-stream-url', nextGet); } for (const [rid, draft] of Object.entries(el._renameDrafts || {})) { const row = document.getElementById('item-' + rid); if (!row) { if (hasBoard) delete el._renameDrafts[rid]; continue; } const sum = document.getElementById('rename-summary-' + rid); const rowEpoch = sum?.dataset.epoch ?? ''; if (!draft || typeof draft !== 'object' || rowEpoch === '' || String(draft.epoch ?? '') !== rowEpoch) { if (hasBoard) delete el._renameDrafts[rid]; continue; } const inp = document.getElementById('rename-title-' + rid); if (inp && document.activeElement !== inp && inp.value !== draft.title) inp.value = draft.title; const det = document.getElementById('rename-panel-' + rid); if (det) { const baseInp = det.querySelector('input[name=baseTitle]'); if (baseInp && baseInp.value !== draft.base) baseInp.value = draft.base; const epochInp = det.querySelector('input[name=epoch]'); if (epochInp && epochInp.value !== rowEpoch) epochInp.value = rowEpoch; if (!det.open && $_editingId === rid) det.open = true; } } if (hasBoard) { const saved = $_renameSaved || {}; const savedKeys = Object.keys(saved); if (savedKeys.some(rid => !document.getElementById('item-' + rid))) { const next = {}; for (const k of savedKeys) { if (document.getElementById('item-' + k)) next[k] = saved[k]; } $_renameSaved = next; } const errs = $_renameErrors || {}; const errKeys = Object.keys(errs); if (errKeys.some(rid => !document.getElementById('item-' + rid))) { const next = {}; for (const k of errKeys) { if (document.getElementById('item-' + k)) next[k] = errs[k]; } $_renameErrors = next; } if ($_acceptedDeleteIds?.length) { const nextAccepted = $_acceptedDeleteIds.filter(aid => document.getElementById('item-' + aid)); if (nextAccepted.length !== $_acceptedDeleteIds.length) $_acceptedDeleteIds = nextAccepted; } el._rowSeqs = el._rowSeqs || Object.create(null); el._rowEpochs = el._rowEpochs || Object.create(null); const nextSeqs = Object.create(null); const nextEpochs = Object.create(null); document.querySelectorAll('#items-list summary[data-seq]').forEach(sum => { const rid = sum.dataset.itemId; if (!rid) return; const seq = Number(sum.dataset.seq || 0); nextSeqs[rid] = seq; const prev = el._rowSeqs[rid]; const saved = ($_renameSaved && Object.hasOwn($_renameSaved, rid)) ? $_renameSaved[rid] : null; const rowEpochStr = sum.dataset.epoch ?? ''; const savedEpochStr = (saved && typeof saved === 'object' && saved.epoch != null && saved.epoch !== '') ? String(saved.epoch) : ''; const epoch = Number(rowEpochStr || 0); nextEpochs[rid] = epoch; const prevEpoch = el._rowEpochs[rid]; const sourceChanged = !!saved && (rowEpochStr === '' || savedEpochStr !== rowEpochStr); const epochChanged = prevEpoch !== undefined && epoch !== prevEpoch; const regressed = prev !== undefined && seq < prev; if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x => x !== rid); } const row = document.getElementById('item-' + rid); if (row) { row.removeAttribute('data-delete-accepted'); const hadConfirm = row.hasAttribute('data-confirm-delete'); const aeDel = document.activeElement; const confirmFocused = !!aeDel && row.contains(aeDel) && (aeDel.id === 'delete-confirm-' + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute('data-confirm-delete'); if (hadConfirm && confirmFocused) { requestAnimationFrame(() => { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById('delete-trigger-' + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } } else if (saved && seq >= Number(saved.seq || 0)) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } if (epochChanged && $_renameErrors?.[rid]) { const next = { ...$_renameErrors }; delete next[rid]; $_renameErrors = next; } }); el._rowSeqs = nextSeqs; el._rowEpochs = nextEpochs; } document.querySelectorAll('#items-list details[id^=\"rename-panel-\"][open]').forEach(det => { const rid = det.id.slice('rename-panel-'.length); const sum = document.getElementById('rename-summary-' + rid); const inp = document.getElementById('rename-title-' + rid); if (!sum || !inp || sum.dataset.title === undefined) return; const rowEpochStr = sum.dataset.epoch ?? ''; const renErr = ($_renameErrors && Object.hasOwn($_renameErrors, rid)) ? $_renameErrors[rid] : null; const hasCurrentErr = !!renErr && rowEpochStr !== '' && String(renErr.epoch ?? '') === rowEpochStr; if ((el._renameDrafts && rid in el._renameDrafts) || $_pendingRenameIds?.includes(rid) || hasCurrentErr) return; const saved = ($_renameSaved && Object.hasOwn($_renameSaved, rid)) ? $_renameSaved[rid] : null; const savedEpochStr = (saved && typeof saved === 'object' && saved.epoch != null && saved.epoch !== '') ? String(saved.epoch) : ''; const title = (saved && rowEpochStr !== '' && savedEpochStr === rowEpochStr && Number(sum.dataset.seq || 0) < Number(saved.seq || 0)) ? (saved.title ?? sum.dataset.title) : sum.dataset.title; if (inp.value !== title) inp.value = title; const baseInp = det.querySelector('input[name=baseTitle]'); if (baseInp && baseInp.value !== title) baseInp.value = title; const epochInp = det.querySelector('input[name=epoch]'); if (epochInp && sum.dataset.epoch !== undefined && epochInp.value !== sum.dataset.epoch) epochInp.value = sum.dataset.epoch; }); let restoreDf = null; let movedDf = null; for (const [did, df] of Object.entries(el._delFocus || {})) { if (document.getElementById('item-' + did)) { if (df?.active) movedDf = df; continue; } delete el._delFocus[did]; if (df?.active) restoreDf = df; } const ae = document.activeElement; if (ae && ae !== document.body && ae !== document.documentElement) return; if (movedDf && !restoreDf) { requestAnimationFrame(() => { const cur = document.activeElement; if (cur && cur !== document.body && cur !== document.documentElement) return; const target = (movedDf.el && movedDf.el.isConnected) ? movedDf.el : (movedDf.elId ? document.getElementById(movedDf.elId) : null); if (target && target.isConnected) target.focus(); }); return; } if (!restoreDf) return; requestAnimationFrame(() => { const cur = document.activeElement; if (cur && cur !== document.body && cur !== document.documentElement) return; let target = null; for (const nid of restoreDf.candidates) { const r = document.getElementById('item-' + nid); if (!r || !r.isConnected) continue; target = r.hasAttribute('data-confirm-delete') ? document.getElementById('delete-confirm-' + nid) : document.getElementById('delete-trigger-' + nid); if (!target || !target.isConnected) target = document.getElementById('rename-summary-' + nid) || r.querySelector('.item-actions button, button, summary'); if (target && target.isConnected) break; target = null; } if (!target) target = document.getElementById('items-heading'); if (target && target.isConnected) target.focus(); }); }); el._delMo.observe(el, { childList: true, subtree: true, attributes: true }); } if (document.hidden) { el._streamPaused = true; $_streamState = 'reconnecting'; } else { @get('%s', {retry: 'never', openWhenHidden: true, requestCancellation: (el._streamController = new AbortController()), filterSignals: {include: /^$/}}) }", streamURL(props.BoardDigest, accessTier(props), accountID(props), props.AuthEnabled, props.Board.ReplayFailed, props.BoardSeq, props.BoardGen, props.BoardSrc))).Resolve(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 388, Col: 9628}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 389, Col: 9628}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var12)
 			if templ_7745c5c3_Err != nil {
@@ -528,7 +529,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var14 string
 		templ_7745c5c3_Var14, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(seq, 10)).Resolve(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 401, Col: 76}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 402, Col: 76}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var14)
 		if templ_7745c5c3_Err != nil {
@@ -541,7 +542,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var15 string
 		templ_7745c5c3_Var15, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(gen, 10)).Resolve(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 401, Col: 117}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 402, Col: 117}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var15)
 		if templ_7745c5c3_Err != nil {
@@ -554,7 +555,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var16 string
 		templ_7745c5c3_Var16, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(src, 10)).ResolveURL(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 401, Col: 158}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 402, Col: 158}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var16)
 		if templ_7745c5c3_Err != nil {
@@ -567,7 +568,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var17 string
 		templ_7745c5c3_Var17, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("%d open items, %d total projected, JetStream checkpoint sequence %d", board.ActiveCount, len(board.Items), board.CheckpointSeq))
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 403, Col: 145}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 404, Col: 145}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var17))
 		if templ_7745c5c3_Err != nil {
@@ -588,7 +589,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var18 string
 		templ_7745c5c3_Var18, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("%d open · %d total", board.ActiveCount, len(board.Items)))
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 415, Col: 80}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 416, Col: 80}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var18))
 		if templ_7745c5c3_Err != nil {
@@ -635,7 +636,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var19 string
 					templ_7745c5c3_Var19, templ_7745c5c3_Err = templruntime.NewAttributeExpression("item-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 441, Col: 31}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 442, Col: 31}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var19)
 					if templ_7745c5c3_Err != nil {
@@ -666,7 +667,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var22 string
 					templ_7745c5c3_Var22, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_pendingItemId === '%s' && $_itemsPending) || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s')", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 444, Col: 201}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 445, Col: 201}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var22)
 					if templ_7745c5c3_Err != nil {
@@ -679,7 +680,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var23 string
 					templ_7745c5c3_Var23, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_pendingDeleteId === '%s' && $_itemsPending) || $_acceptedDeleteIds.includes('%s')", item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 445, Col: 158}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 446, Col: 158}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var23)
 					if templ_7745c5c3_Err != nil {
@@ -706,7 +707,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var24 string
 				templ_7745c5c3_Var24, templ_7745c5c3_Err = templ.JoinStringErrs(item.Title)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 448, Col: 58}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 449, Col: 58}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var24))
 				if templ_7745c5c3_Err != nil {
@@ -719,7 +720,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var25 string
 				templ_7745c5c3_Var25, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("seq #%d", item.LastSeq))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 450, Col: 55}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 451, Col: 55}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var25))
 				if templ_7745c5c3_Err != nil {
@@ -732,7 +733,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var26 string
 				templ_7745c5c3_Var26, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("by %s", item.UpdatedBy))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 451, Col: 55}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 452, Col: 55}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var26))
 				if templ_7745c5c3_Err != nil {
@@ -750,7 +751,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var27 string
 					templ_7745c5c3_Var27, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-panel-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 455, Col: 42}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 456, Col: 42}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var27)
 					if templ_7745c5c3_Err != nil {
@@ -773,7 +774,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var28 string
 					templ_7745c5c3_Var28, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-summary-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 462, Col: 45}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 463, Col: 45}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var28)
 					if templ_7745c5c3_Err != nil {
@@ -786,7 +787,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var29 string
 					templ_7745c5c3_Var29, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Rename %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 464, Col: 62}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 465, Col: 62}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var29)
 					if templ_7745c5c3_Err != nil {
@@ -799,7 +800,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var30 string
 					templ_7745c5c3_Var30, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 465, Col: 35}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 466, Col: 35}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var30)
 					if templ_7745c5c3_Err != nil {
@@ -812,7 +813,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var31 string
 					templ_7745c5c3_Var31, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Title).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 466, Col: 36}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 467, Col: 36}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var31)
 					if templ_7745c5c3_Err != nil {
@@ -825,7 +826,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var32 string
 					templ_7745c5c3_Var32, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatInt(item.LastSeq, 10)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 467, Col: 59}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 468, Col: 59}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var32)
 					if templ_7745c5c3_Err != nil {
@@ -838,7 +839,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var33 string
 					templ_7745c5c3_Var33, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(board.StreamEpoch, 10)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 468, Col: 67}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 469, Col: 67}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var33)
 					if templ_7745c5c3_Err != nil {
@@ -851,7 +852,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var34 string
 					templ_7745c5c3_Var34, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-title-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 472, Col: 69}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 473, Col: 69}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var34)
 					if templ_7745c5c3_Err != nil {
@@ -864,7 +865,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var35 string
 					templ_7745c5c3_Var35, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("Rename %s", item.Title))
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 473, Col: 51}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 474, Col: 51}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var35))
 					if templ_7745c5c3_Err != nil {
@@ -877,7 +878,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var36 string
 					templ_7745c5c3_Var36, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-form-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 476, Col: 42}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 477, Col: 42}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var36)
 					if templ_7745c5c3_Err != nil {
@@ -890,7 +891,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var37 string
 					templ_7745c5c3_Var37, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(fmt.Sprintf("/board/items/%s/rename", item.Id))).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 478, Col: 83}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 479, Col: 83}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var37)
 					if templ_7745c5c3_Err != nil {
@@ -903,7 +904,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var38 string
 					templ_7745c5c3_Var38, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 480, Col: 35}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 481, Col: 35}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var38)
 					if templ_7745c5c3_Err != nil {
@@ -916,7 +917,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var39 string
 					templ_7745c5c3_Var39, templ_7745c5c3_Err = templruntime.NewAttributeExpression(renameBaseTitle(item, board)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 487, Col: 87}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 488, Col: 87}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var39)
 					if templ_7745c5c3_Err != nil {
@@ -929,7 +930,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var40 string
 					templ_7745c5c3_Var40, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(board.StreamEpoch, 10)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 488, Col: 96}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 489, Col: 96}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var40)
 					if templ_7745c5c3_Err != nil {
@@ -942,7 +943,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var41 string
 					templ_7745c5c3_Var41, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-title-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 492, Col: 46}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 493, Col: 46}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var41)
 					if templ_7745c5c3_Err != nil {
@@ -955,7 +956,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var42 string
 					templ_7745c5c3_Var42, templ_7745c5c3_Err = templruntime.NewAttributeExpression(renameDraftTitle(item, board)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 496, Col: 53}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 497, Col: 53}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var42)
 					if templ_7745c5c3_Err != nil {
@@ -968,7 +969,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var43 string
 					templ_7745c5c3_Var43, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingRenameIds.includes('%s')", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 498, Col: 94}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 499, Col: 94}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var43)
 					if templ_7745c5c3_Err != nil {
@@ -986,7 +987,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var44 string
 						templ_7745c5c3_Var44, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-error-" + item.Id).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 500, Col: 61}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 501, Col: 61}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var44)
 						if templ_7745c5c3_Err != nil {
@@ -1004,7 +1005,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var45 string
 					templ_7745c5c3_Var45, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(board.RenameItemID == item.Id && board.RenameError != "")).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 502, Col: 107}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 503, Col: 107}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var45)
 					if templ_7745c5c3_Err != nil {
@@ -1017,7 +1018,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var46 string
 					templ_7745c5c3_Var46, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'true' : 'false'", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 503, Col: 248}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 504, Col: 248}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var46)
 					if templ_7745c5c3_Err != nil {
@@ -1030,7 +1031,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var47 string
 					templ_7745c5c3_Var47, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(!!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch) ? 'rename-error-%s' : ''", item.Id, item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 504, Col: 267}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 505, Col: 267}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var47)
 					if templ_7745c5c3_Err != nil {
@@ -1043,7 +1044,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var48 string
 					templ_7745c5c3_Var48, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingRenameIds.includes('%s') ? 'true' : 'false'", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 511, Col: 113}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 512, Col: 113}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var48)
 					if templ_7745c5c3_Err != nil {
@@ -1056,7 +1057,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var49 string
 					templ_7745c5c3_Var49, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("($_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending) || $_acceptedDeleteIds.includes('%s')) ? 'true' : 'false'", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 512, Col: 223}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 513, Col: 223}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var49)
 					if templ_7745c5c3_Err != nil {
@@ -1069,7 +1070,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var50 string
 					templ_7745c5c3_Var50, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingRenameIds.includes('%s') ? 'Saving…' : 'Save'", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 513, Col: 107}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 514, Col: 107}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var50)
 					if templ_7745c5c3_Err != nil {
@@ -1082,7 +1083,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var51 string
 					templ_7745c5c3_Var51, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("!$_pendingRenameIds.includes('%s')", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 519, Col: 85}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 520, Col: 85}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var51)
 					if templ_7745c5c3_Err != nil {
@@ -1095,7 +1096,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var52 string
 					templ_7745c5c3_Var52, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 520, Col: 43}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 521, Col: 43}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var52)
 					if templ_7745c5c3_Err != nil {
@@ -1108,7 +1109,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var53 string
 					templ_7745c5c3_Var53, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-error-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 524, Col: 44}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 525, Col: 44}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var53)
 					if templ_7745c5c3_Err != nil {
@@ -1121,7 +1122,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var54 string
 					templ_7745c5c3_Var54, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_editingId === '%s' && !!$_renameErrors?.['%s']?.message && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch", item.Id, item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 527, Col: 245}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 528, Col: 245}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var54)
 					if templ_7745c5c3_Err != nil {
@@ -1134,7 +1135,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var55 string
 					templ_7745c5c3_Var55, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("(String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch ? $_renameErrors?.['%s']?.message : '') || ''", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 528, Col: 222}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 529, Col: 222}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var55)
 					if templ_7745c5c3_Err != nil {
@@ -1158,7 +1159,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var56 string
 						templ_7745c5c3_Var56, templ_7745c5c3_Err = templ.JoinStringErrs(board.RenameError)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 534, Col: 34}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 535, Col: 34}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var56))
 						if templ_7745c5c3_Err != nil {
@@ -1172,7 +1173,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var57 string
 					templ_7745c5c3_Var57, templ_7745c5c3_Err = templruntime.NewAttributeExpression("rename-stale-link-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 538, Col: 49}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 539, Col: 49}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var57)
 					if templ_7745c5c3_Err != nil {
@@ -1185,7 +1186,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var58 string
 					templ_7745c5c3_Var58, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_editingId === '%s' && !!$_renameErrors?.['%s']?.stale && String($_renameErrors?.['%s']?.epoch ?? '') === document.getElementById('rename-summary-%s')?.dataset.epoch", item.Id, item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 540, Col: 243}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 541, Col: 243}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var58)
 					if templ_7745c5c3_Err != nil {
@@ -1218,7 +1219,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var59 string
 					templ_7745c5c3_Var59, templ_7745c5c3_Err = templruntime.NewAttributeExpression("toggle-form-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 554, Col: 41}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 555, Col: 41}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var59)
 					if templ_7745c5c3_Err != nil {
@@ -1231,7 +1232,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var60 string
 					templ_7745c5c3_Var60, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(fmt.Sprintf("/board/items/%s/toggle", item.Id))).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 556, Col: 82}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 557, Col: 82}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var60)
 					if templ_7745c5c3_Err != nil {
@@ -1244,7 +1245,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var61 string
 					templ_7745c5c3_Var61, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 557, Col: 34}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 558, Col: 34}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var61)
 					if templ_7745c5c3_Err != nil {
@@ -1257,7 +1258,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var62 string
 					templ_7745c5c3_Var62, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatBool(item.Completed == 0)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 560, Col: 97}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 561, Col: 97}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var62)
 					if templ_7745c5c3_Err != nil {
@@ -1270,7 +1271,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var63 string
 					templ_7745c5c3_Var63, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(board.StreamEpoch, 10)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 562, Col: 95}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 563, Col: 95}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var63)
 					if templ_7745c5c3_Err != nil {
@@ -1288,7 +1289,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var64 string
 						templ_7745c5c3_Var64, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Reopen %s", item.Title)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 567, Col: 63}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 568, Col: 63}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var64)
 						if templ_7745c5c3_Err != nil {
@@ -1301,7 +1302,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var65 string
 						templ_7745c5c3_Var65, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 569, Col: 121}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 570, Col: 121}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var65)
 						if templ_7745c5c3_Err != nil {
@@ -1314,7 +1315,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var66 string
 						templ_7745c5c3_Var66, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 570, Col: 181}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 571, Col: 181}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var66)
 						if templ_7745c5c3_Err != nil {
@@ -1340,7 +1341,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var67 string
 						templ_7745c5c3_Var67, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Done %s", item.Title)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 579, Col: 61}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 580, Col: 61}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var67)
 						if templ_7745c5c3_Err != nil {
@@ -1353,7 +1354,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var68 string
 						templ_7745c5c3_Var68, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingItemId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 581, Col: 121}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 582, Col: 121}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var68)
 						if templ_7745c5c3_Err != nil {
@@ -1366,7 +1367,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 						var templ_7745c5c3_Var69 string
 						templ_7745c5c3_Var69, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 						if templ_7745c5c3_Err != nil {
-							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 582, Col: 181}
+							return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 583, Col: 181}
 						}
 						_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var69)
 						if templ_7745c5c3_Err != nil {
@@ -1392,7 +1393,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var70 string
 					templ_7745c5c3_Var70, templ_7745c5c3_Err = templruntime.NewAttributeExpression("delete-form-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 590, Col: 41}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 591, Col: 41}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var70)
 					if templ_7745c5c3_Err != nil {
@@ -1405,7 +1406,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var71 string
 					templ_7745c5c3_Var71, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(fmt.Sprintf("/board/items/%s/delete", item.Id))).ResolveURL(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 592, Col: 82}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 593, Col: 82}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var71)
 					if templ_7745c5c3_Err != nil {
@@ -1418,7 +1419,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var72 string
 					templ_7745c5c3_Var72, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 593, Col: 34}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 594, Col: 34}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var72)
 					if templ_7745c5c3_Err != nil {
@@ -1431,7 +1432,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var73 string
 					templ_7745c5c3_Var73, templ_7745c5c3_Err = templruntime.NewAttributeExpression(strconv.FormatUint(board.StreamEpoch, 10)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 597, Col: 95}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 598, Col: 95}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var73)
 					if templ_7745c5c3_Err != nil {
@@ -1444,7 +1445,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var74 string
 					templ_7745c5c3_Var74, templ_7745c5c3_Err = templruntime.NewAttributeExpression("delete-trigger-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 599, Col: 45}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 600, Col: 45}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var74)
 					if templ_7745c5c3_Err != nil {
@@ -1457,7 +1458,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var75 string
 					templ_7745c5c3_Var75, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 604, Col: 62}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 605, Col: 62}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var75)
 					if templ_7745c5c3_Err != nil {
@@ -1470,7 +1471,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var76 string
 					templ_7745c5c3_Var76, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 606, Col: 122}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 607, Col: 122}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var76)
 					if templ_7745c5c3_Err != nil {
@@ -1483,7 +1484,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var77 string
 					templ_7745c5c3_Var77, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || ($_pendingItemId === '%s' && $_itemsPending) || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 607, Col: 237}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 608, Col: 237}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var77)
 					if templ_7745c5c3_Err != nil {
@@ -1504,7 +1505,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var78 string
 					templ_7745c5c3_Var78, templ_7745c5c3_Err = templruntime.NewAttributeExpression("delete-confirm-" + item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 612, Col: 45}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 613, Col: 45}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var78)
 					if templ_7745c5c3_Err != nil {
@@ -1517,7 +1518,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var79 string
 					templ_7745c5c3_Var79, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Confirm delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 615, Col: 70}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 616, Col: 70}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var79)
 					if templ_7745c5c3_Err != nil {
@@ -1530,7 +1531,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var80 string
 					templ_7745c5c3_Var80, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_pendingDeleteId === '%s' && $_itemsPending ? 'true' : 'false'", item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 617, Col: 122}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 618, Col: 122}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var80)
 					if templ_7745c5c3_Err != nil {
@@ -1543,7 +1544,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var81 string
 					templ_7745c5c3_Var81, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("$_itemsPending || $_pendingRenameIds.includes('%s') || $_acceptedDeleteIds.includes('%s') ? 'true' : 'false'", item.Id, item.Id)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 618, Col: 180}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 619, Col: 180}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var81)
 					if templ_7745c5c3_Err != nil {
@@ -1556,7 +1557,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var82 string
 					templ_7745c5c3_Var82, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Cancel delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 623, Col: 69}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 624, Col: 69}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var82)
 					if templ_7745c5c3_Err != nil {
@@ -1569,7 +1570,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var83 string
 					templ_7745c5c3_Var83, templ_7745c5c3_Err = templruntime.NewAttributeExpression(item.Id).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 624, Col: 41}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 625, Col: 41}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var83)
 					if templ_7745c5c3_Err != nil {
@@ -1582,7 +1583,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 					var templ_7745c5c3_Var84 string
 					templ_7745c5c3_Var84, templ_7745c5c3_Err = templruntime.NewAttributeExpression(fmt.Sprintf("Delete %s", item.Title)).Resolve(ctx)
 					if templ_7745c5c3_Err != nil {
-						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 629, Col: 62}
+						return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 630, Col: 62}
 					}
 					_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var84)
 					if templ_7745c5c3_Err != nil {
@@ -1618,7 +1619,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 		var templ_7745c5c3_Var85 string
 		templ_7745c5c3_Var85, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("checkpoint seq #%d · %d recent", board.CheckpointSeq, len(board.Events)))
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 651, Col: 96}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 652, Col: 96}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var85))
 		if templ_7745c5c3_Err != nil {
@@ -1662,7 +1663,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var86 string
 				templ_7745c5c3_Var86, templ_7745c5c3_Err = templruntime.NewAttributeExpression("event-" + strconv.FormatInt(ev.Seq, 10)).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 720, Col: 57}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 721, Col: 57}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var86)
 				if templ_7745c5c3_Err != nil {
@@ -1675,7 +1676,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var87 string
 				templ_7745c5c3_Var87, templ_7745c5c3_Err = templ.JoinStringErrs(fmt.Sprintf("#%d", ev.Seq))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 722, Col: 62}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 723, Col: 62}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var87))
 				if templ_7745c5c3_Err != nil {
@@ -1688,7 +1689,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var88 string
 				templ_7745c5c3_Var88, templ_7745c5c3_Err = templ.JoinStringErrs(ev.EventType)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 723, Col: 49}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 724, Col: 49}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var88))
 				if templ_7745c5c3_Err != nil {
@@ -1701,7 +1702,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var89 string
 				templ_7745c5c3_Var89, templ_7745c5c3_Err = templruntime.NewAttributeExpression(ev.OccurredAt).Resolve(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 724, Col: 40}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 725, Col: 40}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var89)
 				if templ_7745c5c3_Err != nil {
@@ -1714,7 +1715,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var90 string
 				templ_7745c5c3_Var90, templ_7745c5c3_Err = templ.JoinStringErrs(formatEventTime(ev.OccurredAt))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 724, Col: 93}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 725, Col: 93}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var90))
 				if templ_7745c5c3_Err != nil {
@@ -1727,7 +1728,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var91 string
 				templ_7745c5c3_Var91, templ_7745c5c3_Err = templ.JoinStringErrs(ev.Summary)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 726, Col: 48}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 727, Col: 48}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var91))
 				if templ_7745c5c3_Err != nil {
@@ -1740,7 +1741,7 @@ func BoardRegion(board BoardView, seq, gen, src uint64) templ.Component {
 				var templ_7745c5c3_Var92 string
 				templ_7745c5c3_Var92, templ_7745c5c3_Err = templ.JoinStringErrs(formatEventMeta(ev))
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 728, Col: 31}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `board/pages/index.templ`, Line: 729, Col: 31}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var92))
 				if templ_7745c5c3_Err != nil {
