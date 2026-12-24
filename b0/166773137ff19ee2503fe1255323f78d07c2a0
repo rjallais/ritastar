@@ -1,0 +1,18 @@
+internal/features/board/handlers_test.go
+  h_5f9163df4afaee 688-689,691,693,2110,2140,2144,2155-2160,2169-2194
+internal/features/board/pages/index.templ
+  h_5f9163df4afaee 214
+internal/features/board/pages/index_templ.go
+  h_5f9163df4afaee 263
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b0166773137ff19ee2503fe1255323f78d07c2a0",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
