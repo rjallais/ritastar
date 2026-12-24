@@ -1282,9 +1282,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				revRetries = 0
 				connSkips++
 				h.digestSkips.Add(1)
-				if !sendStreamSynced() {
-					return
-				}
 			} else if firstRender || rendered.Digest != lastDigest {
 				// Revalidate after the render wait as well: a logout or auth-mode
 				// change that completed while this render was waiting on a cache

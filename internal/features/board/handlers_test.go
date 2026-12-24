@@ -685,12 +685,12 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
 	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; host._streamRetry = 0; }") ||
-		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { if ($_streamSynced) { host._streamSynced = true; host._streamRetry = 0; } }") {
-		t.Fatal("board patches and explicit _streamSynced signals reset retry backoff while admission signals alone do not")
+		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { if ($_streamSynced && !host._streamSyncedAt) { host._streamSyncedAt = Date.now(); } }") {
+		t.Fatal("board patches reset retry backoff immediately while _streamSynced only records sync time")
 	}
-	if !strings.Contains(recoveryHTML, "const streamHealthy = host._streamSawBoard || host._streamSynced || $_streamSynced;") ||
+	if !strings.Contains(recoveryHTML, "const streamHealthy = host._streamSawBoard || (host._streamSyncedAt > 0 && Date.now() - host._streamSyncedAt > 5000);") ||
 		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
-		t.Fatal("the finished handler must reset retry backoff only after a board patch or explicit _streamSynced acknowledgment")
+		t.Fatal("the finished handler must reset retry backoff only after a board patch or a _streamSynced stream open past 5s")
 	}
 	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
 		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
@@ -2107,7 +2107,7 @@ func TestReadCommandInputRejectsRepeatedClientID(t *testing.T) {
 	}
 }
 
-func TestStreamEmitsSyncedSignalWhenInitialRenderIsSkipped(t *testing.T) {
+func TestStreamDoesNotEmitSyncedSignalWhenWithholdingOlderFrame(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -2137,11 +2137,11 @@ func TestStreamEmitsSyncedSignalWhenInitialRenderIsSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rita.New: %v", err)
 	}
-	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-synced", Storage: jetstream.MemoryStorage})
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{Name: "ritastar-stream-withheld", Storage: jetstream.MemoryStorage})
 	if err != nil {
 		t.Fatalf("EnsureEventStore: %v", err)
 	}
-	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-synced"))
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), "ritastar-stream-withheld"))
 	t.Cleanup(func() {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -2152,6 +2152,12 @@ func TestStreamEmitsSyncedSignalWhenInitialRenderIsSkipped(t *testing.T) {
 	}
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
+	enteredWait := make(chan struct{})
+	var waitOnce sync.Once
+	onWait := func() { waitOnce.Do(func() { close(enteredWait) }) }
+	h.onStreamWait.Store(&onWait)
+	defer h.onStreamWait.Store(nil)
+
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	target := fmt.Sprintf("/board/stream?d=prime&s=999&g=%d&src=%d", svc.rebuildGeneration(), uint64(svc.streamIdentityNS.Load()))
@@ -2160,33 +2166,32 @@ func TestStreamEmitsSyncedSignalWhenInitialRenderIsSkipped(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); h.Stream(rec, req) }()
 
-	deadline := time.After(3 * time.Second)
-	for {
-		body := rec.String()
-		if strings.Contains(body, `"_streamSynced":true`) {
-			if !strings.Contains(body, `"_streamState":"live"`) {
-				t.Fatalf("stream omitted live signal before _streamSynced: %s", body)
-			}
-			if strings.Contains(body, "datastar-patch-elements") {
-				t.Fatalf("ahead-of-state reconnect must skip PatchElements, got: %s", body)
-			}
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				t.Fatal("stream did not stop after request cancellation")
-			}
-			return
-		}
-		select {
-		case <-done:
-			t.Fatalf("stream exited before emitting _streamSynced: %s", rec.String())
-		case <-deadline:
-			cancel()
-			<-done
-			t.Fatalf("timed out waiting for _streamSynced signal: %s", rec.String())
-		case <-time.After(10 * time.Millisecond):
-		}
+	select {
+	case <-enteredWait:
+	case <-done:
+		t.Fatalf("stream exited before entering wait loop: %s", rec.String())
+	case <-time.After(3 * time.Second):
+		cancel()
+		<-done
+		t.Fatalf("timed out waiting for stream wait loop: %s", rec.String())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream did not stop after request cancellation")
+	}
+
+	body := rec.String()
+	if !strings.Contains(body, `"_streamState":"live"`) {
+		t.Fatalf("stream omitted live signal: %s", body)
+	}
+	if strings.Contains(body, "datastar-patch-elements") {
+		t.Fatalf("older-frame guard must withhold PatchElements, got: %s", body)
+	}
+	if strings.Contains(body, `"_streamSynced":true`) {
+		t.Fatalf("withholding an older frame must not emit _streamSynced: %s", body)
 	}
 }
 
