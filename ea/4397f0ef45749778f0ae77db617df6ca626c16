@@ -1,0 +1,23 @@
+internal/features/board/pages/index.templ
+  s_362c4911f85a90::t_85e8c711e5cf94 213
+internal/features/board/handlers_test.go
+  s_362c4911f85a90::t_6afb34dd1a9c49 686-687
+internal/features/board/pages/index_templ.go
+  s_362c4911f85a90::t_20e92f3a0c19f0 262
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea4397f0ef45749778f0ae77db617df6ca626c16",
+  "prompts": {},
+  "sessions": {
+    "s_362c4911f85a90": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "road-badge",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
