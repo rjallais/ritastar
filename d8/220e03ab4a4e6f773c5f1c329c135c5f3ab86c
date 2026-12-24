@@ -1,0 +1,19 @@
+internal/features/board/handlers_test.go
+  s_362c4911f85a90::t_66b7f12dd3c973 690-692
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d8220e03ab4a4e6f773c5f1c329c135c5f3ab86c",
+  "prompts": {},
+  "sessions": {
+    "s_362c4911f85a90": {
+      "agent_id": {
+        "tool": "windsurf",
+        "id": "road-badge",
+        "model": "unknown"
+      },
+      "human_author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
