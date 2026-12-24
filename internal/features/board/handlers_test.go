@@ -687,8 +687,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; }") {
 		t.Fatal("board patches reset retry backoff while signal patches only mark the stream admitted")
 	}
-	if !strings.Contains(recoveryHTML, "host._streamSawSignal && Date.now() - (host._streamOpenedAt || 0) > 5000") {
-		t.Fatal("a signal-only stream must stay open before it resets the stream retry backoff")
+	if !strings.Contains(recoveryHTML, "host._streamSawSignal && Date.now() - (host._streamOpenedAt || 0) > 5000") ||
+		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
+		t.Fatal("a signal-only stream must stay open before the finished handler resets the stream retry backoff")
 	}
 	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
 		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") {
