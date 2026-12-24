@@ -529,7 +529,8 @@ func logicalJetstreamPath(storeDir string) string {
 		jsPath = filepath.Join(clean, "jetstream")
 	}
 	if resolved, err := walkSymlinkPath(jsPath, nil, true); err == nil && resolved != "" {
-		return filepath.Clean(resolved)
+		canonical, missing := splitExistingPrefix(resolved)
+		return filepath.Clean(canonical + missing)
 	}
 	prefix, missing := splitExistingPrefix(jsPath)
 	return filepath.Clean(prefix + missing)

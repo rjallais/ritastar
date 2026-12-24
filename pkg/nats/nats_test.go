@@ -1238,3 +1238,49 @@ func TestClearDataResetExcludesJetStreamChildAlias(t *testing.T) {
 		t.Fatalf("jetstream-child alias bypassed resetting reservation after removal: %v", err)
 	}
 }
+
+// A JetStream-child symlink spelled through /proc/<pid>/root must canonicalize
+// to the same logical path as the resetting store so concurrent starts stay
+// excluded across clearResetIdentity.
+func TestClearDataResetExcludesProcRootJetStreamChildAlias(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	procTarget := filepath.Join(fmt.Sprintf("/proc/%d/root", os.Getpid()), storeA, "jetstream")
+	if err := os.Symlink(procTarget, filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+
+	kB, iB := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation: %v", err)
+	}
+}
