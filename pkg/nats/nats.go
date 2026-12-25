@@ -536,9 +536,64 @@ func logicalJetstreamPath(storeDir string) string {
 	return filepath.Clean(prefix + missing)
 }
 
-// sameReservationTarget reports whether candidate covers the same logical store
-// as storeDir, either at the store root or via a JetStream-child symlink alias.
+func cleanStorePath(storeDir string) (string, bool) {
+	if storeDir == "" {
+		return "", false
+	}
+	path, _, hadSep := strings.Cut(storeDir, "\x00")
+	return filepath.Clean(path), hadSep
+}
+
+func storeJetstreamPath(storeDir string) string {
+	clean, hadSep := cleanStorePath(storeDir)
+	if clean == "" {
+		return ""
+	}
+	if hadSep && filepath.Base(clean) == "jetstream" {
+		return clean
+	}
+	return filepath.Join(clean, "jetstream")
+}
+
+// sameLiveFilesystemTarget compares two paths by their current filesystem
+// identity (os.SameFile) only while both currently exist on disk. This matches
+// bind mounts and differently cased spellings on case-insensitive volumes
+// without retaining a retired inode after removal or merging distinct paths on
+// case-sensitive volumes.
+func sameLiveFilesystemTarget(pathA, pathB string) bool {
+	if pathA == "" || pathB == "" {
+		return false
+	}
+	fiA, errA := os.Stat(pathA)
+	if errA != nil {
+		return false
+	}
+	fiB, errB := os.Stat(pathB)
+	if errB != nil {
+		return false
+	}
+	return os.SameFile(fiA, fiB)
+}
+
+// sameReservationTarget reports whether candidate covers the same store as
+// storeDir. For resetting reservations (whose stored FileInfo/inode was cleared
+// before removal), it checks live filesystem identity while the directory still
+// exists (catching bind mounts and case-insensitive spellings without matching
+// recycled inodes after unlink) before falling back to logical path matching.
 func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
+	if candidate.resetting {
+		candStore, _ := cleanStorePath(candidate.storeDir)
+		callStore, _ := cleanStorePath(storeDir)
+		if sameLiveFilesystemTarget(candStore, callStore) {
+			return true
+		}
+		callJS := storeJetstreamPath(storeDir)
+		if sameLiveFilesystemTarget(storeJetstreamPath(candidate.storeDir), callJS) ||
+			sameLiveFilesystemTarget(candidate.jetstreamPath, callJS) ||
+			sameLiveFilesystemTarget(candidate.root, callJS) {
+			return true
+		}
+	}
 	if sameStoreDir(candidate.storeDir, storeDir) {
 		return true
 	}

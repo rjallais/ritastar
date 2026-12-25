@@ -1284,3 +1284,57 @@ func TestClearDataResetExcludesProcRootJetStreamChildAlias(t *testing.T) {
 		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation: %v", err)
 	}
 }
+
+// Before removal, a resetting reservation must still compare live filesystem
+// identities so differently cased spellings on case-insensitive volumes contend,
+// while distinct case-variant directories on case-sensitive volumes stay separate.
+func TestClearDataResetLiveFilesystemIdentityPreservesCaseSensitivity(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	upper := filepath.Join(base, "Store")
+	lower := filepath.Join(base, "store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+
+	// Probe whether this filesystem treats Store and store as the same directory.
+	fiUpper, err := os.Stat(upper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiLower, lowerErr := os.Stat(lower)
+	caseInsensitive := lowerErr == nil && os.SameFile(fiUpper, fiLower)
+
+	if caseInsensitive {
+		kLower, iLower := storeReservationKey(lower)
+		if _, _, _, err := reserveStore(kLower, iLower, 10*time.Millisecond, lower); !errors.Is(err, errStoreBusy) {
+			t.Fatalf("case-insensitive alias bypassed resetting reservation before removal: %v", err)
+		}
+		return
+	}
+
+	// Case-sensitive volume: a distinct sibling with different casing must not be blocked.
+	if err := os.MkdirAll(filepath.Join(lower, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kLower, iLower := storeReservationKey(lower)
+	_, releaseLower, _, err := reserveStore(kLower, iLower, 50*time.Millisecond, lower)
+	if err != nil {
+		t.Fatalf("distinct case-variant store blocked on case-sensitive volume: %v", err)
+	}
+	releaseLower()
+}
