@@ -1360,7 +1360,14 @@ func TestClearDataResetAbsentCaseVariantBlocked(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
-	if !volumeFoldsCase(base) {
+	// t.TempDir's leaf is numeric and empty, so probe a letter-bearing child
+	// directory instead: volumeFoldsCase must be able to create its
+	// collision-free probe file there and fold its case on CI volumes.
+	probeDir := filepath.Join(base, "ProbeDir")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !volumeFoldsCase(probeDir) {
 		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
 	}
 	upper := filepath.Join(base, "Store")

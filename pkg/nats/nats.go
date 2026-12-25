@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -711,47 +712,35 @@ func parentFoldsCase(a, b string) bool {
 }
 
 // volumeFoldsCase probes whether the volume containing dir treats names
-// case-insensitively, without creating anything: it stats dir (and one entry
-// inside dir) under a case-flipped spelling and reports folding only on
-// positive SameFile evidence. A flipped spelling that resolves to a different
-// directory proves the volume is case-sensitive. Inconclusive probes (no
-// flipped name resolves) report false, so distinct case-variant stores on
-// case-sensitive volumes are never merged.
+// case-insensitively by creating a uniquely named probe file inside dir and
+// stating it under a case-flipped spelling. Only a collision-free probe name
+// is conclusive: an existing alias (symlink/hardlink) must never count as
+// proof of folding, because on a case-sensitive volume DATA -> data would
+// otherwise falsely merge distinct Store/store stores. The probe file is
+// removed immediately; if it cannot be created or cleaned up, or its flipped
+// spelling resolves to a different file, the volume is treated as
+// case-sensitive (false), so distinct stores are never merged on an
+// inconclusive probe.
 func volumeFoldsCase(dir string) bool {
-	orig, err := os.Stat(dir)
-	if err != nil || !orig.IsDir() {
-		return false
-	}
-	base := filepath.Base(dir)
-	if flipped := flipCase(base); flipped != base {
-		variant := filepath.Join(filepath.Dir(dir), flipped)
-		if st, statErr := os.Stat(variant); statErr == nil {
-			return os.SameFile(orig, st)
-		}
-	}
-	f, err := os.Open(dir)
+	probeName := "RitaCaseProbe" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	probePath := filepath.Join(dir, probeName)
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return false
 	}
-	names, readErr := f.Readdirnames(1)
-	_ = f.Close()
-	if readErr != nil || len(names) == 0 {
+	probeInfo, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil || closeErr != nil {
+		_ = os.Remove(probePath)
 		return false
 	}
-	name := names[0]
-	flipped := flipCase(name)
-	if flipped == name {
-		return false
-	}
-	entryInfo, err := os.Stat(filepath.Join(dir, name))
+	defer func() { _ = os.Remove(probePath) }()
+	flippedPath := filepath.Join(dir, flipCase(probeName))
+	variantInfo, err := os.Stat(flippedPath)
 	if err != nil {
 		return false
 	}
-	variantInfo, err := os.Stat(filepath.Join(dir, flipped))
-	if err != nil {
-		return false
-	}
-	return os.SameFile(entryInfo, variantInfo)
+	return os.SameFile(probeInfo, variantInfo)
 }
 
 // flipCase swaps the case of every cased rune in s.
