@@ -564,12 +564,22 @@ func sameLiveFilesystemTarget(pathA, pathB string) bool {
 	if pathA == "" || pathB == "" {
 		return false
 	}
-	fiA, errA := os.Stat(pathA)
+	fA, errA := openDirForIdentity(pathA)
 	if errA != nil {
 		return false
 	}
-	fiB, errB := os.Stat(pathB)
+	defer func() { _ = fA.Close() }()
+	fB, errB := openDirForIdentity(pathB)
 	if errB != nil {
+		return false
+	}
+	defer func() { _ = fB.Close() }()
+	fiA, errA := fA.Stat()
+	if errA != nil || !fiA.IsDir() {
+		return false
+	}
+	fiB, errB := fB.Stat()
+	if errB != nil || !fiB.IsDir() {
 		return false
 	}
 	return os.SameFile(fiA, fiB)

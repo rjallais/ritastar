@@ -1281,7 +1281,18 @@ func TestClearDataResetExcludesProcRootJetStreamChildAlias(t *testing.T) {
 
 	kB, iB := storeReservationKey(storeB)
 	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
-		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation: %v", err)
+		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation before removal: %v", err)
+	}
+
+	// After RemoveAll: B/jetstream is a dangling /proc/<pid>/root symlink, so
+	// live-handle comparison returns false and procfs canonicalization in
+	// logicalJetstreamPath must keep storeB excluded.
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+	kB2, iB2 := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB2, iB2, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation after removal: %v", err)
 	}
 }
 
