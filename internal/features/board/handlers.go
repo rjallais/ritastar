@@ -1052,7 +1052,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	var lastSentGen uint64
 	var lastSentSrc uint64
 	var hasSent bool
-	var sentSynced bool
 	var hasSSRBaseline bool
 	if sStr, gStr, srcStr := strings.TrimSpace(r.URL.Query().Get("s")), strings.TrimSpace(r.URL.Query().Get("g")), strings.TrimSpace(r.URL.Query().Get("src")); sStr != "" && gStr != "" && srcStr != "" {
 		if sVal, errS := strconv.ParseUint(sStr, 10, 64); errS == nil {
@@ -1144,35 +1143,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 	if accessMismatch {
 		exitReason = "access_mismatch"
 		return
-	}
-
-	sendStreamSynced := func() bool {
-		if sentSynced {
-			return true
-		}
-		if streamCanceled() {
-			exitReason = cancelExitReason()
-			return false
-		}
-		if sessionToken != "" && !h.sessionStillAuthenticated(streamCtx, sessionToken) {
-			h.log.DebugContext(reqCtx, "board stream session ended; closing stream")
-			exitReason = "session_ended"
-			return false
-		}
-		if _, _, subClosed := sub.StateWithStatus(); subClosed {
-			exitReason = "subscription_closed"
-			return false
-		}
-		sd.setFrame(defaultSSEWriteTimeout)
-		if err := sse.MarshalAndPatchSignals(map[string]any{
-			"_streamSynced": true,
-		}); err != nil {
-			exitReason = "write_error"
-			return false
-		}
-		sd.clearFrame()
-		sentSynced = true
-		return true
 	}
 
 	revRetries := 0
@@ -1333,7 +1303,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 					lastSentGen = rebuildGenBefore
 					lastSentSrc = currentSrc
 					hasSent = true
-					sentSynced = true
 					connPatches++
 					h.patchesSent.Add(1)
 				}
@@ -1341,9 +1310,6 @@ func (h *Handlers) Stream(w http.ResponseWriter, r *http.Request) {
 				revRetries = 0
 				connSkips++
 				h.digestSkips.Add(1)
-				if !sendStreamSynced() {
-					return
-				}
 			}
 		}
 
