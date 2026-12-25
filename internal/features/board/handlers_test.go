@@ -683,6 +683,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
+	if !strings.Contains(recoveryHTML, "el._streamPaused = false; el.dispatchEvent(new Event(&#39;ritastar-stream-reconnect&#39;));") {
+		t.Fatal("initialization visibility listener must resume a paused stream through the current URL")
+	}
 	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; if (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now(); }") {
 		t.Fatal("board patches must record confirmation time without eagerly resetting retry backoff")
 	}

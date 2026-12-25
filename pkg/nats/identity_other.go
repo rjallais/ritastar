@@ -37,7 +37,7 @@ func openDirForIdentity(path string) (*os.File, error) {
 	if !fi.IsDir() {
 		return nil, os.ErrInvalid
 	}
-	f, err := os.Open(path)
+	f, err := openDirHandle(path)
 	if err != nil {
 		return nil, err
 	}
@@ -51,3 +51,7 @@ func openDirForIdentity(path string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// openDirHandle opens path for identity pinning. The Windows build shares
+// delete access so the pinned handle cannot block a concurrent reset's
+// os.RemoveAll; other !unix platforms use os.Open.

@@ -1349,3 +1349,92 @@ func TestClearDataResetLiveFilesystemIdentityPreservesCaseSensitivity(t *testing
 	}
 	releaseLower()
 }
+
+// After clearResetIdentity drops the owner's FileInfo and os.RemoveAll removes
+// the store, a concurrent start that captured its key/info before removal
+// under a differently cased spelling must still contend with the resetting
+// reservation on a case-insensitive volume, via the retained logical root and
+// jetstream path. On a case-sensitive volume the differently cased path is a
+// distinct store and must not be blocked, so the test skips there.
+func TestClearDataResetAbsentCaseVariantBlocked(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	if !volumeFoldsCase(base) {
+		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
+	}
+	upper := filepath.Join(base, "Store")
+	lower := filepath.Join(base, "store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	// Capture the second start's key/info while the store still exists, as a
+	// start that began before the reset would.
+	kLower, iLower := storeReservationKey(lower)
+	if iLower == nil {
+		t.Fatal("case-variant start captured no backing info before removal")
+	}
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := reserveStore(kLower, iLower, 10*time.Millisecond, lower); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("absent case-variant start bypassed resetting reservation: %v", err)
+	}
+}
+
+// A resetting reservation for a missing store must not block an unrelated
+// caller whose jetstream resolves to the reservation's ancestor root: the
+// root is an ancestor key, not the complete reset target.
+func TestResettingMissingStoreDoesNotBlockAncestorJetstreamAlias(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	parent := filepath.Join(base, "p")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	storeA := filepath.Join(parent, "a")
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve missing store: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+
+	// B's jetstream is a symlink to A's ancestor root /data/p. A's reset only
+	// removes /data/p/a, so B must be admitted.
+	storeB := filepath.Join(base, "b")
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("ancestor jetstream alias blocked by missing-store reset: %v", err)
+	}
+	releaseB()
+}

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -590,6 +591,8 @@ func sameLiveFilesystemTarget(pathA, pathB string) bool {
 // before removal), it checks live filesystem identity while the directory still
 // exists (catching bind mounts and case-insensitive spellings without matching
 // recycled inodes after unlink) before falling back to logical path matching.
+// When both paths are absent, it falls back to a probe-gated case-folded
+// logical comparison (see sameAbsentResetTarget).
 func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
 	if candidate.resetting {
 		candStore, _ := cleanStorePath(candidate.storeDir)
@@ -600,7 +603,10 @@ func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
 		callJS := storeJetstreamPath(storeDir)
 		if sameLiveFilesystemTarget(storeJetstreamPath(candidate.storeDir), callJS) ||
 			sameLiveFilesystemTarget(candidate.jetstreamPath, callJS) ||
-			sameLiveFilesystemTarget(candidate.root, callJS) {
+			sameLiveFilesystemTarget(resetTargetPath(candidate), callJS) {
+			return true
+		}
+		if sameAbsentResetTarget(candidate, storeDir) {
 			return true
 		}
 	}
@@ -613,6 +619,149 @@ func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
 		}
 	}
 	return false
+}
+
+// resetTargetPath returns the directory candidate's reservation key actually
+// identifies: the root itself when the tail is ".", otherwise the root joined
+// with its tail. Comparing the bare root of a missing-store reservation (e.g.
+// root=/data/p, tail=a for a missing /data/p/a) against a caller whose
+// jetstream resolves to that ancestor (/data/p) would falsely block an
+// unrelated store, so the tail must be reconstructed before comparison.
+func resetTargetPath(candidate *storeReservation) string {
+	if candidate.tail == "" || candidate.tail == "." {
+		return candidate.root
+	}
+	return filepath.Join(candidate.root, candidate.tail)
+}
+
+// sameAbsentResetTarget reports whether a resetting candidate and the caller
+// denote the same store while both paths are absent, on a volume that folds
+// case. clearResetIdentity drops the owner's FileInfo before removal, so a
+// concurrent start that captured its key/info before the removal (using a
+// differently cased spelling of the same store) can no longer match by inode
+// or by live filesystem identity. The owner's logical root and jetstream path
+// remain as match inputs, but they are compared case-insensitively only after
+// parentFoldsCase probes the parent volume, so distinct case-variant stores
+// on case-sensitive volumes stay separate. Both sides must be absent: while
+// either path exists, live identity and sameStoreDir decide.
+func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
+	candStore, _ := cleanStorePath(candidate.storeDir)
+	callStore, _ := cleanStorePath(storeDir)
+	if candStore == "" || callStore == "" {
+		return false
+	}
+	if _, err := os.Stat(candStore); err == nil {
+		return false
+	}
+	if _, err := os.Stat(callStore); err == nil {
+		return false
+	}
+	candJS := storeJetstreamPath(candidate.storeDir)
+	callJS := storeJetstreamPath(storeDir)
+	if candJS == "" || callJS == "" {
+		return false
+	}
+	if _, err := os.Stat(candJS); err == nil {
+		return false
+	}
+	if _, err := os.Stat(callJS); err == nil {
+		return false
+	}
+	// The caller captured the same logical store before removal when its
+	// jetstream path or its reservation root folds onto the owner's. The
+	// owner's root folds onto the caller's jetstream path only when the
+	// owner's tail identifies the root itself; otherwise the reconstructed
+	// target must be used (see resetTargetPath).
+	pairs := [][2]string{
+		{candJS, callJS},
+		{candidate.jetstreamPath, callJS},
+		{resetTargetPath(candidate), callJS},
+	}
+	for _, pair := range pairs {
+		if pair[0] == "" || pair[1] == "" {
+			continue
+		}
+		if parentFoldsCase(pair[0], pair[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// parentFoldsCase reports whether paths a and b denote the same path on a
+// case-insensitive volume. It requires the paths to be equal under case
+// folding and different as written, then confirms with a live probe that the
+// volume holding the longest existing ancestor of a folds case (see
+// volumeFoldsCase). Exact-equal paths need no probe, and paths differing by
+// more than case never match, so case-sensitive volumes keep distinct
+// case-variant stores separate.
+func parentFoldsCase(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if !strings.EqualFold(a, b) {
+		return false
+	}
+	prefix, _ := splitExistingPrefix(a)
+	info, err := os.Stat(prefix)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	return volumeFoldsCase(prefix)
+}
+
+// volumeFoldsCase probes whether the volume containing dir treats names
+// case-insensitively, without creating anything: it stats dir (and one entry
+// inside dir) under a case-flipped spelling and reports folding only on
+// positive SameFile evidence. A flipped spelling that resolves to a different
+// directory proves the volume is case-sensitive. Inconclusive probes (no
+// flipped name resolves) report false, so distinct case-variant stores on
+// case-sensitive volumes are never merged.
+func volumeFoldsCase(dir string) bool {
+	orig, err := os.Stat(dir)
+	if err != nil || !orig.IsDir() {
+		return false
+	}
+	base := filepath.Base(dir)
+	if flipped := flipCase(base); flipped != base {
+		variant := filepath.Join(filepath.Dir(dir), flipped)
+		if st, statErr := os.Stat(variant); statErr == nil {
+			return os.SameFile(orig, st)
+		}
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	names, readErr := f.Readdirnames(1)
+	_ = f.Close()
+	if readErr != nil || len(names) == 0 {
+		return false
+	}
+	name := names[0]
+	flipped := flipCase(name)
+	if flipped == name {
+		return false
+	}
+	entryInfo, err := os.Stat(filepath.Join(dir, name))
+	if err != nil {
+		return false
+	}
+	variantInfo, err := os.Stat(filepath.Join(dir, flipped))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(entryInfo, variantInfo)
+}
+
+// flipCase swaps the case of every cased rune in s.
+func flipCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsUpper(r) {
+			return unicode.ToLower(r)
+		}
+		return unicode.ToUpper(r)
+	}, s)
 }
 
 // clearResetIdentity drops the pre-removal FileInfo and inode identity from a
