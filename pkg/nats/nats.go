@@ -643,18 +643,17 @@ func resetTargetPath(candidate *storeReservation) string {
 // or by live filesystem identity. The owner's logical root and jetstream path
 // remain as match inputs, but they are compared case-insensitively only after
 // parentFoldsCase probes the parent volume, so distinct case-variant stores
-// on case-sensitive volumes stay separate. Both sides must be absent: while
-// either path exists, live identity and sameStoreDir decide.
+// on case-sensitive volumes stay separate. Wrapper stores and JetStream
+// targets are guarded independently: a caller whose wrapper exists but whose
+// JetStream-child symlink target was removed still matches on the absent
+// resolved targets. When the case probe is inconclusive (cannot create its
+// probe file) for a resetting candidate, the match fails closed (busy) so a
+// competing start cannot write during the reset window; non-resetting
+// candidates keep the exact-match-only behavior.
 func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	candStore, _ := cleanStorePath(candidate.storeDir)
 	callStore, _ := cleanStorePath(storeDir)
 	if candStore == "" || callStore == "" {
-		return false
-	}
-	if _, err := os.Stat(candStore); err == nil {
-		return false
-	}
-	if _, err := os.Stat(callStore); err == nil {
 		return false
 	}
 	candJS := storeJetstreamPath(candidate.storeDir)
@@ -662,10 +661,13 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	if candJS == "" || callJS == "" {
 		return false
 	}
-	if _, err := os.Stat(candJS); err == nil {
-		return false
-	}
-	if _, err := os.Stat(callJS); err == nil {
+	_, candStoreErr := os.Stat(candStore)
+	_, callStoreErr := os.Stat(callStore)
+	_, candJSErr := os.Stat(candJS)
+	_, callJSErr := os.Stat(callJS)
+	wrappersAbsent := candStoreErr != nil && callStoreErr != nil
+	targetsAbsent := candJSErr != nil && callJSErr != nil
+	if !wrappersAbsent && !targetsAbsent {
 		return false
 	}
 	// The caller captured the same logical store before removal when its
@@ -678,12 +680,28 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 		{candidate.jetstreamPath, callJS},
 		{resetTargetPath(candidate), callJS},
 	}
+	if wrappersAbsent {
+		pairs = append(pairs, [2]string{candStore, callStore}, [2]string{resetTargetPath(candidate), callStore})
+	}
 	for _, pair := range pairs {
 		if pair[0] == "" || pair[1] == "" {
 			continue
 		}
 		if parentFoldsCase(pair[0], pair[1]) {
 			return true
+		}
+	}
+	// Fail closed for a resetting owner when the probe could not decide:
+	// a fold-equal pair whose volume probe was inconclusive must wait for
+	// the reset rather than be admitted to write during recreation.
+	if candidate.resetting && targetsAbsent {
+		for _, pair := range pairs {
+			if pair[0] == "" || pair[1] == "" || pair[0] == pair[1] {
+				continue
+			}
+			if strings.EqualFold(pair[0], pair[1]) && probeInconclusive(pair[0]) {
+				return true
+			}
 		}
 	}
 	return false
@@ -711,6 +729,20 @@ func parentFoldsCase(a, b string) bool {
 	return volumeFoldsCase(prefix)
 }
 
+// probeInconclusive reports whether the case-fold probe for path's longest
+// existing ancestor cannot decide (its probe file cannot be created, e.g. a
+// read-only ancestor), as opposed to positively proving a case-sensitive
+// volume. sameAbsentResetTarget fails closed on inconclusive probes for
+// resetting candidates.
+func probeInconclusive(path string) bool {
+	prefix, _ := splitExistingPrefix(path)
+	info, err := os.Stat(prefix)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	return volumeProbeInconclusive(prefix)
+}
+
 // volumeFoldsCase probes whether the volume containing dir treats names
 // case-insensitively by creating a uniquely named probe file inside dir and
 // stating it under a case-flipped spelling. Only a collision-free probe name
@@ -722,25 +754,50 @@ func parentFoldsCase(a, b string) bool {
 // case-sensitive (false), so distinct stores are never merged on an
 // inconclusive probe.
 func volumeFoldsCase(dir string) bool {
+	folds, _ := probeCaseFolding(dir)
+	return folds
+}
+
+// volumeProbeInconclusive reports whether probing dir was inconclusive
+// (probe file could not be created/stated/closed), rather than a positive
+// case-sensitive result.
+func volumeProbeInconclusive(dir string) bool {
+	_, inconclusive := probeCaseFolding(dir)
+	return inconclusive
+}
+
+// probeCaseFolding creates a uniquely named probe file in dir, stats it
+// under a case-flipped spelling, and removes it. It returns (folds,
+// inconclusive): folds is true only on SameFile evidence for the fresh
+// file; inconclusive is true when creation/stat/close failed before any
+// comparison could decide. Cleanup failures are logged so a leftover
+// probe file is visible.
+func probeCaseFolding(dir string) (bool, bool) {
 	probeName := "RitaCaseProbe" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	probePath := filepath.Join(dir, probeName)
 	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return false
+		return false, true
 	}
 	probeInfo, statErr := f.Stat()
 	closeErr := f.Close()
 	if statErr != nil || closeErr != nil {
-		_ = os.Remove(probePath)
-		return false
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS case probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+		return false, true
 	}
-	defer func() { _ = os.Remove(probePath) }()
+	defer func() {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS case probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+	}()
 	flippedPath := filepath.Join(dir, flipCase(probeName))
 	variantInfo, err := os.Stat(flippedPath)
 	if err != nil {
-		return false
+		return false, false
 	}
-	return os.SameFile(probeInfo, variantInfo)
+	return os.SameFile(probeInfo, variantInfo), false
 }
 
 // flipCase swaps the case of every cased rune in s.

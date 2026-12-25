@@ -1360,15 +1360,26 @@ func TestClearDataResetAbsentCaseVariantBlocked(t *testing.T) {
 	t.Parallel()
 
 	base := t.TempDir()
-	// t.TempDir's leaf is numeric and empty, so probe a letter-bearing child
-	// directory instead: volumeFoldsCase must be able to create its
-	// collision-free probe file there and fold its case on CI volumes.
+	// Determine case sensitivity independently of the production probe: if
+	// this volume folds case, the production probe must agree (fail here
+	// rather than skip), so a probe regression cannot hide behind a skip.
 	probeDir := filepath.Join(base, "ProbeDir")
 	if err := os.MkdirAll(probeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if !volumeFoldsCase(probeDir) {
+	probeFile := filepath.Join(probeDir, "CaseProbeFile")
+	if err := os.WriteFile(probeFile, []byte("probe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flippedFile := filepath.Join(probeDir, flipCase("CaseProbeFile"))
+	probeInfo, probeErr := os.Stat(probeFile)
+	flippedInfo, flippedErr := os.Stat(flippedFile)
+	volumeFolds := probeErr == nil && flippedErr == nil && os.SameFile(probeInfo, flippedInfo)
+	if !volumeFolds {
 		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
+	}
+	if !volumeFoldsCase(probeDir) {
+		t.Fatal("production case-fold probe disagrees with independent volume check")
 	}
 	upper := filepath.Join(base, "Store")
 	lower := filepath.Join(base, "store")
