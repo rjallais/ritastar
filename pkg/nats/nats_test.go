@@ -2068,6 +2068,91 @@ func TestPublicationAliasWatchInvalidatesAcrossKeys(t *testing.T) {
 	}
 }
 
+// Regression (CodeRabbit 6515410630 Major, follow-up): an alias
+// reservation created AFTER the publication watch was registered is
+// not in the captured watch set, so its publication leaves every
+// captured revision unchanged. The snapshot must still be treated
+// as invalid: publicationSnapshotValidLocked re-derives the alias
+// set and detects the late alias key, while an unrelated late
+// reservation leaves the snapshot valid.
+func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasStore := filepath.Join(tmp, "alias-store")
+	aliasKey := filepath.Join(aliasStore, "jetstream") + "\x00."
+
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+
+	storeReserveMu.Lock()
+	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked: %v", err)
+	}
+	for _, k := range aliasKeys {
+		if k == aliasKey {
+			t.Fatal("alias key watched before its reservation existed")
+		}
+	}
+	storeReserveMu.Lock()
+	captured := watchPublicationAliasesLocked(aliasKeys)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+
+	// An unrelated late reservation does not invalidate the snapshot.
+	unrelatedKey := filepath.Join(tmp, "other", "jetstream") + "\x00."
+	_, releaseOther, _, err := reserveStore(unrelatedKey, nil, time.Second, filepath.Join(tmp, "other"))
+	if err != nil {
+		t.Fatalf("reserve unrelated: %v", err)
+	}
+	storeReserveMu.Lock()
+	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured)
+	storeReserveMu.Unlock()
+	if !valid {
+		releaseOther()
+		t.Fatal("unrelated late reservation invalidated publication snapshot")
+	}
+	releaseOther()
+
+	// Reserve through the alias spelling after the watch began,
+	// pointing it at the same logical JetStream target, then
+	// publish through it: the captured revisions all stay equal,
+	// yet the snapshot is stale and must not validate.
+	_, releaseAlias, _, err := reserveStore(aliasKey, nil, time.Second, aliasStore)
+	if err != nil {
+		t.Fatalf("reserve late alias: %v", err)
+	}
+	defer releaseAlias()
+	storeReserveMu.Lock()
+	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
+		aliasRes.jetstreamPath = jetstreamDir
+	}
+	bumpReservationsRevLocked(aliasKey)
+	unchanged := publicationRevisionsUnchangedLocked(captured)
+	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured)
+	storeReserveMu.Unlock()
+	if !unchanged {
+		t.Fatal("late alias publication unexpectedly bumped a watched revision")
+	}
+	if valid {
+		t.Fatal("late alias reservation left stale publication snapshot valid")
+	}
+}
+
 // Regression (CodeRabbit 6515410630 Major): releasing a reservation
 // after partial reset progress (removed and recreated store, then a
 // later failure) must invalidate snapshots captured before the

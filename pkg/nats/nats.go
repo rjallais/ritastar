@@ -511,6 +511,40 @@ func publicationRevisionsUnchangedLocked(captured map[string]uint64) bool {
 	return true
 }
 
+// publicationSnapshotValidLocked reports whether the publication
+// snapshot captured under aliasKeys/publishRevs may still be
+// published. It is the per-key revision check plus a late-alias
+// check: the captured alias set is re-derived against the current
+// reservation map, and a key denoting the same logical target that
+// was not watched when the snapshot began invalidates it. Without
+// the re-derivation, a reservation created through an alias
+// spelling after the watch was registered (and after its
+// publication snapshot) would leave every captured revision
+// unchanged, and the publisher would record a retired identity
+// for a path that now names the replacement. An identity error
+// from the re-derivation fails closed (invalid), matching the
+// watch-registration path. Callers must hold storeReserveMu; the
+// identity probes it may run match the existing conflict scan.
+func publicationSnapshotValidLocked(publishKey string, publisher *storeReservation, storeDir, publishJS string, aliasKeys []string, publishRevs map[string]uint64) bool {
+	if !publicationRevisionsUnchangedLocked(publishRevs) {
+		return false
+	}
+	currentKeys, err := publicationAliasKeysLocked(publishKey, publisher, storeDir, publishJS)
+	if err != nil {
+		return false
+	}
+	watched := make(map[string]struct{}, len(aliasKeys))
+	for _, key := range aliasKeys {
+		watched[key] = struct{}{}
+	}
+	for _, key := range currentKeys {
+		if _, ok := watched[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // unwatchPublicationRevLocked ends a publication snapshot for key. When
 // the last watcher finishes and no reservation remains under key, the
 // deferred revision retirement runs now. Callers must hold
@@ -2125,7 +2159,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				var moveErr error
 				for attempt := 0; attempt < 4; attempt++ {
 					storeReserveMu.Lock()
-					if !publicationRevisionsUnchangedLocked(publishRevs) {
+					// The revision check alone cannot see a reservation
+					// created through an alias spelling after the watch
+					// was registered: its key was never watched, so its
+					// publication leaves every captured revision
+					// unchanged. publicationSnapshotValidLocked
+					// re-derives the alias set and treats a late alias
+					// key as invalidating the snapshot (retry with a
+					// fresh snapshot, whose conflict scan then fails
+					// busy against the late alias if it still covers
+					// this store).
+					if !publicationSnapshotValidLocked(publishKey, reservation, storeDir, publishJS, aliasKeys, publishRevs) {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
