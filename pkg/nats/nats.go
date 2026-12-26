@@ -983,6 +983,18 @@ func parentFoldsCaseE(a, b string) (bool, error) {
 	return false, nil
 }
 
+// statPrefixAmbiguous classifies an os.Stat(prefix) outcome for the
+// volume probes: a non-NotExist error is inconclusive (ambiguous), while
+// a NotExist error is conclusive (not ambiguous). Callers invoke it only
+// when the stat failed or the prefix is not a directory, so a nil error
+// (a non-directory prefix) is conclusive. An unexpected stat failure
+// cannot prove the volume sensitive either way, so resetting candidates
+// fail closed on it; genuine absence of the ancestor positively proves
+// nothing folds or normalizes here.
+func statPrefixAmbiguous(info os.FileInfo, err error) bool {
+	return err != nil && !errors.Is(err, os.ErrNotExist)
+}
+
 // probeFoldsOrInconclusive reports whether the case-fold probe for path's
 // longest existing ancestor either proves folding or cannot decide (its
 // probe file cannot be created, e.g. a read-only ancestor), as opposed to
@@ -994,16 +1006,8 @@ func parentFoldsCaseE(a, b string) (bool, error) {
 func probeFoldsOrInconclusive(path string) bool {
 	prefix, _ := splitExistingPrefix(path)
 	info, err := os.Stat(prefix)
-	if err != nil {
-		// An unexpected stat failure cannot prove the volume is
-		// case-sensitive: report inconclusive so a resetting
-		// candidate fails closed, matching probeCaseFolding's
-		// treatment of undecidable probes. Genuine absence of the
-		// ancestor positively proves nothing folds here.
-		return !errors.Is(err, os.ErrNotExist)
-	}
-	if !info.IsDir() {
-		return false
+	if err != nil || !info.IsDir() {
+		return statPrefixAmbiguous(info, err)
 	}
 	folds, inconclusive := probeCaseFolding(prefix)
 	return folds || inconclusive
@@ -1065,7 +1069,7 @@ func probeNormalizationAmbiguous(path string) bool {
 	prefix, _ := splitExistingPrefix(path)
 	info, err := os.Stat(prefix)
 	if err != nil || !info.IsDir() {
-		return false
+		return statPrefixAmbiguous(info, err)
 	}
 	normalizes, inconclusive := probeNormalization(prefix)
 	return normalizes || inconclusive
@@ -1788,112 +1792,117 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// Re-resolve and re-stat until the reservation map is
 				// stable across the snapshot window: a concurrent reset
 				// that publishes a new identity in between must not be
-				// overwritten by this stale snapshot. Bounded retries
-				// keep a pathological pin from spinning forever; on
-				// exhaustion publication fails busy below.
+				// overwritten by this stale snapshot. The final revision
+				// comparison and the publication itself run inside this
+				// bounded loop under a single lock hold: an unrelated
+				// reservation change between the snapshot and the lock
+				// retries with a fresh snapshot instead of failing busy,
+				// while actual target conflicts below still fail busy at
+				// once. Bounded retries keep a pathological pin from
+				// spinning forever; on exhaustion publication fails busy.
+				var moveErr error
 				for attempt := 0; attempt < 4; attempt++ {
 					storeReserveMu.Lock()
-					stable := storeReservationsRev == publishRev
-					storeReserveMu.Unlock()
-					if stable {
-						break
+					if storeReservationsRev != publishRev {
+						storeReserveMu.Unlock()
+						if attempt == 3 {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						publishJS = logicalJetstreamPath(storeDir)
+						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+						storeReserveMu.Lock()
+						publishRev = storeReservationsRev
+						storeReserveMu.Unlock()
+						continue
 					}
-					publishJS = logicalJetstreamPath(storeDir)
-					freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
-					storeReserveMu.Lock()
-					publishRev = storeReservationsRev
-					storeReserveMu.Unlock()
-				}
-				var moveErr error
-				storeReserveMu.Lock()
-				if storeReservationsRev != publishRev {
-					moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-				}
-				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-					// Re-stat and check backing-identity conflicts under the
-					// mutex on every publication, even when newKey equals
-					// reservationKey (e.g. a directory replaced in place).
-					if freshJSErr != nil {
-						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
-					} else {
-						newInfo = freshJSInfo
-						newID := identityOf(newInfo)
-						_, targetTail, _ := strings.Cut(newKey, "\x00")
-						for _, candidate := range storeReservations {
-							if candidate == existing || candidate == nil {
-								continue
-							}
-							if candidate.resetting {
-								same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
-								if targetErr != nil {
+					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+						// Re-stat and check backing-identity conflicts under the
+						// mutex on every publication, even when newKey equals
+						// reservationKey (e.g. a directory replaced in place).
+						if freshJSErr != nil {
+							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
+						} else {
+							newInfo = freshJSInfo
+							newID := identityOf(newInfo)
+							_, targetTail, _ := strings.Cut(newKey, "\x00")
+							for _, candidate := range storeReservations {
+								if candidate == existing || candidate == nil {
+									continue
+								}
+								if candidate.resetting {
+									same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
+									if targetErr != nil {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+									if same {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+								}
+								if !tailsMatch(candidate.tail, targetTail) {
+									continue
+								}
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 									break
 								}
-								if same {
-									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-									break
-								}
-							}
-							if !tailsMatch(candidate.tail, targetTail) {
-								continue
-							}
-							if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
 							}
 						}
-					}
-					if moveErr == nil && newKey != reservationKey {
-						targetKey := newKey
-						newID := identityOf(newInfo)
-						if other, occupied := storeReservations[targetKey]; occupied && other != existing {
-							if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-							} else {
-								// Keep the displaced live reservation discoverable
-								// under its original key by storing this reservation
-								// under a distinct identity-qualified map key.
-								targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
-								if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+						if moveErr == nil && newKey != reservationKey {
+							targetKey := newKey
+							newID := identityOf(newInfo)
+							if other, occupied := storeReservations[targetKey]; occupied && other != existing {
+								if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
 									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								} else {
+									// Keep the displaced live reservation discoverable
+									// under its original key by storing this reservation
+									// under a distinct identity-qualified map key.
+									targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
+									if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									}
+								}
+							}
+							if moveErr == nil {
+								delete(storeReservations, reservationKey)
+								reservationKey = targetKey
+								storeReservations[reservationKey] = existing
+								bumpReservationsRevLocked()
+								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
+								movedKey := reservationKey
+								prevRelease := releaseStore
+								releaseStore = func() {
+									storeReserveMu.Lock()
+									if storeReservations[movedKey] == existing {
+										delete(storeReservations, movedKey)
+										bumpReservationsRevLocked()
+									}
+									existing.closeOnce.Do(func() {
+										close(existing.done)
+									})
+									storeReserveMu.Unlock()
+									if prevRelease != nil {
+										prevRelease()
+									}
 								}
 							}
 						}
 						if moveErr == nil {
-							delete(storeReservations, reservationKey)
-							reservationKey = targetKey
-							storeReservations[reservationKey] = existing
-							bumpReservationsRevLocked()
-							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
-							movedKey := reservationKey
-							prevRelease := releaseStore
-							releaseStore = func() {
-								storeReserveMu.Lock()
-								if storeReservations[movedKey] == existing {
-									delete(storeReservations, movedKey)
-									bumpReservationsRevLocked()
-								}
-								existing.closeOnce.Do(func() {
-									close(existing.done)
-								})
-								storeReserveMu.Unlock()
-								if prevRelease != nil {
-									prevRelease()
-								}
+							existing.info = newInfo
+							existing.identity = identityOf(newInfo)
+							existing.storeDir = storeDir
+							existing.jetstreamPath = publishJS
+							if cfg.ClearData && explicitStoreDir {
+								existing.resetting = false
 							}
 						}
 					}
-					if moveErr == nil {
-						existing.info = newInfo
-						existing.identity = identityOf(newInfo)
-						existing.storeDir = storeDir
-						existing.jetstreamPath = publishJS
-						if cfg.ClearData && explicitStoreDir {
-							existing.resetting = false
-						}
-					}
+					storeReserveMu.Unlock()
+					break
 				}
-				storeReserveMu.Unlock()
 				if moveErr != nil {
 					return nil, moveErr
 				}

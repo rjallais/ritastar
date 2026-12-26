@@ -1607,3 +1607,56 @@ func TestCandidateSharesPlausibleTarget(t *testing.T) {
 		t.Fatal("paths under different existing prefixes marked plausible")
 	}
 }
+
+func TestStatPrefixAmbiguous(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	info, err := os.Stat(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statPrefixAmbiguous(info, nil) {
+		t.Fatal("successful stat of a directory reported ambiguous")
+	}
+	if statPrefixAmbiguous(nil, os.ErrNotExist) {
+		t.Fatal("ErrNotExist reported ambiguous, want conclusive absence")
+	}
+	if statPrefixAmbiguous(nil, fmt.Errorf("stat: %w", os.ErrNotExist)) {
+		t.Fatal("wrapped ErrNotExist reported ambiguous, want conclusive absence")
+	}
+	if !statPrefixAmbiguous(nil, syscall.EACCES) {
+		t.Fatal("EACCES reported conclusive, want inconclusive (ambiguous)")
+	}
+	if !statPrefixAmbiguous(nil, syscall.EIO) {
+		t.Fatal("EIO reported conclusive, want inconclusive (ambiguous)")
+	}
+	// A path through a regular file yields ENOTDIR, which is not
+	// ErrNotExist: the probes must treat it as inconclusive, matching
+	// each other, rather than as proof of a sensitive volume.
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(blocker, "store")); err == nil {
+		t.Fatal("stat through a regular file succeeded, want ENOTDIR")
+	} else if !statPrefixAmbiguous(nil, err) {
+		t.Fatalf("ENOTDIR (%v) reported conclusive, want inconclusive (ambiguous)", err)
+	}
+}
+
+func TestProbeNormalizationAmbiguousNonDirectoryPrefix(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The longest existing prefix is a regular file, so neither probe can
+	// prove folding: both report conclusively not ambiguous.
+	if probeNormalizationAmbiguous(filepath.Join(blocker, "store")) {
+		t.Fatal("normalization probe on a non-directory prefix reported ambiguous")
+	}
+	if probeFoldsOrInconclusive(filepath.Join(blocker, "store")) {
+		t.Fatal("case-fold probe on a non-directory prefix reported ambiguous")
+	}
+}
