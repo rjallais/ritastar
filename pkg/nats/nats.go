@@ -766,14 +766,27 @@ func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) (bool, er
 	prefixA, missingA := splitExistingPrefix(pathA)
 	prefixB, missingB := splitExistingPrefix(pathB)
 	// Both targets fully exist: their existing prefixes are the whole
-	// paths, so distinct prefixes are conclusively different targets.
-	// An identity-open failure (e.g. EACCES on a searchable but
-	// unreadable directory, which Stat and EvalSymlinks still resolve)
-	// must not demote that proof to "unknown ancestor" and let the
-	// empty suffixes match every pair. Only a genuinely missing suffix
-	// can leave the ancestor comparison inconclusive.
+	// paths, but distinct spellings can still name the same directory
+	// (bind mounts, case or normalization variants). Compare live
+	// identity before treating different spellings as proof of
+	// distinct targets. When the identity inspection itself fails
+	// unexpectedly, only a FileInfo already captured from Stat (which
+	// succeeds where the identity open fails, e.g. EACCES on a
+	// searchable-but-unreadable directory) can still prove the pair
+	// distinct; otherwise the comparison is inconclusive and the
+	// error propagates so callers fail closed instead of admitting a
+	// competing reservation.
 	if missingA == "" && missingB == "" && prefixA != prefixB {
-		return false, nil
+		same, identityErr := sameExistingPrefixIdentityE(prefixA, prefixB)
+		if identityErr == nil {
+			return same, nil
+		}
+		if infoA, statErrA := os.Stat(prefixA); statErrA == nil && infoA.IsDir() {
+			if infoB, statErrB := os.Stat(prefixB); statErrB == nil && infoB.IsDir() && !os.SameFile(infoA, infoB) {
+				return false, nil
+			}
+		}
+		return true, identityErr
 	}
 	suffixesMatch := strings.EqualFold(missingA, missingB)
 	if !suffixesMatch {
@@ -1899,10 +1912,20 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				_, publishTail, _ := strings.Cut(newKey, "\x00")
 				publishKey := newKey
 				publishJS := logicalJetstreamPath(storeDir)
-				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
+				// Register the publication watch BEFORE snapshotting the
+				// JetStream child: a concurrent replacement that publishes
+				// between the stat and the watch would otherwise have its
+				// revision captured as the snapshot baseline while the
+				// snapshot still describes the old directory, letting this
+				// start pass the conflict check against the replacement's
+				// reservation and open the same store twice. Watching
+				// first means any intervening publication bumps the
+				// revision past the captured baseline and forces a retry
+				// with a fresh snapshot (or busy on exhaustion).
 				storeReserveMu.Lock()
 				publishRev := watchPublicationRevLocked(publishKey)
 				storeReserveMu.Unlock()
+				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				defer func() {
 					storeReserveMu.Lock()
 					unwatchPublicationRevLocked(publishKey)
@@ -1934,17 +1957,45 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							break
 						}
 						publishJS = logicalJetstreamPath(storeDir)
-						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						storeReserveMu.Lock()
-						publishRev = watchPublicationRevLocked(publishKey)
 						unwatchPublicationRevLocked(publishKey)
+						publishRev = watchPublicationRevLocked(publishKey)
 						storeReserveMu.Unlock()
+						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						continue
 					}
-					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-						// Re-stat and check backing-identity conflicts under the
-						// mutex on every publication, even when newKey equals
-						// reservationKey (e.g. a directory replaced in place).
+					existing, stillOurs := storeReservations[reservationKey]
+					if !stillOurs || existing != reservation {
+						// Our reservation was displaced while snapshotting
+						// (a replacement start published under a distinct
+						// identity-qualified key). The snapshot cannot be
+						// trusted: retry with a fresh one so the conflict
+						// scan below runs against the replacement, or fail
+						// busy on exhaustion instead of publishing over it.
+						storeReserveMu.Unlock()
+						if attempt == 3 {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						publishJS = logicalJetstreamPath(storeDir)
+						storeReserveMu.Lock()
+						unwatchPublicationRevLocked(publishKey)
+						publishRev = watchPublicationRevLocked(publishKey)
+						storeReserveMu.Unlock()
+						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+						continue
+					}
+					{
+						// Check backing-identity conflicts under the mutex
+						// on every publication, even when newKey equals
+						// reservationKey (e.g. a directory replaced in
+						// place). The identity snapshot itself was taken
+						// before this lock hold, but the watch registered
+						// before it guarantees any intervening same-key
+						// publication is caught by the revision check
+						// above, and the displaced-reservation check
+						// catches a replacement published under a
+						// distinct key in the same window.
 						if freshJSErr != nil {
 							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
 						} else {

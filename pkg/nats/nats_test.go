@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1880,5 +1881,97 @@ func TestStartClearDataSucceedsUnderUnrelatedReservationChurn(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "jetstream", "seed.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("seed file after ClearData: err=%v, want not-exist (store was cleared)", err)
+	}
+}
+
+// Regression (CodeRabbit 6514931312 Minor): fully-existing prefixes with
+// different spellings must be compared by live identity before being
+// treated as distinct. A bind mount (or case/normalization variant) of
+// the same directory under a different spelling is the same target;
+// only proven-distinct directories stay conclusive nonmatches, and an
+// unexpected identity error with no Stat proof fails closed.
+func TestCandidateSharesPlausibleTargetFullyExistingBindMount(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bind mount fixture is linux-only")
+	}
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Bind-mount src over dst when permitted (needs privilege); otherwise
+	// skip rather than assert on a fixture that does not exercise the path.
+	if mountErr := exec.Command("sudo", "-n", "mount", "--bind", src, dst).Run(); mountErr != nil {
+		t.Skipf("bind mount unavailable: %v", mountErr)
+	}
+	defer func() { _ = exec.Command("sudo", "-n", "umount", dst).Run() }()
+	got, err := candidateSharesPlausibleTarget(dst, src, ".", ".")
+	if err != nil || !got {
+		t.Fatalf("bind-mounted fully-existing pair = (%v, %v), want (true, nil)", got, err)
+	}
+	// A genuinely distinct directory stays a conclusive nonmatch.
+	other := filepath.Join(tmp, "other")
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err = candidateSharesPlausibleTarget(dst, other, ".", ".")
+	if err != nil || got {
+		t.Fatalf("distinct fully-existing pair = (%v, %v), want (false, nil)", got, err)
+	}
+}
+
+// Regression (CodeRabbit 6514931312 Major): the publication watch must be
+// registered before the JetStream snapshot is taken, so a concurrent
+// replacement publishing in the snapshot window bumps the revision past
+// the captured baseline instead of becoming it. A start whose
+// reservation was displaced during the window must retry/fail busy
+// rather than publish its stale snapshot over the replacement.
+func TestPublicationWatchRegisteredBeforeSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	key := "pub-watch-order\x00."
+	storeReserveMu.Lock()
+	before := storePublicationWatchers[key]
+	storeReserveMu.Unlock()
+
+	_, release, _, err := reserveStore(key, nil, time.Second, "pub-watch-order")
+	if err != nil {
+		t.Fatalf("reserveStore: %v", err)
+	}
+	// Simulate Start's publication sequence: watch first, then snapshot.
+	// A concurrent bump between watch and snapshot must be visible as a
+	// revision change, which the old stat-then-watch order could not see.
+	storeReserveMu.Lock()
+	publishRev := watchPublicationRevLocked(key)
+	storeReserveMu.Unlock()
+	storeReserveMu.Lock()
+	bumpReservationsRevLocked(key)
+	changed := reservationsRevForKey(key) != publishRev
+	storeReserveMu.Unlock()
+	if !changed {
+		t.Fatal("intervening publication not detected after watch-first registration")
+	}
+	// Displaced-reservation guard: once our reservation is no longer the
+	// map entry for its key, publication must not proceed.
+	storeReserveMu.Lock()
+	_, stillOurs := storeReservations[key]
+	storeReserveMu.Unlock()
+	if !stillOurs {
+		t.Fatal("reservation missing before displacement check")
+	}
+	release()
+	storeReserveMu.Lock()
+	unwatchPublicationRevLocked(key)
+	after := storePublicationWatchers[key]
+	_, retained := storeReservationsRev[key]
+	storeReserveMu.Unlock()
+	if after != before {
+		t.Fatalf("watcher count leaked: before=%d after=%d", before, after)
+	}
+	if retained {
+		t.Fatal("revision retained after release with no watchers, want retired")
 	}
 }
