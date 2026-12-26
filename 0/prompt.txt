@@ -1,0 +1,1 @@
+You can commit now, the other party will wait until the new window to trigger a review
