@@ -1556,8 +1556,8 @@ func TestIsUnexpectedIdentityError(t *testing.T) {
 // While a reservation is resetting, an unexpected identity-inspection
 // error (simulated here by a path whose open fails with a non-NotExist
 // error: a path through a regular file yields ENOTDIR) must fail closed
-// instead of admitting a competing start. Genuine absence on the same
-// shapes must remain a conclusive nonmatch.
+// when the pair could plausibly denote the same store, and must not
+// block an unrelated store that cannot denote the same target.
 func TestResettingIdentityErrorFailsClosed(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
@@ -1571,13 +1571,39 @@ func TestResettingIdentityErrorFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	candidate := &storeReservation{resetting: true, storeDir: blockedStore, root: blockedStore, tail: "."}
-	if _, err := sameReservationTargetE(candidate, liveStore, ""); err == nil {
-		t.Fatal("resetting candidate with uninspectable store admitted caller, want propagated identity error")
+	// Unrelated live store under a different existing prefix: the
+	// candidate's uninspectable JetStream path cannot denote it, so
+	// no error propagates and the caller is not blocked.
+	if same, err := sameReservationTargetE(candidate, liveStore, ""); err != nil || same {
+		t.Fatalf("unrelated caller = (%v, %v), want (false, nil)", same, err)
+	}
+	// Same literal store path: plausibly the same target, so the
+	// unexpected inspection error propagates (callers fail busy).
+	if _, err := sameReservationTargetE(candidate, blockedStore, ""); err == nil {
+		t.Fatal("resetting candidate with uninspectable same store admitted caller, want propagated identity error")
 	}
 	// A genuinely absent resetting target is still a conclusive nonmatch
 	// for an unrelated live store.
 	absentCandidate := &storeReservation{resetting: true, storeDir: filepath.Join(tmp, "gone"), root: filepath.Join(tmp, "gone"), tail: "."}
 	if same, err := sameReservationTargetE(absentCandidate, liveStore, ""); err != nil || same {
 		t.Fatalf("absent resetting candidate = (%v, %v), want (false, nil)", same, err)
+	}
+}
+
+func TestCandidateSharesPlausibleTarget(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	if !candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "a", "jetstream"), ".", ".") {
+		t.Fatal("exact-equal paths not plausible")
+	}
+	if !candidateSharesPlausibleTarget(filepath.Join(tmp, "Store", "jetstream"), filepath.Join(tmp, "store", "jetstream"), ".", ".") {
+		t.Fatal("fold-equal suffixes under shared ancestor not plausible")
+	}
+	if candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "b", "jetstream"), ".", ".") {
+		t.Fatal("unrelated suffixes under shared ancestor marked plausible")
+	}
+	other := t.TempDir()
+	if candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(other, "a", "jetstream"), ".", ".") {
+		t.Fatal("paths under different existing prefixes marked plausible")
 	}
 }

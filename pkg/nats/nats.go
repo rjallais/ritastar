@@ -319,9 +319,19 @@ type EmbeddedServer struct {
 var (
 	storeReserveMu    sync.Mutex
 	storeReservations = map[string]*storeReservation{}
+	// storeReservationsRev is bumped under storeReserveMu on every
+	// reservation-map mutation. Publication snapshots the filesystem
+	// before taking the mutex and re-checks the revision under it, so a
+	// reset that completed (and published a new identity) in between is
+	// detected instead of publishing the stale snapshot over it.
+	storeReservationsRev uint64
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
+
+// bumpReservationsRevLocked records a reservation-map mutation. Callers
+// must hold storeReserveMu.
+func bumpReservationsRevLocked() { storeReservationsRev++ }
 
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
 // caller commits to waiting on a busy reservation. Test-only
@@ -630,6 +640,69 @@ func sameLiveFilesystemTarget(pathA, pathB string) bool {
 	return same
 }
 
+// tailOfStoreDir returns the reservation-key tail storeDir would carry:
+// "." when its JetStream child currently exists as a directory, otherwise
+// the missing child name under the nearest existing ancestor (mirroring
+// storeReservationKey's tail without the key itself).
+func tailOfStoreDir(storeDir string) string {
+	clean, _ := cleanStorePath(storeDir)
+	if clean == "" {
+		return "."
+	}
+	if info, err := os.Stat(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
+		return "."
+	}
+	for dir := clean; ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			child, relErr := filepath.Rel(dir, clean)
+			if relErr != nil {
+				return "."
+			}
+			return filepath.Clean(child)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "."
+		}
+	}
+}
+
+// candidateSharesPlausibleTarget reports whether two paths could denote
+// the same store target, for gating fail-closed identity errors: exact
+// equality always qualifies; otherwise the paths must share the same
+// existing ancestor identity with fold- or normalization-equal missing
+// suffixes, or carry equal reservation tails under a shared ancestor.
+// Paths with different existing prefixes, or unrelated suffixes under a
+// shared ancestor, never qualify, so an unrelated store is not blocked
+// by another store's inspection error.
+func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) bool {
+	if pathA == "" || pathB == "" {
+		return false
+	}
+	if pathA == pathB {
+		return true
+	}
+	prefixA, missingA := splitExistingPrefix(pathA)
+	prefixB, missingB := splitExistingPrefix(pathB)
+	if prefixA != prefixB {
+		if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil || !same {
+			return false
+		}
+	}
+	if strings.EqualFold(missingA, missingB) {
+		return true
+	}
+	nA := norm.NFC.String(missingA)
+	nB := norm.NFC.String(missingB)
+	if nA == nB || strings.EqualFold(nA, nB) {
+		return true
+	}
+	// Equal tails alone do not make differently named targets under a
+	// shared ancestor the same store (two sibling stores both carry
+	// tail "."); only fold- or normalization-equal suffixes qualify.
+	return false
+}
+
 // sameReservationTarget reports whether candidate covers the same store as
 // storeDir. For resetting reservations (whose stored FileInfo/inode was cleared
 // before removal), it checks live filesystem identity while the directory still
@@ -659,14 +732,26 @@ func sameReservationTargetE(candidate *storeReservation, storeDir string, callLo
 		candStore, _ := cleanStorePath(candidate.storeDir)
 		callStore, _ := cleanStorePath(storeDir)
 		if same, err := sameLiveFilesystemTargetE(candStore, callStore); err != nil {
-			return false, err
+			if candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)) {
+				return false, err
+			}
 		} else if same {
 			return true, nil
 		}
 		callJS := storeJetstreamPath(storeDir)
 		for _, candJS := range []string{storeJetstreamPath(candidate.storeDir), candidate.jetstreamPath, resetTargetPath(candidate)} {
 			if same, err := sameLiveFilesystemTargetE(candJS, callJS); err != nil {
-				return false, err
+				// Fail closed only when the pair could plausibly
+				// denote the same store: exact equality, a shared
+				// existing ancestor with fold- or
+				// normalization-equal suffixes, or an equal-tail
+				// pair already proven to share an ancestor. An
+				// unrelated store whose paths share neither must
+				// not fail to start because another store's
+				// inspection errored.
+				if candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)) {
+					return false, err
+				}
 			} else if same {
 				return true, nil
 			}
@@ -785,7 +870,7 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 			continue
 		}
 		if folds, err := parentFoldsCaseE(pair[0], pair[1]); err != nil {
-			if candidate.resetting {
+			if candidate.resetting && candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)) {
 				return false, err
 			}
 		} else if folds {
@@ -806,7 +891,10 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 			prefixA, missingA := splitExistingPrefix(pair[0])
 			prefixB, missingB := splitExistingPrefix(pair[1])
 			if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
-				return false, err
+				if candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)) {
+					return false, err
+				}
+				continue
 			} else if !same {
 				continue
 			}
@@ -872,7 +960,13 @@ func parentFoldsCaseE(a, b string) (bool, error) {
 		return true, nil
 	}
 	info, err := os.Stat(prefixA)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		if isUnexpectedIdentityError(err) {
+			return false, err
+		}
+		return false, nil
+	}
+	if !info.IsDir() {
 		return false, nil
 	}
 	if strings.EqualFold(missingA, missingB) {
@@ -900,7 +994,15 @@ func parentFoldsCaseE(a, b string) (bool, error) {
 func probeFoldsOrInconclusive(path string) bool {
 	prefix, _ := splitExistingPrefix(path)
 	info, err := os.Stat(prefix)
-	if err != nil || !info.IsDir() {
+	if err != nil {
+		// An unexpected stat failure cannot prove the volume is
+		// case-sensitive: report inconclusive so a resetting
+		// candidate fails closed, matching probeCaseFolding's
+		// treatment of undecidable probes. Genuine absence of the
+		// ancestor positively proves nothing folds here.
+		return !errors.Is(err, os.ErrNotExist)
+	}
+	if !info.IsDir() {
 		return false
 	}
 	folds, inconclusive := probeCaseFolding(prefix)
@@ -1188,8 +1290,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				if candidate.resetting || candidate.tail != tail {
 					same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
 					if targetErr != nil {
+						// Identity inspection failed for a pair that
+						// could be the same store while it resets:
+						// wait for the reset (busy) instead of
+						// surfacing the probe error from Start.
 						storeReserveMu.Unlock()
-						return nil, nil, "", targetErr
+						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 					}
 					if same {
 						current, busy = candidate, true
@@ -1229,7 +1335,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 							same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
 							if targetErr != nil {
 								storeReserveMu.Unlock()
-								return nil, nil, "", targetErr
+								return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 							}
 							if same {
 								current, busy = candidate, true
@@ -1259,11 +1365,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if !busy {
 				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 				storeReservations[mapKey] = reservation
+				bumpReservationsRevLocked()
 				storeReserveMu.Unlock()
 				return reservation, func() {
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
+						bumpReservationsRevLocked()
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -1674,8 +1782,33 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// fields are mutated under the lock below.
 				publishJS := logicalJetstreamPath(storeDir)
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
+				storeReserveMu.Lock()
+				publishRev := storeReservationsRev
+				storeReserveMu.Unlock()
+				// Re-resolve and re-stat until the reservation map is
+				// stable across the snapshot window: a concurrent reset
+				// that publishes a new identity in between must not be
+				// overwritten by this stale snapshot. Bounded retries
+				// keep a pathological pin from spinning forever; on
+				// exhaustion publication fails busy below.
+				for attempt := 0; attempt < 4; attempt++ {
+					storeReserveMu.Lock()
+					stable := storeReservationsRev == publishRev
+					storeReserveMu.Unlock()
+					if stable {
+						break
+					}
+					publishJS = logicalJetstreamPath(storeDir)
+					freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+					storeReserveMu.Lock()
+					publishRev = storeReservationsRev
+					storeReserveMu.Unlock()
+				}
 				var moveErr error
 				storeReserveMu.Lock()
+				if storeReservationsRev != publishRev {
+					moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+				}
 				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 					// Re-stat and check backing-identity conflicts under the
 					// mutex on every publication, even when newKey equals
@@ -1693,7 +1826,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							if candidate.resetting {
 								same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
 								if targetErr != nil {
-									moveErr = targetErr
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 									break
 								}
 								if same {
@@ -1730,6 +1863,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							delete(storeReservations, reservationKey)
 							reservationKey = targetKey
 							storeReservations[reservationKey] = existing
+							bumpReservationsRevLocked()
 							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 							movedKey := reservationKey
 							prevRelease := releaseStore
@@ -1737,6 +1871,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								storeReserveMu.Lock()
 								if storeReservations[movedKey] == existing {
 									delete(storeReservations, movedKey)
+									bumpReservationsRevLocked()
 								}
 								existing.closeOnce.Do(func() {
 									close(existing.done)
