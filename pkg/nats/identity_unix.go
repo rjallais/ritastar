@@ -31,3 +31,9 @@ func identityOf(info os.FileInfo) identityKey {
 func openDirForIdentity(path string) (*os.File, error) {
 	return os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
 }
+
+// pinIdentityHandleAcrossLookup holds the first directory descriptor
+// open across the second lookup on Unix: an open descriptor keeps an
+// unlinked inode allocated, so it cannot be reused by an unrelated
+// directory while the comparison runs (see sameLiveFilesystemTargetE).
+const pinIdentityHandleAcrossLookup = true

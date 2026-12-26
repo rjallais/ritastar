@@ -1807,7 +1807,11 @@ func TestReservationsRevScopedByKey(t *testing.T) {
 	// retire on release: deleting its entry would reset the revision to
 	// zero and let a stale snapshot captured before a full
 	// reserve/reset/release cycle validate again. Retirement runs when
-	// the last watcher finishes.
+	// the last watcher finishes. Release also advances the revision:
+	// a failed reset can leave partial progress (a removed and
+	// recreated store) behind before releasing, so a snapshot taken
+	// before the release must not validate against the retained
+	// pre-release revision.
 	watchKey := "watched-store\x00."
 	_, releaseW, _, err := reserveStore(watchKey, nil, time.Second, "watched-store")
 	if err != nil {
@@ -1824,9 +1828,9 @@ func TestReservationsRevScopedByKey(t *testing.T) {
 		t.Fatal("watched key revision retired on release, want deferred until last watcher finishes")
 	}
 	storeReserveMu.Lock()
-	if got := reservationsRevForKey(watchKey); got != watchRev {
+	if got := reservationsRevForKey(watchKey); got <= watchRev {
 		storeReserveMu.Unlock()
-		t.Fatalf("watched key revision %d after release, want snapshot revision %d", got, watchRev)
+		t.Fatalf("watched key revision %d after release, want greater than snapshot revision %d", got, watchRev)
 	}
 	unwatchPublicationRevLocked(watchKey)
 	_, retainedW = storeReservationsRev[watchKey]
@@ -1973,5 +1977,170 @@ func TestPublicationWatchRegisteredBeforeSnapshot(t *testing.T) {
 	}
 	if retained {
 		t.Fatal("revision retained after release with no watchers, want retired")
+	}
+}
+
+// Regression (CodeRabbit 6515410630 Major): a publication snapshot
+// must watch every reservation key denoting the same logical target,
+// not just the publisher's eventual publish key. A replacement
+// reserved and published through an alias spelling (different key,
+// same logical JetStream path) bumps only the alias key's revision;
+// watching that key makes the intervening publication invalidate
+// the stale snapshot. Unrelated stores sharing tail "." are not
+// watched, so their churn still leaves the snapshot valid.
+func TestPublicationAliasWatchInvalidatesAcrossKeys(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasKey := filepath.Join(tmp, "alias-store", "jetstream") + "\x00."
+	unrelatedKey := filepath.Join(tmp, "other", "jetstream") + "\x00."
+
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	_, releaseAlias, _, err := reserveStore(aliasKey, nil, time.Second, filepath.Join(tmp, "alias-store"))
+	if err != nil {
+		t.Fatalf("reserve alias: %v", err)
+	}
+	defer releaseAlias()
+	_, releaseOther, _, err := reserveStore(unrelatedKey, nil, time.Second, filepath.Join(tmp, "other"))
+	if err != nil {
+		t.Fatalf("reserve unrelated: %v", err)
+	}
+	defer releaseOther()
+
+	// Point the alias reservation at the same logical JetStream
+	// target, as a procfs/bind-mount spelling of the store would.
+	storeReserveMu.Lock()
+	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
+		aliasRes.jetstreamPath = jetstreamDir
+	}
+	keys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked: %v", err)
+	}
+	foundAlias := false
+	for _, k := range keys {
+		if k == aliasKey {
+			foundAlias = true
+		}
+		if k == unrelatedKey {
+			t.Fatal("unrelated store key included in publication alias watch")
+		}
+	}
+	if !foundAlias {
+		t.Fatalf("alias key %q missing from watch keys %v", aliasKey, keys)
+	}
+
+	storeReserveMu.Lock()
+	captured := watchPublicationAliasesLocked(keys)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(keys)
+		storeReserveMu.Unlock()
+	}()
+
+	// Unrelated churn leaves the snapshot valid.
+	storeReserveMu.Lock()
+	bumpReservationsRevLocked(unrelatedKey)
+	unchanged := publicationRevisionsUnchangedLocked(captured)
+	storeReserveMu.Unlock()
+	if !unchanged {
+		t.Fatal("unrelated store churn invalidated publication snapshot")
+	}
+
+	// A publication through the alias key invalidates it.
+	storeReserveMu.Lock()
+	bumpReservationsRevLocked(aliasKey)
+	unchanged = publicationRevisionsUnchangedLocked(captured)
+	storeReserveMu.Unlock()
+	if unchanged {
+		t.Fatal("alias-key publication did not invalidate publication snapshot")
+	}
+}
+
+// Regression (CodeRabbit 6515410630 Major): releasing a reservation
+// after partial reset progress (removed and recreated store, then a
+// later failure) must invalidate snapshots captured before the
+// release, even while the key's revision entry is retained for the
+// watcher. The bumped revision is retired when the last watcher
+// finishes.
+func TestReservationReleaseInvalidatesWatchedSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	key := "release-invalidate\x00."
+	_, release, _, err := reserveStore(key, nil, time.Second, "release-invalidate")
+	if err != nil {
+		t.Fatalf("reserveStore: %v", err)
+	}
+	storeReserveMu.Lock()
+	captured := watchPublicationAliasesLocked([]string{key})
+	storeReserveMu.Unlock()
+	release()
+	storeReserveMu.Lock()
+	unchanged := publicationRevisionsUnchangedLocked(captured)
+	_, retained := storeReservationsRev[key]
+	storeReserveMu.Unlock()
+	if unchanged {
+		t.Fatal("release did not invalidate watched publication snapshot")
+	}
+	if !retained {
+		t.Fatal("watched key revision retired on release, want retained until last watcher finishes")
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked([]string{key})
+	_, retained = storeReservationsRev[key]
+	storeReserveMu.Unlock()
+	if retained {
+		t.Fatal("revision retained after last watcher finished, want retired")
+	}
+}
+
+// Regression (CodeRabbit 6515410630 Minor): on Unix the identity
+// comparison pins the first directory open across the second lookup,
+// so removing and recreating the first path in between cannot alias
+// a stale FileInfo onto a reused inode. The observable contract is
+// that a directory replaced between the two stats compares unequal
+// to its replacement and equal to itself.
+func TestSameLiveFilesystemTargetPinnedAcrossReplacement(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pinning form is Unix-only")
+	}
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "a")
+	dirB := filepath.Join(tmp, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := sameLiveFilesystemTargetE(dirA, dirB); err != nil || same {
+		t.Fatalf("distinct dirs = (%v, %v), want (false, nil)", same, err)
+	}
+	if same, err := sameLiveFilesystemTargetE(dirA, dirA); err != nil || !same {
+		t.Fatalf("same dir = (%v, %v), want (true, nil)", same, err)
+	}
+	// Replace A: the new directory at A's path is a different target
+	// from B and from the removed original.
+	if err := os.RemoveAll(dirA); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := sameLiveFilesystemTargetE(dirA, dirB); err != nil || same {
+		t.Fatalf("replaced dir vs distinct = (%v, %v), want (false, nil)", same, err)
+	}
+	if same, err := sameLiveFilesystemTargetE(dirA, dirA); err != nil || !same {
+		t.Fatalf("replaced dir vs itself = (%v, %v), want (true, nil)", same, err)
 	}
 }

@@ -320,17 +320,23 @@ var (
 	storeReserveMu    sync.Mutex
 	storeReservations = map[string]*storeReservation{}
 	// storeReservationsRev tracks reservation-map mutations per
-	// full reservation key (root and tail), bumped under
+	// logical store target, bumped under
 	// storeReserveMu. Publication snapshots the filesystem before
 	// taking the mutex and re-checks only its own key's revision
 	// under it, so a reset that completed (and published a new
 	// identity) for the same store in between is detected instead
 	// of publishing the stale snapshot over it, while inserts,
 	// releases, and key moves on unrelated stores cannot invalidate
-	// the snapshot. Scoping by tail alone is not enough: every
-	// initialized store carries tail ".", so distinct stores would
-	// still share one revision and exhaust the bounded publication
-	// retries under churn.
+	// the snapshot. A publisher watches every reservation-map key
+	// currently denoting its logical JetStream target, not just its
+	// eventual publish key: two starts can reserve the same store
+	// through aliases (a wrapper path and a procfs/bind-mount spelling
+	// of its JetStream child) whose keys differ, and a publication by
+	// either must invalidate the other's snapshot. Watching unrelated
+	// keys would exhaust the bounded publication retries under churn,
+	// and scoping by tail alone is not enough because every initialized
+	// store carries tail ".", so distinct stores would still share one
+	// revision.
 	storeReservationsRev = map[string]uint64{}
 	// storePublicationWatchers counts in-flight publication snapshots per
 	// key. A publisher snapshots its publish key before resolving the
@@ -341,6 +347,14 @@ var (
 	// a stale snapshot validate again after a full reserve/reset/release
 	// cycle returned the revision to zero.
 	storePublicationWatchers = map[string]int{}
+	// storePublicationAliases records, for every watched publication
+	// key, the exact reservation-map keys that denoted the publisher's
+	// logical target when the snapshot began. Reservations are only
+	// ever inserted or moved under keys derived from their own roots,
+	// and a publisher re-derives its alias set on every retry, so a
+	// replacement published under one of these keys invalidates the
+	// snapshot through the ordinary per-key revision check.
+	storePublicationAliases = map[string]map[string]struct{}{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
@@ -374,6 +388,22 @@ func deleteReservationsRevLocked(key string) {
 	delete(storeReservationsRev, key)
 }
 
+// releaseReservationsRevLocked deletes a reservation from the map and
+// retires its key's revision. Releasing a reservation must invalidate
+// publication snapshots that captured the state before the release:
+// a failed reset may have removed and recreated the store (partial
+// progress) before its cleanup released the reservation, so the
+// retired identity a snapshot captured no longer names the directory
+// at the publisher's path. Bump the revision first, then retain the
+// bumped value while any snapshot still watches the key; the last
+// watcher retires it in unwatchPublicationRevLocked. Callers must
+// hold storeReserveMu and must already have verified the map entry
+// is the reservation being released.
+func releaseReservationsRevLocked(key string) {
+	bumpReservationsRevLocked(key)
+	deleteReservationsRevLocked(key)
+}
+
 // watchPublicationRevLocked registers an in-flight publication snapshot
 // for key and returns its current revision. Callers must hold
 // storeReserveMu; pair with unwatchPublicationRevLocked.
@@ -383,6 +413,102 @@ func watchPublicationRevLocked(key string) uint64 {
 	}
 	storePublicationWatchers[key]++
 	return reservationsRevForKey(key)
+}
+
+// publicationAliasKeysLocked returns the exact reservation-map keys
+// that currently denote publisher's logical JetStream target, for
+// registration as publication watches. It always includes
+// publishKey. A second key qualifies only when its reservation
+// proves it denotes the same target:
+//
+//   - a resetting reservation for which sameReservationTargetE
+//     reports the same store, or
+//   - any reservation whose stored logical JetStream path is
+//     non-empty and equal to the publisher's logical JetStream
+//     path.
+//
+// The publisher's own reservation is included through the publish
+// key when it has already moved to that key, and through the
+// logical-path equality otherwise (its stored jetstreamPath was
+// refreshed when the wrapper-to-child reservation was updated).
+// Unexpected identity errors fail closed: the error is returned so
+// the caller treats the target as busy instead of snapshotting
+// against an alias set that may be incomplete. Callers must hold
+// storeReserveMu, but sameReservationTargetE performs filesystem
+// identity probes; that matches the existing publication conflict
+// scan, which runs the same comparison under the mutex for
+// resetting candidates.
+func publicationAliasKeysLocked(publishKey string, publisher *storeReservation, storeDir, publishJS string) ([]string, error) {
+	keys := []string{publishKey}
+	seen := map[string]struct{}{publishKey: {}}
+	for key, candidate := range storeReservations {
+		if candidate == nil {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		same := publishJS != "" && candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS
+		if !same && candidate.resetting {
+			targetSame, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
+			if targetErr != nil {
+				return nil, targetErr
+			}
+			same = targetSame
+		}
+		if same {
+			seen[key] = struct{}{}
+			keys = append(keys, key)
+		}
+	}
+	_ = publisher
+	return keys, nil
+}
+
+// watchPublicationAliasesLocked registers publication watches on
+// every key in keys and returns the captured revisions keyed by
+// reservation key. Callers must hold storeReserveMu; pair with
+// unwatchPublicationAliasesLocked.
+func watchPublicationAliasesLocked(keys []string) map[string]uint64 {
+	revs := make(map[string]uint64, len(keys))
+	if storePublicationAliases == nil {
+		storePublicationAliases = map[string]map[string]struct{}{}
+	}
+	for _, key := range keys {
+		revs[key] = watchPublicationRevLocked(key)
+		set := storePublicationAliases[key]
+		if set == nil {
+			set = map[string]struct{}{}
+			storePublicationAliases[key] = set
+		}
+		for _, alias := range keys {
+			set[alias] = struct{}{}
+		}
+	}
+	return revs
+}
+
+// unwatchPublicationAliasesLocked ends the watches registered by
+// watchPublicationAliasesLocked. Callers must hold storeReserveMu.
+func unwatchPublicationAliasesLocked(keys []string) {
+	for _, key := range keys {
+		unwatchPublicationRevLocked(key)
+		if storePublicationWatchers[key] == 0 {
+			delete(storePublicationAliases, key)
+		}
+	}
+}
+
+// publicationRevisionsUnchangedLocked reports whether every watched
+// alias revision still equals the revision captured when the
+// snapshot began. Callers must hold storeReserveMu.
+func publicationRevisionsUnchangedLocked(captured map[string]uint64) bool {
+	for key, rev := range captured {
+		if reservationsRevForKey(key) != rev {
+			return false
+		}
+	}
+	return true
 }
 
 // unwatchPublicationRevLocked ends a publication snapshot for key. When
@@ -663,13 +789,50 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 	if pathA == "" || pathB == "" {
 		return false, nil
 	}
-	// Stat and close each handle in turn instead of holding both open:
-	// on Windows a delete-shared handle held across the second lookup
-	// keeps the first directory delete-pending, so a concurrent
-	// ClearData reset can remove it but then fail to recreate the
-	// store at the same path until this comparison returns. The
-	// FileInfo values remain comparable after Close, so releasing
-	// handle A before opening B loses no identity information.
+	// On Windows, stat and close each handle in turn instead of
+	// holding both open: a delete-shared handle held across the
+	// second lookup keeps the first directory delete-pending, so a
+	// concurrent ClearData reset can remove it but then fail to
+	// recreate the store at the same path until this comparison
+	// returns. The FileInfo values remain comparable after Close,
+	// so releasing handle A before opening B loses no identity
+	// information there. On Unix, hold A's descriptor open across
+	// B's lookup instead: if A is removed and its inode reused by
+	// an unrelated directory in the window, a closed handle's
+	// stale FileInfo would compare equal to the reused inode and
+	// falsely report the same target. An open descriptor keeps
+	// the unlinked inode allocated, so the comparison stays exact.
+	// The pinning form is selected at build time by
+	// pinIdentityHandleAcrossLookup (see the identity_*.go files).
+	if pinIdentityHandleAcrossLookup {
+		fA, errA := openDirForIdentity(pathA)
+		if errA != nil {
+			if isUnexpectedIdentityError(errA) {
+				return false, errA
+			}
+			return false, nil
+		}
+		fiA, errA := fA.Stat()
+		if errA != nil {
+			_ = fA.Close()
+			if isUnexpectedIdentityError(errA) {
+				return false, errA
+			}
+			return false, nil
+		}
+		fiB, errB := statDirForIdentity(pathB)
+		_ = fA.Close()
+		if errB != nil {
+			if isUnexpectedIdentityError(errB) {
+				return false, errB
+			}
+			return false, nil
+		}
+		if !fiA.IsDir() || !fiB.IsDir() {
+			return false, nil
+		}
+		return os.SameFile(fiA, fiB), nil
+	}
 	fiA, errA := statDirForIdentity(pathA)
 	if errA != nil {
 		if isUnexpectedIdentityError(errA) {
@@ -1500,7 +1663,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
-						deleteReservationsRevLocked(mapKey)
+						releaseReservationsRevLocked(mapKey)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -1912,7 +2075,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				_, publishTail, _ := strings.Cut(newKey, "\x00")
 				publishKey := newKey
 				publishJS := logicalJetstreamPath(storeDir)
-				// Register the publication watch BEFORE snapshotting the
+				// Register publication watches BEFORE snapshotting the
 				// JetStream child: a concurrent replacement that publishes
 				// between the stat and the watch would otherwise have its
 				// revision captured as the snapshot baseline while the
@@ -1921,24 +2084,36 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// reservation and open the same store twice. Watching
 				// first means any intervening publication bumps the
 				// revision past the captured baseline and forces a retry
-				// with a fresh snapshot (or busy on exhaustion).
+				// with a fresh snapshot (or busy on exhaustion). The
+				// watch set includes every reservation-map key that
+				// currently denotes this logical target (see
+				// publicationAliasKeysLocked): a replacement may be
+				// reserved and published through an alias spelling
+				// (wrapper vs procfs child, bind mount, case variant)
+				// under a different key, and only that key's revision
+				// changes when it publishes.
 				storeReserveMu.Lock()
-				publishRev := watchPublicationRevLocked(publishKey)
+				aliasKeys, aliasErr := publicationAliasKeysLocked(publishKey, reservation, storeDir, publishJS)
+				if aliasErr != nil {
+					storeReserveMu.Unlock()
+					return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
+				}
+				publishRevs := watchPublicationAliasesLocked(aliasKeys)
 				storeReserveMu.Unlock()
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				defer func() {
 					storeReserveMu.Lock()
-					unwatchPublicationRevLocked(publishKey)
+					unwatchPublicationAliasesLocked(aliasKeys)
 					storeReserveMu.Unlock()
 				}()
-				// Re-resolve and re-stat until this key's reservation
+				// Re-resolve and re-stat until the watched alias
 				// revision is stable across the snapshot window: a
 				// concurrent reset that publishes a new identity for
 				// the same store in between must not be overwritten
 				// by this stale snapshot. The final revision
 				// comparison and the publication itself run inside
 				// this bounded loop under a single lock hold: a
-				// same-key reservation change between the snapshot
+				// same-target reservation change between the snapshot
 				// and the lock retries with a fresh snapshot instead
 				// of failing busy, while reservation churn on
 				// unrelated stores (other keys, including other
@@ -1950,7 +2125,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				var moveErr error
 				for attempt := 0; attempt < 4; attempt++ {
 					storeReserveMu.Lock()
-					if reservationsRevForKey(publishKey) != publishRev {
+					if !publicationRevisionsUnchangedLocked(publishRevs) {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -1958,8 +2133,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						publishJS = logicalJetstreamPath(storeDir)
 						storeReserveMu.Lock()
-						unwatchPublicationRevLocked(publishKey)
-						publishRev = watchPublicationRevLocked(publishKey)
+						unwatchPublicationAliasesLocked(aliasKeys)
+						aliasKeys, aliasErr = publicationAliasKeysLocked(publishKey, reservation, storeDir, publishJS)
+						if aliasErr != nil {
+							storeReserveMu.Unlock()
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						publishRevs = watchPublicationAliasesLocked(aliasKeys)
 						storeReserveMu.Unlock()
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						continue
@@ -1979,8 +2160,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						publishJS = logicalJetstreamPath(storeDir)
 						storeReserveMu.Lock()
-						unwatchPublicationRevLocked(publishKey)
-						publishRev = watchPublicationRevLocked(publishKey)
+						unwatchPublicationAliasesLocked(aliasKeys)
+						aliasKeys, aliasErr = publicationAliasKeysLocked(publishKey, reservation, storeDir, publishJS)
+						if aliasErr != nil {
+							storeReserveMu.Unlock()
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						publishRevs = watchPublicationAliasesLocked(aliasKeys)
 						storeReserveMu.Unlock()
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						continue
@@ -1991,7 +2178,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// reservationKey (e.g. a directory replaced in
 						// place). The identity snapshot itself was taken
 						// before this lock hold, but the watch registered
-						// before it guarantees any intervening same-key
+						// before it guarantees any intervening same-target
 						// publication is caught by the revision check
 						// above, and the displaced-reservation check
 						// catches a replacement published under a
@@ -2058,7 +2245,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									storeReserveMu.Lock()
 									if storeReservations[movedKey] == existing {
 										delete(storeReservations, movedKey)
-										deleteReservationsRevLocked(movedKey)
+										releaseReservationsRevLocked(movedKey)
 									}
 									existing.closeOnce.Do(func() {
 										close(existing.done)

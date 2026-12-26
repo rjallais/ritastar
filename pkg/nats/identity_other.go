@@ -55,3 +55,8 @@ func openDirForIdentity(path string) (*os.File, error) {
 // openDirHandle opens path for identity pinning. The Windows build shares
 // delete access so the pinned handle cannot block a concurrent reset's
 // os.RemoveAll; other !unix platforms use os.Open.
+
+// pinIdentityHandleAcrossLookup is false off Unix: Windows needs the
+// stat-and-close form so a held handle cannot block recreation after
+// a concurrent reset (see sameLiveFilesystemTargetE).
+const pinIdentityHandleAcrossLookup = false
