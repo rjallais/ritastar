@@ -16,6 +16,7 @@ import (
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"golang.org/x/text/unicode/norm"
 )
 
 // isPathSeparator reports whether r separates path components on this OS.
@@ -692,14 +693,22 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 		}
 	}
 	// Fail closed for a resetting owner when the probe could not decide:
-	// a fold-equal pair whose volume probe was inconclusive must wait for
-	// the reset rather than be admitted to write during recreation.
+	// a fold-equal or normalization-equivalent pair whose volume probe
+	// folds or is inconclusive must wait for the reset rather than be
+	// admitted to write during recreation. The pair must also share the
+	// same existing ancestor identity, so distinct case-variant siblings
+	// on a case-sensitive volume are not blocked by a probe in one of them.
 	if candidate.resetting && targetsAbsent {
 		for _, pair := range pairs {
 			if pair[0] == "" || pair[1] == "" || pair[0] == pair[1] {
 				continue
 			}
-			if strings.EqualFold(pair[0], pair[1]) && probeInconclusive(pair[0]) {
+			prefixA, _ := splitExistingPrefix(pair[0])
+			prefixB, _ := splitExistingPrefix(pair[1])
+			if !sameExistingPrefixIdentity(prefixA, prefixB) {
+				continue
+			}
+			if probeSpellingAmbiguous(pair[0], pair[1]) {
 				return true
 			}
 		}
@@ -707,40 +716,101 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	return false
 }
 
-// parentFoldsCase reports whether paths a and b denote the same path on a
-// case-insensitive volume. It requires the paths to be equal under case
-// folding and different as written, then confirms with a live probe that the
-// volume holding the longest existing ancestor of a folds case (see
-// volumeFoldsCase). Exact-equal paths need no probe, and paths differing by
-// more than case never match, so case-sensitive volumes keep distinct
-// case-variant stores separate.
+// sameExistingPrefixIdentity reports whether two resolved existing prefixes
+// denote the same directory, by live filesystem identity. Equal strings
+// short-circuit; differently spelled prefixes (case or normalization
+// variants, or symlink targets already resolved by splitExistingPrefix)
+// match only when they currently open as the same directory.
+func sameExistingPrefixIdentity(prefixA, prefixB string) bool {
+	if prefixA == prefixB {
+		return true
+	}
+	if prefixA == "" || prefixB == "" {
+		return false
+	}
+	return sameLiveFilesystemTarget(prefixA, prefixB)
+}
+
+// parentFoldsCase reports whether paths a and b denote the same absent
+// target. It first requires both paths' longest existing prefixes to
+// identify the same directory, so a probe inside one ancestor never merges
+// distinct siblings (e.g. DATA vs data on a case-sensitive volume, even if
+// names inside DATA fold case). Under a shared ancestor, exact-equal
+// missing suffixes match directly; suffixes differing only by case match
+// only when a live probe proves the volume folds case (see
+// volumeFoldsCase), and suffixes differing only by Unicode normalization
+// (possibly also by case) match only when a live probe proves the volume
+// treats normalization variants as one name (see volumeNormalizes).
+// Case-sensitive volumes therefore keep distinct case-variant stores
+// separate.
 func parentFoldsCase(a, b string) bool {
 	if a == b {
 		return true
 	}
-	if !strings.EqualFold(a, b) {
+	prefixA, missingA := splitExistingPrefix(a)
+	prefixB, missingB := splitExistingPrefix(b)
+	if !sameExistingPrefixIdentity(prefixA, prefixB) {
 		return false
 	}
-	prefix, _ := splitExistingPrefix(a)
-	info, err := os.Stat(prefix)
+	if missingA == missingB {
+		return true
+	}
+	info, err := os.Stat(prefixA)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	return volumeFoldsCase(prefix)
+	if strings.EqualFold(missingA, missingB) {
+		return volumeFoldsCase(prefixA)
+	}
+	nA := norm.NFC.String(missingA)
+	nB := norm.NFC.String(missingB)
+	if nA == nB {
+		return volumeNormalizes(prefixA)
+	}
+	if strings.EqualFold(nA, nB) {
+		return volumeFoldsCase(prefixA) && volumeNormalizes(prefixA)
+	}
+	return false
 }
 
-// probeInconclusive reports whether the case-fold probe for path's longest
-// existing ancestor cannot decide (its probe file cannot be created, e.g. a
-// read-only ancestor), as opposed to positively proving a case-sensitive
-// volume. sameAbsentResetTarget fails closed on inconclusive probes for
-// resetting candidates.
-func probeInconclusive(path string) bool {
+// probeFoldsOrInconclusive reports whether the case-fold probe for path's
+// longest existing ancestor either proves folding or cannot decide (its
+// probe file cannot be created, e.g. a read-only ancestor), as opposed to
+// positively proving a case-sensitive volume. sameAbsentResetTarget fails
+// closed on either outcome for resetting candidates, using one decision
+// per pair: a conclusive folding result from a fallback probe counts just
+// like an inconclusive one, so a transient first-probe failure that clears
+// within the same call sequence cannot admit a competing start.
+func probeFoldsOrInconclusive(path string) bool {
 	prefix, _ := splitExistingPrefix(path)
 	info, err := os.Stat(prefix)
 	if err != nil || !info.IsDir() {
 		return false
 	}
-	return volumeProbeInconclusive(prefix)
+	folds, inconclusive := probeCaseFolding(prefix)
+	return folds || inconclusive
+}
+
+// probeSpellingAmbiguous reports whether the volume probes for a pair of
+// differently spelled paths cannot rule out that the spellings denote the
+// same absent target: fold-equal pairs use the case probe (folds or
+// inconclusive), normalization-equal pairs use the normalization probe
+// (normalizes or inconclusive), and pairs differing by both require both
+// probes to fold or be inconclusive. Callers must already have verified
+// that both paths share the same existing ancestor identity.
+func probeSpellingAmbiguous(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return probeFoldsOrInconclusive(a)
+	}
+	nA := norm.NFC.String(a)
+	nB := norm.NFC.String(b)
+	if nA == nB {
+		return probeNormalizationAmbiguous(a)
+	}
+	if strings.EqualFold(nA, nB) {
+		return probeFoldsOrInconclusive(a) && probeNormalizationAmbiguous(a)
+	}
+	return false
 }
 
 // volumeFoldsCase probes whether the volume containing dir treats names
@@ -758,20 +828,76 @@ func volumeFoldsCase(dir string) bool {
 	return folds
 }
 
-// volumeProbeInconclusive reports whether probing dir was inconclusive
-// (probe file could not be created/stated/closed), rather than a positive
-// case-sensitive result.
-func volumeProbeInconclusive(dir string) bool {
-	_, inconclusive := probeCaseFolding(dir)
-	return inconclusive
+// volumeNormalizes probes whether the volume containing dir treats Unicode
+// normalization variants (composed vs decomposed spellings) as one name, by
+// creating a uniquely named probe file inside dir under a composed spelling
+// and stating it under the decomposed spelling. Only SameFile evidence for
+// the fresh file counts, so volumes that keep the variants distinct are
+// treated as normalization-sensitive.
+func volumeNormalizes(dir string) bool {
+	normalizes, _ := probeNormalization(dir)
+	return normalizes
+}
+
+// probeNormalizationAmbiguous reports whether the normalization probe for
+// path's longest existing ancestor either proves normalization folding or
+// cannot decide, as opposed to positively proving a normalization-sensitive
+// volume.
+func probeNormalizationAmbiguous(path string) bool {
+	prefix, _ := splitExistingPrefix(path)
+	info, err := os.Stat(prefix)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	normalizes, inconclusive := probeNormalization(prefix)
+	return normalizes || inconclusive
+}
+
+// probeNormalization creates a uniquely named probe file in dir under a
+// composed spelling, stats it under the decomposed spelling, and removes
+// it. It returns (normalizes, inconclusive): normalizes is true only on
+// SameFile evidence for the fresh file; inconclusive is true when
+// creation/stat/close failed, or the decomposed stat failed for a reason
+// other than non-existence, before any comparison could decide. Cleanup
+// failures are logged so a leftover probe file is visible.
+func probeNormalization(dir string) (bool, bool) {
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	composed := "RitaNormProbe\u00e9" + suffix
+	decomposed := "RitaNormProbe" + "e\u0301" + suffix
+	probePath := filepath.Join(dir, composed)
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, true
+	}
+	probeInfo, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil || closeErr != nil {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS normalization probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+		return false, true
+	}
+	defer func() {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS normalization probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+	}()
+	variantInfo, err := os.Stat(filepath.Join(dir, decomposed))
+	if err != nil {
+		return false, !errors.Is(err, os.ErrNotExist)
+	}
+	return os.SameFile(probeInfo, variantInfo), false
 }
 
 // probeCaseFolding creates a uniquely named probe file in dir, stats it
 // under a case-flipped spelling, and removes it. It returns (folds,
 // inconclusive): folds is true only on SameFile evidence for the fresh
-// file; inconclusive is true when creation/stat/close failed before any
-// comparison could decide. Cleanup failures are logged so a leftover
-// probe file is visible.
+// file; inconclusive is true when creation/stat/close failed, or the
+// flipped-name stat failed for a reason other than non-existence, before
+// any comparison could decide. Only os.ErrNotExist from the flipped stat
+// proves the flipped spelling is absent (a case-sensitive result);
+// permission or I/O errors must not be classified as a negative result.
+// Cleanup failures are logged so a leftover probe file is visible.
 func probeCaseFolding(dir string) (bool, bool) {
 	probeName := "RitaCaseProbe" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	probePath := filepath.Join(dir, probeName)
@@ -795,7 +921,7 @@ func probeCaseFolding(dir string) (bool, bool) {
 	flippedPath := filepath.Join(dir, flipCase(probeName))
 	variantInfo, err := os.Stat(flippedPath)
 	if err != nil {
-		return false, false
+		return false, !errors.Is(err, os.ErrNotExist)
 	}
 	return os.SameFile(probeInfo, variantInfo), false
 }
