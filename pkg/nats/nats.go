@@ -355,9 +355,36 @@ var (
 	// replacement published under one of these keys invalidates the
 	// snapshot through the ordinary per-key revision check.
 	storePublicationAliases = map[string]map[string]struct{}{}
+	// storePublicationEpochs records, per watched key, how many times a
+	// same-target alias reservation has been released after the watch
+	// began (see noteLateAliasReleaseLocked). A late alias is never in a
+	// publisher's captured revision map, and once it releases it also
+	// disappears from the current-alias re-derivation, so without this
+	// counter both checks in publicationSnapshotValidLocked would miss
+	// it and validate a retired snapshot. The counter is bumped only
+	// when the released reservation denoted the same logical target as
+	// an in-flight watch (matched by stored jetstreamPath), so unrelated
+	// reservation churn never invalidates an in-flight snapshot. Like
+	// the revision entry it is retained while watchers remain on the
+	// key and retired by the last watcher.
+	storePublicationEpochs = map[string]uint64{}
+	// storePublicationAliasesJS records, per watched key, the logical
+	// JetStream path the publisher snapshotted, so a late-alias release
+	// can be matched to in-flight watches for the same store without
+	// filesystem probes under the lock (see
+	// noteLateAliasReleaseLocked). Entries are removed with the alias
+	// set when the last watcher finishes.
+	storePublicationAliasesJS = map[string]string{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
+
+// identityLookupProbe, when non-nil, runs inside
+// sameLiveFilesystemTargetE on Unix after the first directory lookup
+// and before the second. Test-only seam: it lets a test replace the
+// first path inside the window the pinned handle must survive, which
+// no between-calls replacement can reach. Always nil in production.
+var identityLookupProbe func(path string)
 
 // bumpReservationsRevLocked records a reservation-map mutation for
 // key (the full reservation key). Callers must hold storeReserveMu.
@@ -398,10 +425,55 @@ func deleteReservationsRevLocked(key string) {
 // bumped value while any snapshot still watches the key; the last
 // watcher retires it in unwatchPublicationRevLocked. Callers must
 // hold storeReserveMu and must already have verified the map entry
-// is the reservation being released.
+// is the reservation being released. It must run before the caller
+// deletes the map entry, so the late-alias note can still read the
+// released reservation's stored jetstreamPath.
 func releaseReservationsRevLocked(key string) {
+	noteLateAliasReleaseLocked(key)
 	bumpReservationsRevLocked(key)
 	deleteReservationsRevLocked(key)
+}
+
+// noteLateAliasReleaseLocked records a release that must invalidate
+// in-flight publication snapshots watching a *different* key for the
+// same logical store. Callers must hold storeReserveMu and invoke it
+// before the reservation is deleted from the map (release sites
+// delete first, so this reads the entry directly). The released
+// reservation qualifies only by its stored jetstreamPath: a late
+// alias denotes the same target through that field, whereas a
+// watched key's own release is already caught by its revision bump.
+// For every other watched key whose recorded alias set does not
+// already contain key (a watched alias release is covered by the
+// revision check) and whose epoch map shows this publisher still
+// watches the target, the epoch is advanced. Watch registration
+// records the publisher's logical JetStream path per watched key in
+// storePublicationAliasesJS so the match stays scoped to the same
+// store: unrelated releases advance nothing.
+func noteLateAliasReleaseLocked(key string) {
+	if len(storePublicationWatchers) == 0 {
+		return
+	}
+	released := storeReservations[key]
+	if released == nil || released.jetstreamPath == "" {
+		return
+	}
+	for watchedKey, jsPath := range storePublicationAliasesJS {
+		if watchedKey == key || jsPath != released.jetstreamPath {
+			continue
+		}
+		if storePublicationWatchers[watchedKey] == 0 {
+			continue
+		}
+		if aliases := storePublicationAliases[watchedKey]; aliases != nil {
+			if _, watched := aliases[key]; watched {
+				continue
+			}
+		}
+		if storePublicationEpochs == nil {
+			storePublicationEpochs = map[string]uint64{}
+		}
+		storePublicationEpochs[watchedKey]++
+	}
 }
 
 // watchPublicationRevLocked registers an in-flight publication snapshot
@@ -466,13 +538,24 @@ func publicationAliasKeysLocked(publishKey string, publisher *storeReservation, 
 }
 
 // watchPublicationAliasesLocked registers publication watches on
-// every key in keys and returns the captured revisions keyed by
-// reservation key. Callers must hold storeReserveMu; pair with
+// every key in keys and returns the captured revisions and
+// late-alias-release epochs, both keyed by reservation key.
+// publishJS is the publisher's logical JetStream path, recorded per
+// key so a late alias release for the same store can advance the
+// epoch without filesystem probes (see noteLateAliasReleaseLocked).
+// Callers must hold storeReserveMu; pair with
 // unwatchPublicationAliasesLocked.
-func watchPublicationAliasesLocked(keys []string) map[string]uint64 {
+func watchPublicationAliasesLocked(keys []string, publishJS string) (map[string]uint64, map[string]uint64) {
 	revs := make(map[string]uint64, len(keys))
+	epochs := make(map[string]uint64, len(keys))
 	if storePublicationAliases == nil {
 		storePublicationAliases = map[string]map[string]struct{}{}
+	}
+	if storePublicationAliasesJS == nil {
+		storePublicationAliasesJS = map[string]string{}
+	}
+	if storePublicationEpochs == nil {
+		storePublicationEpochs = map[string]uint64{}
 	}
 	for _, key := range keys {
 		revs[key] = watchPublicationRevLocked(key)
@@ -484,8 +567,10 @@ func watchPublicationAliasesLocked(keys []string) map[string]uint64 {
 		for _, alias := range keys {
 			set[alias] = struct{}{}
 		}
+		storePublicationAliasesJS[key] = publishJS
+		epochs[key] = storePublicationEpochs[key]
 	}
-	return revs
+	return revs, epochs
 }
 
 // unwatchPublicationAliasesLocked ends the watches registered by
@@ -495,6 +580,8 @@ func unwatchPublicationAliasesLocked(keys []string) {
 		unwatchPublicationRevLocked(key)
 		if storePublicationWatchers[key] == 0 {
 			delete(storePublicationAliases, key)
+			delete(storePublicationAliasesJS, key)
+			delete(storePublicationEpochs, key)
 		}
 	}
 }
@@ -525,9 +612,21 @@ func publicationRevisionsUnchangedLocked(captured map[string]uint64) bool {
 // from the re-derivation fails closed (invalid), matching the
 // watch-registration path. Callers must hold storeReserveMu; the
 // identity probes it may run match the existing conflict scan.
-func publicationSnapshotValidLocked(publishKey string, publisher *storeReservation, storeDir, publishJS string, aliasKeys []string, publishRevs map[string]uint64) bool {
+func publicationSnapshotValidLocked(publishKey string, publisher *storeReservation, storeDir, publishJS string, aliasKeys []string, publishRevs map[string]uint64, publishEpochs map[string]uint64) bool {
 	if !publicationRevisionsUnchangedLocked(publishRevs) {
 		return false
+	}
+	// A late alias that already released leaves no trace in either the
+	// revision map (its key was never watched) or the current-alias
+	// re-derivation (its reservation is gone). Its release advanced
+	// the per-key epoch instead (see noteLateAliasReleaseLocked);
+	// any change since the snapshot began invalidates it. The check
+	// is scoped to the watched keys, so unrelated churn that advanced
+	// no epoch for this store leaves the snapshot valid.
+	for key, epoch := range publishEpochs {
+		if storePublicationEpochs[key] != epoch {
+			return false
+		}
 	}
 	currentKeys, err := publicationAliasKeysLocked(publishKey, publisher, storeDir, publishJS)
 	if err != nil {
@@ -840,6 +939,9 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 	// pinIdentityHandleAcrossLookup (see the identity_*.go files).
 	if pinIdentityHandleAcrossLookup {
 		fA, errA := openDirForIdentity(pathA)
+		if identityLookupProbe != nil {
+			identityLookupProbe(pathA)
+		}
 		if errA != nil {
 			if isUnexpectedIdentityError(errA) {
 				return false, errA
@@ -1696,8 +1798,8 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				return reservation, func() {
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
-						delete(storeReservations, mapKey)
 						releaseReservationsRevLocked(mapKey)
+						delete(storeReservations, mapKey)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -2132,7 +2234,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					storeReserveMu.Unlock()
 					return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
 				}
-				publishRevs := watchPublicationAliasesLocked(aliasKeys)
+				publishRevs, publishEpochs := watchPublicationAliasesLocked(aliasKeys, publishJS)
 				storeReserveMu.Unlock()
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				defer func() {
@@ -2169,7 +2271,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// fresh snapshot, whose conflict scan then fails
 					// busy against the late alias if it still covers
 					// this store).
-					if !publicationSnapshotValidLocked(publishKey, reservation, storeDir, publishJS, aliasKeys, publishRevs) {
+					if !publicationSnapshotValidLocked(publishKey, reservation, storeDir, publishJS, aliasKeys, publishRevs, publishEpochs) {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -2184,7 +2286,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							break
 						}
-						publishRevs = watchPublicationAliasesLocked(aliasKeys)
+						publishRevs, publishEpochs = watchPublicationAliasesLocked(aliasKeys, publishJS)
 						storeReserveMu.Unlock()
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						continue
@@ -2211,7 +2313,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							break
 						}
-						publishRevs = watchPublicationAliasesLocked(aliasKeys)
+						publishRevs, publishEpochs = watchPublicationAliasesLocked(aliasKeys, publishJS)
 						storeReserveMu.Unlock()
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						continue
@@ -2288,8 +2390,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								releaseStore = func() {
 									storeReserveMu.Lock()
 									if storeReservations[movedKey] == existing {
-										delete(storeReservations, movedKey)
 										releaseReservationsRevLocked(movedKey)
+										delete(storeReservations, movedKey)
 									}
 									existing.closeOnce.Do(func() {
 										close(existing.done)

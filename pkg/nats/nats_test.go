@@ -2041,7 +2041,7 @@ func TestPublicationAliasWatchInvalidatesAcrossKeys(t *testing.T) {
 	}
 
 	storeReserveMu.Lock()
-	captured := watchPublicationAliasesLocked(keys)
+	captured, _ := watchPublicationAliasesLocked(keys, jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2105,7 +2105,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 		}
 	}
 	storeReserveMu.Lock()
-	captured := watchPublicationAliasesLocked(aliasKeys)
+	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2120,7 +2120,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 		t.Fatalf("reserve unrelated: %v", err)
 	}
 	storeReserveMu.Lock()
-	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured)
+	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	storeReserveMu.Unlock()
 	if !valid {
 		releaseOther()
@@ -2143,7 +2143,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	}
 	bumpReservationsRevLocked(aliasKey)
 	unchanged := publicationRevisionsUnchangedLocked(captured)
-	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured)
+	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	storeReserveMu.Unlock()
 	if !unchanged {
 		t.Fatal("late alias publication unexpectedly bumped a watched revision")
@@ -2167,7 +2167,7 @@ func TestReservationReleaseInvalidatesWatchedSnapshot(t *testing.T) {
 		t.Fatalf("reserveStore: %v", err)
 	}
 	storeReserveMu.Lock()
-	captured := watchPublicationAliasesLocked([]string{key})
+	captured, _ := watchPublicationAliasesLocked([]string{key}, "")
 	storeReserveMu.Unlock()
 	release()
 	storeReserveMu.Lock()
@@ -2225,6 +2225,149 @@ func TestSameLiveFilesystemTargetPinnedAcrossReplacement(t *testing.T) {
 	if same, err := sameLiveFilesystemTargetE(dirA, dirB); err != nil || same {
 		t.Fatalf("replaced dir vs distinct = (%v, %v), want (false, nil)", same, err)
 	}
+	if same, err := sameLiveFilesystemTargetE(dirA, dirA); err != nil || !same {
+		t.Fatalf("replaced dir vs itself = (%v, %v), want (true, nil)", same, err)
+	}
+}
+
+// Regression (CodeRabbit 6515816480 Major): a late alias that resets
+// the store and then releases (after a startup failure) before the
+// publisher validates must still invalidate the snapshot. The alias
+// key was never watched and its reservation is gone at validation
+// time, so neither the revision check nor the current-alias
+// re-derivation can see it; the release-time epoch note is the only
+// trace. An unrelated release must not invalidate.
+func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasStore := filepath.Join(tmp, "alias-store")
+	aliasKey := filepath.Join(aliasStore, "jetstream") + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	storeReserveMu.Lock()
+	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked: %v", err)
+	}
+	for _, k := range aliasKeys {
+		if k == aliasKey {
+			t.Fatal("alias key watched before its reservation existed")
+		}
+	}
+	storeReserveMu.Lock()
+	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+	// An unrelated reservation releasing leaves the snapshot valid.
+	unrelatedKey := filepath.Join(tmp, "other", "jetstream") + "\x00."
+	_, releaseOther, _, err := reserveStore(unrelatedKey, nil, time.Second, filepath.Join(tmp, "other"))
+	if err != nil {
+		t.Fatalf("reserve unrelated: %v", err)
+	}
+	storeReserveMu.Lock()
+	if otherRes := storeReservations[unrelatedKey]; otherRes != nil {
+		otherRes.jetstreamPath = filepath.Join(tmp, "other", "jetstream")
+	}
+	storeReserveMu.Unlock()
+	releaseOther()
+	storeReserveMu.Lock()
+	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	storeReserveMu.Unlock()
+	if !valid {
+		t.Fatal("unrelated alias release invalidated publication snapshot")
+	}
+	// A late alias for the same store appears, publishes, then
+	// releases after a failure. At validation time it is gone
+	// from the reservation map, so the re-derivation alone
+	// would accept the retired snapshot.
+	_, releaseAlias, _, err := reserveStore(aliasKey, nil, time.Second, aliasStore)
+	if err != nil {
+		t.Fatalf("reserve late alias: %v", err)
+	}
+	storeReserveMu.Lock()
+	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
+		aliasRes.jetstreamPath = jetstreamDir
+	}
+	bumpReservationsRevLocked(aliasKey)
+	storeReserveMu.Unlock()
+	releaseAlias()
+	storeReserveMu.Lock()
+	unchanged := publicationRevisionsUnchangedLocked(captured)
+	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	storeReserveMu.Unlock()
+	if !unchanged {
+		t.Fatal("late alias unexpectedly bumped a watched revision")
+	}
+	if valid {
+		t.Fatal("late alias release left stale publication snapshot valid")
+	}
+}
+
+// Regression (CodeRabbit 6515816480 Nitpick): the pinning test above
+// replaces A between two complete comparisons, which a stat-and-close
+// regression would also pass. This test replaces A *inside* one
+// comparison, via the test-only seam, after A's lookup and before
+// B's: the pinned handle must keep comparing against the original
+// directory, so the replacement compares unequal to it.
+func TestSameLiveFilesystemTargetPinnedWithinSingleComparison(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("pinning form is Unix-only")
+	}
+	tmp := t.TempDir()
+	dirA := filepath.Join(tmp, "a")
+	dirB := filepath.Join(tmp, "b")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	replaced := false
+	identityLookupProbe = func(path string) {
+		if replaced || path != dirA {
+			return
+		}
+		replaced = true
+		// Remove and recreate A while its original handle is
+		// pinned open: the new directory is a different inode.
+		_ = os.RemoveAll(dirA)
+		_ = os.MkdirAll(dirA, 0o755)
+	}
+	defer func() { identityLookupProbe = nil }()
+	// A vs A with replacement inside the window: the first
+	// lookup describes the original directory, the second
+	// lookup (via statDirForIdentity on pathB == dirA) sees
+	// the replacement, so they must compare unequal. Without
+	// pinning, a closed handle's stale FileInfo could still
+	// compare equal if the inode were reused; with pinning
+	// the comparison is exact regardless of reuse.
+	same, err := sameLiveFilesystemTargetE(dirA, dirA)
+	if err != nil {
+		t.Fatalf("sameLiveFilesystemTargetE: %v", err)
+	}
+	if !replaced {
+		t.Fatal("identity lookup probe never ran inside the comparison")
+	}
+	if same {
+		t.Fatal("directory replaced inside comparison compared equal to its original")
+	}
+	// A fresh comparison after replacement sees only the new
+	// directory and compares equal to itself.
+	identityLookupProbe = nil
 	if same, err := sameLiveFilesystemTargetE(dirA, dirA); err != nil || !same {
 		t.Fatalf("replaced dir vs itself = (%v, %v), want (true, nil)", same, err)
 	}
