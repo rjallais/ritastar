@@ -2022,10 +2022,10 @@ func TestPublicationAliasWatchInvalidatesAcrossKeys(t *testing.T) {
 	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
 		aliasRes.jetstreamPath = jetstreamDir
 	}
-	keys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
 	storeReserveMu.Unlock()
+	keys, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked: %v", err)
+		t.Fatalf("publicationAliasKeys: %v", err)
 	}
 	foundAlias := false
 	for _, k := range keys {
@@ -2072,7 +2072,7 @@ func TestPublicationAliasWatchInvalidatesAcrossKeys(t *testing.T) {
 // reservation created AFTER the publication watch was registered is
 // not in the captured watch set, so its publication leaves every
 // captured revision unchanged. The snapshot must still be treated
-// as invalid: publicationSnapshotValidLocked re-derives the alias
+// as invalid: publicationSnapshotValid re-derives the alias
 // set and detects the late alias key, while an unrelated late
 // reservation leaves the snapshot valid.
 func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
@@ -2093,11 +2093,9 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	}
 	defer releasePub()
 
-	storeReserveMu.Lock()
-	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
-	storeReserveMu.Unlock()
+	aliasKeys, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked: %v", err)
+		t.Fatalf("publicationAliasKeys: %v", err)
 	}
 	for _, k := range aliasKeys {
 		if k == aliasKey {
@@ -2119,9 +2117,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve unrelated: %v", err)
 	}
-	storeReserveMu.Lock()
-	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
-	storeReserveMu.Unlock()
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if !valid {
 		releaseOther()
 		t.Fatal("unrelated late reservation invalidated publication snapshot")
@@ -2143,8 +2139,8 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	}
 	bumpReservationsRevLocked(aliasKey)
 	unchanged := publicationRevisionsUnchangedLocked(captured)
-	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	storeReserveMu.Unlock()
+	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if !unchanged {
 		t.Fatal("late alias publication unexpectedly bumped a watched revision")
 	}
@@ -2253,11 +2249,9 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 		t.Fatalf("reserve publisher: %v", err)
 	}
 	defer releasePub()
-	storeReserveMu.Lock()
-	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
-	storeReserveMu.Unlock()
+	aliasKeys, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked: %v", err)
+		t.Fatalf("publicationAliasKeys: %v", err)
 	}
 	for _, k := range aliasKeys {
 		if k == aliasKey {
@@ -2284,9 +2278,7 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Unlock()
 	releaseOther()
-	storeReserveMu.Lock()
-	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
-	storeReserveMu.Unlock()
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if !valid {
 		t.Fatal("unrelated alias release invalidated publication snapshot")
 	}
@@ -2307,8 +2299,8 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	releaseAlias()
 	storeReserveMu.Lock()
 	unchanged := publicationRevisionsUnchangedLocked(captured)
-	valid = publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	storeReserveMu.Unlock()
+	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if !unchanged {
 		t.Fatal("late alias unexpectedly bumped a watched revision")
 	}
@@ -2398,11 +2390,9 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	}
 	defer releasePub()
 	// Publisher A watches only its publish key.
-	storeReserveMu.Lock()
-	aliasKeysA, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
-	storeReserveMu.Unlock()
+	aliasKeysA, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked A: %v", err)
+		t.Fatalf("publicationAliasKeys A: %v", err)
 	}
 	storeReserveMu.Lock()
 	capturedA, capturedEpochsA := watchPublicationAliasesLocked(aliasKeysA, jetstreamDir)
@@ -2422,10 +2412,10 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
 		aliasRes.jetstreamPath = jetstreamDir
 	}
-	keysB, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
 	storeReserveMu.Unlock()
+	keysB, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked B: %v", err)
+		t.Fatalf("publicationAliasKeys B: %v", err)
 	}
 	storeReserveMu.Lock()
 	_, _ = watchPublicationAliasesLocked(keysB, jetstreamDir)
@@ -2440,8 +2430,8 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	releaseB()
 	storeReserveMu.Lock()
 	unwatchPublicationAliasesLocked(keysB)
-	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeysA, capturedA, capturedEpochsA)
 	storeReserveMu.Unlock()
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeysA, capturedA, capturedEpochsA)
 	if valid {
 		t.Fatal("other snapshot's alias membership suppressed epoch advance; stale snapshot validated")
 	}
@@ -2466,6 +2456,9 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	// Symlink alias spelling of the same jetstream directory.
 	aliasJS := filepath.Join(tmp, "alias-js")
 	if err := os.Symlink(jetstreamDir, aliasJS); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	publishKey := jetstreamDir + "\x00."
@@ -2475,11 +2468,9 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 		t.Fatalf("reserve publisher: %v", err)
 	}
 	defer releasePub()
-	storeReserveMu.Lock()
-	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
-	storeReserveMu.Unlock()
+	aliasKeys, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
 	if err != nil {
-		t.Fatalf("publicationAliasKeysLocked: %v", err)
+		t.Fatalf("publicationAliasKeys: %v", err)
 	}
 	for _, k := range aliasKeys {
 		if k == aliasKey {
@@ -2508,17 +2499,9 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	storeReservations[aliasKey] = aliasRes
 	storeReserveMu.Unlock()
 	releaseAlias := func() {
-		storeReserveMu.Lock()
-		if storeReservations[aliasKey] == aliasRes {
-			releaseReservationsRevLocked(aliasKey)
-			delete(storeReservations, aliasKey)
-		}
-		aliasRes.closeOnce.Do(func() { close(aliasRes.done) })
-		storeReserveMu.Unlock()
+		releaseReservation(aliasKey, aliasRes)
 	}
-	storeReserveMu.Lock()
-	validLive := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
-	storeReserveMu.Unlock()
+	validLive := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if validLive {
 		t.Fatal("live bind-mount alias reservation left stale snapshot valid")
 	}
@@ -2533,9 +2516,7 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseAlias()
-	storeReserveMu.Lock()
-	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
-	storeReserveMu.Unlock()
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
 	if valid {
 		t.Fatal("bind-mount alias reset+release left stale snapshot valid")
 	}
