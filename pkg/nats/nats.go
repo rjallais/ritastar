@@ -393,6 +393,11 @@ type watchedInfoState struct {
 var (
 	errStoreBusy            = errors.New("NATS store is busy")
 	errIdentityProbeTimeout = errors.New("filesystem identity probe timed out")
+	// errIdentityProbeBusy distinguishes probe-budget exhaustion (all
+	// shared probe slots held by stalled filesystem calls) from
+	// reservation contention (errStoreBusy): the store may be free while
+	// probe capacity is not.
+	errIdentityProbeBusy = errors.New("filesystem identity probe budget exhausted")
 
 	// identityProbeTimeout bounds cross-store filesystem identity probes
 	// when a caller has no explicit deadline (e.g. reservation cleanup)
@@ -401,6 +406,12 @@ var (
 	// identityProbeSem caps concurrent bounded identity probe goroutines
 	// so a permanently stalled mount cannot leak goroutines unboundedly.
 	identityProbeSem = make(chan struct{}, 16)
+	// identityProbeInflight coalesces concurrent probes of the same
+	// target: one goroutine runs fn while other callers await its result
+	// (each bounded by its own deadline), so repeated attempts against
+	// the same stalled path cannot consume all identityProbeSem slots.
+	identityProbeInflightMu sync.Mutex
+	identityProbeInflight   = map[string]*identityProbeCall{}
 
 	// Test seams for deterministic fault/stall injection. Always point to
 	// the real implementations in production.
@@ -424,31 +435,88 @@ type identityProbeResult struct {
 	err  error
 }
 
+// identityProbeCall is one in-flight probe shared by every caller that
+// needs the same target comparison. The leader runs fn (holding one
+// identityProbeSem slot); followers await done with their own deadlines
+// and never consume a slot, so retries against a stalled path coalesce
+// onto the existing call instead of exhausting the shared budget.
+type identityProbeCall struct {
+	done chan struct{}
+	res  identityProbeResult
+}
+
+// identityProbeKey identifies a probe target for single-flight
+// coalescing. Pairs are order-normalized for the live-target comparison
+// (sameLiveFilesystemTargetE is symmetric) but not for reservation
+// targets, whose candidate/call roles are not interchangeable.
+func identityProbeKey(kind, a, b string) string {
+	if kind == "live" && b < a {
+		a, b = b, a
+	}
+	return kind + "\x00" + a + "\x00" + b
+}
+
 // runBoundedIdentityProbe executes fn in a goroutine bounded by deadline
-// and identityProbeSem. If the slot cannot be acquired or fn does not
-// return before deadline, it returns (false, errIdentityProbeTimeout) so
-// callers fail closed without waiting indefinitely on a stalled mount.
-func runBoundedIdentityProbe(deadline time.Time, fn func() (bool, error)) (bool, error) {
+// and identityProbeSem, coalescing concurrent calls for the same key
+// onto one in-flight execution. If a new call cannot acquire a slot
+// before deadline it returns (false, errIdentityProbeBusy) so callers
+// can distinguish probe-budget exhaustion from reservation contention;
+// if the shared call does not return before deadline it returns
+// (false, errIdentityProbeTimeout). Either way callers fail closed
+// without waiting indefinitely on a stalled mount, and the goroutine
+// keeps its slot until fn returns so outstanding filesystem calls stay
+// bounded by the semaphore.
+func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, error)) (bool, error) {
 	wait := time.Until(deadline)
 	if wait <= 0 {
 		return false, errIdentityProbeTimeout
 	}
+	// Join an in-flight probe of the same target if one exists.
+	identityProbeInflightMu.Lock()
+	if call, ok := identityProbeInflight[key]; ok {
+		identityProbeInflightMu.Unlock()
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case <-call.done:
+			return call.res.same, call.res.err
+		case <-timer.C:
+			return false, errIdentityProbeTimeout
+		}
+	}
+	call := &identityProbeCall{done: make(chan struct{})}
+	identityProbeInflight[key] = call
+	identityProbeInflightMu.Unlock()
+
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	select {
 	case identityProbeSem <- struct{}{}:
 	case <-timer.C:
-		return false, errIdentityProbeTimeout
+		identityProbeInflightMu.Lock()
+		if identityProbeInflight[key] == call {
+			delete(identityProbeInflight, key)
+		}
+		identityProbeInflightMu.Unlock()
+		close(call.done)
+		return false, errIdentityProbeBusy
 	}
-	ch := make(chan identityProbeResult, 1)
 	go func() {
-		defer func() { <-identityProbeSem }()
+		defer func() {
+			<-identityProbeSem
+			identityProbeInflightMu.Lock()
+			if identityProbeInflight[key] == call {
+				delete(identityProbeInflight, key)
+			}
+			identityProbeInflightMu.Unlock()
+			close(call.done)
+		}()
 		same, err := fn()
-		ch <- identityProbeResult{same: same, err: err}
+		call.res = identityProbeResult{same: same, err: err}
 	}()
 	select {
-	case res := <-ch:
-		return res.same, res.err
+	case <-call.done:
+		return call.res.same, call.res.err
 	case <-timer.C:
 		return false, errIdentityProbeTimeout
 	}
@@ -461,7 +529,7 @@ func runBoundedIdentityProbe(deadline time.Time, fn func() (bool, error)) (bool,
 // always return errIdentityProbeTimeout without touching the stalled path.
 func sameLiveAliasBounded(pathA, pathB, tailA, tailB string, deadline time.Time) (bool, error) {
 	fn := sameLiveFilesystemTargetFn
-	return runBoundedIdentityProbe(deadline, func() (bool, error) {
+	return runBoundedIdentityProbe(identityProbeKey("live", pathA, pathB), deadline, func() (bool, error) {
 		liveSame, liveErr := fn(pathA, pathB)
 		if liveErr != nil {
 			if plausible, _ := candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB); plausible {
@@ -474,10 +542,15 @@ func sameLiveAliasBounded(pathA, pathB, tailA, tailB string, deadline time.Time)
 }
 
 // sameReservationTargetBounded runs sameReservationTargetFn bounded by
-// deadline. Hook lookup happens before spawning the goroutine.
+// deadline. Hook lookup happens before spawning the goroutine. The
+// single-flight key captures every candidate/call field the comparison
+// reads so coalesced callers only share a probe whose inputs match.
 func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, error) {
 	fn := sameReservationTargetFn
-	return runBoundedIdentityProbe(deadline, func() (bool, error) {
+	key := identityProbeKey("target",
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
+		strconv.FormatBool(candidate.resetting))
+	return runBoundedIdentityProbe(key, deadline, func() (bool, error) {
 		return fn(candidate, storeDir, callLogicalJS)
 	})
 }
@@ -2150,11 +2223,27 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		}
 		// Resolve the logical JetStream path and stat root before taking
 		// the process-wide reservation mutex so zero filesystem syscalls
-		// execute while storeReserveMu is held.
+		// execute while storeReserveMu is held. Capture the target-scoped
+		// reservation revision for dir's key before the stat: if a
+		// concurrent reset replaced the directory while the stat ran (or
+		// before the mutex was acquired), the revision advances and
+		// freshRoot may name a retired inode, so the stat is retried
+		// instead of granting a reservation from the stale snapshot.
 		logicalJS := logicalJetstreamPath(storeDir)
 		root, tail, _ := strings.Cut(dir, "\x00")
+		storeReserveMu.Lock()
+		preStatRev := reservationsRevForKey(dir)
+		storeReserveMu.Unlock()
 		freshRoot, freshRootErr := os.Stat(root)
 		storeReserveMu.Lock()
+		if reservationsRevForKey(dir) != preStatRev {
+			// The reservation state for this store changed across the
+			// stat: freshRoot may be stale. Retry with a fresh stat
+			// (bounded by the caller's deadline via the loop-top check)
+			// rather than admitting or waiting on the old identity.
+			storeReserveMu.Unlock()
+			continue
+		}
 		if (waited || probed) && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)

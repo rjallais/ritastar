@@ -3096,3 +3096,206 @@ func TestReserveStoreDetectsNewResettingReservationAppearingMidProbe(t *testing.
 	}
 	wg.Wait()
 }
+
+// Regression (CodeRabbit 6517211915 Major 5062927716): the freshRoot stat
+// in reserveStore runs outside storeReserveMu, so a concurrent reset that
+// completes before the mutex is acquired can leave freshRoot naming a
+// retired inode. reserveStore must revalidate the target-scoped revision
+// across the stat and retry with a fresh stat instead of granting an
+// identity-qualified reservation from the stale snapshot (which would let
+// the caller delete the replacement directory another startup still uses).
+func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	jsDir := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, infoJ := storeReservationKey(store)
+	root, tail, _ := strings.Cut(key, "\x00")
+	if tail != "." {
+		t.Fatalf("tail = %q, want .", tail)
+	}
+
+	// Owner B holds a reservation for the current directory (identity J).
+	resB, releaseB, _, err := reserveStore(key, infoJ, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserve B: %v", err)
+	}
+	defer releaseB()
+
+	// Simulate B completing a reset while A is between its pre-lock stat
+	// and mutex acquisition: replace the directory (identity K), publish
+	// K on B's reservation, and bump the key revision exactly as the
+	// publication path does. B keeps its reservation during init.
+	if err := os.RemoveAll(store); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoK, err := os.Stat(jsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The replacement may reuse the retired inode number on some
+	// filesystems; the revision bump below is what reserveStore keys its
+	// revalidation on, so the stale-stat retry is still exercised even
+	// when the identities coincide.
+	storeReserveMu.Lock()
+	resB.info = infoK
+	resB.identity = identityOf(infoK)
+	resB.resetting = false
+	bumpReservationsRevLocked(key)
+	storeReserveMu.Unlock()
+
+	// A starts with the retired identity J. The stale freshRoot (J) would
+	// miss B's K in both scans and grant an identity-qualified key; the
+	// revalidation must instead retry, re-stat K, and wait for B (busy
+	// within A's short timeout) rather than granting.
+	_, relA, grantedKey, err := reserveStore(key, infoJ, 150*time.Millisecond, store)
+	if !errors.Is(err, errStoreBusy) {
+		if relA != nil {
+			relA()
+		}
+		t.Fatalf("reserveStore with stale identity err = %v (grantedKey=%q), want errStoreBusy", err, grantedKey)
+	}
+
+	// Once B releases, a fresh reserveStore for the current directory
+	// succeeds and records identity K.
+	releaseB()
+	resA, releaseA, _, err := reserveStore(key, infoK, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserve A after B release: %v", err)
+	}
+	defer releaseA()
+	if resA.identity != identityOf(infoK) {
+		t.Fatalf("reservation identity = %+v, want current directory identity", resA.identity)
+	}
+	_ = root
+}
+
+// Regression (CodeRabbit 6517211915 Major 5062927714): timed-out probes
+// keep their identityProbeSem slot until fn returns, so repeated probes
+// of the same stalled path must coalesce onto one in-flight call instead
+// of consuming every slot. A caller that cannot get a slot for a new
+// target gets errIdentityProbeBusy, distinct from errStoreBusy.
+func TestBoundedIdentityProbeCoalescesStalledTarget(t *testing.T) {
+	// Not parallel: mutates process-wide probe timeout/semaphore.
+	origTimeout := identityProbeTimeout
+	identityProbeTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { identityProbeTimeout = origTimeout })
+
+	var calls atomic.Int64
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var enterOnce sync.Once
+	var mu sync.Mutex
+	closed := false
+	var wg sync.WaitGroup
+	fn := func() (bool, error) {
+		calls.Add(1)
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return true, nil
+		}
+		wg.Add(1)
+		mu.Unlock()
+		defer wg.Done()
+		enterOnce.Do(func() { close(entered) })
+		<-unblock
+		return true, nil
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(unblock)
+		}
+		mu.Unlock()
+		wg.Wait()
+	})
+
+	deadline := time.Now().Add(10 * time.Second)
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := runBoundedIdentityProbe("live\x00/a\x00/b", deadline, fn)
+		leaderDone <- err
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader probe never entered fn")
+	}
+
+	// A follower for the same target (even with swapped pair order, which
+	// identityProbeKey normalizes) must coalesce: bounded by its own
+	// short deadline it times out without running fn again or taking a
+	// second semaphore slot.
+	_, err := runBoundedIdentityProbe(identityProbeKey("live", "/b", "/a"), time.Now().Add(120*time.Millisecond), fn)
+	if !errors.Is(err, errIdentityProbeTimeout) {
+		t.Fatalf("follower err = %v, want errIdentityProbeTimeout", err)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("fn invocations = %d, want 1 (coalesced)", got)
+	}
+
+	// Saturate the remaining semaphore slots with distinct stalled
+	// targets; a new distinct target must then fail with
+	// errIdentityProbeBusy rather than errIdentityProbeTimeout.
+	// identityProbeSem capacity is 16 and the leader holds one slot.
+	// Hold the rest directly so the test stays fast and deterministic.
+	held := 0
+semFill:
+	for {
+		select {
+		case identityProbeSem <- struct{}{}:
+			held++
+		default:
+			break semFill
+		}
+	}
+	defer func() {
+		for i := 0; i < held; i++ {
+			<-identityProbeSem
+		}
+	}()
+	_, err = runBoundedIdentityProbe("live\x00/c\x00/d", time.Now().Add(120*time.Millisecond), func() (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, errIdentityProbeBusy) {
+		t.Fatalf("saturated probe err = %v, want errIdentityProbeBusy", err)
+	}
+	if errors.Is(err, errStoreBusy) {
+		t.Fatal("probe-budget exhaustion must not masquerade as errStoreBusy")
+	}
+
+	// Release the leader; it observes fn's result.
+	mu.Lock()
+	if !closed {
+		closed = true
+		close(unblock)
+	}
+	mu.Unlock()
+	select {
+	case err := <-leaderDone:
+		if err != nil {
+			t.Fatalf("leader err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("leader probe never returned")
+	}
+	wg.Wait()
+	// The coalesced key must be cleared so later probes run fresh.
+	identityProbeInflightMu.Lock()
+	_, still := identityProbeInflight["live\x00/a\x00/b"]
+	identityProbeInflightMu.Unlock()
+	if still {
+		t.Fatal("in-flight probe entry leaked after completion")
+	}
+}
