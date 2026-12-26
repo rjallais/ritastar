@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -214,6 +215,7 @@ func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
+	defer release()
 	// Explicit reset: rename the old directory aside so its inode remains
 	// allocated while the recreated store receives a distinct inode.
 	retired := filepath.Join(base, "retired")
@@ -326,10 +328,10 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 		t.Fatalf("first reserve: %v", err)
 	}
 	type result struct {
-		res  *storeReservation
-		rel  func()
-		key  string
-		err  error
+		res *storeReservation
+		rel func()
+		key string
+		err error
 	}
 	done := make(chan result, 1)
 	waiting := make(chan struct{}, 1)
@@ -510,6 +512,7 @@ func TestResettingMatchesAcrossKeyRepresentations(t *testing.T) {
 		existing.resetting = true
 	}
 	storeReserveMu.Unlock()
+	clearResetIdentity(k, r)
 	// Remove the directory so the key changes representation, then request
 	// the same store: the resetting owner must still contend.
 	if err := os.RemoveAll(store); err != nil {
@@ -550,6 +553,7 @@ func TestResettingAliasMissingStoreStillMatches(t *testing.T) {
 		existing.resetting = true
 	}
 	storeReserveMu.Unlock()
+	clearResetIdentity(k, r)
 	// Remove the store: the alias path is now missing.
 	if err := os.RemoveAll(store); err != nil {
 		t.Fatal(err)
@@ -621,6 +625,7 @@ func TestResettingAliasStillContends(t *testing.T) {
 	// Simulate the removal window: the backing jetstream directory is gone,
 	// so the alias key resolves through an ancestor and the backing inode is
 	// no longer directly observable; the resetting reservation must still
+	clearResetIdentity(k, r)
 	// contend via the logical-store match.
 	if err := os.RemoveAll(filepath.Join(real, "jetstream")); err != nil {
 		t.Fatal(err)
@@ -715,12 +720,20 @@ func TestResetExclusiveWhileReplacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	_, release, _, err := reserveStore(k, i, time.Second, k)
+	r, release, _, err := reserveStore(k, i, time.Second, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
-	// Simulate the reset: remove + recreate, then the owner publishes the
-	// new identity in place (as Start does after the refresh block).
+	defer release()
+	storeReserveMu.Lock()
+	if existing := storeReservations[k]; existing == r {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	// Simulate the reset: clear pre-removal identity before RemoveAll so the
+	// freed inode cannot collide with unrelated parallel stores, recreate, and
+	// publish the new identity in place (as Start does after the refresh block).
+	clearResetIdentity(k, r)
 	if err := os.RemoveAll(store); err != nil {
 		t.Fatal(err)
 	}
@@ -729,9 +742,10 @@ func TestResetExclusiveWhileReplacing(t *testing.T) {
 	}
 	k2, i2 := storeReservationKey(store)
 	storeReserveMu.Lock()
-	if existing, ok := storeReservations[k]; ok && existing != nil {
+	if existing, ok := storeReservations[k]; ok && existing == r {
 		existing.info = i2
 		existing.identity = identityOf(i2)
+		existing.resetting = false
 	}
 	storeReserveMu.Unlock()
 	// While the owner still holds the key, a concurrent start contends.
@@ -1125,5 +1139,746 @@ func TestStoreReservationBlocksUntilReleased(t *testing.T) {
 		t.Fatalf("reserveStore after release: %v", err)
 	} else {
 		releaseAgain()
+	}
+}
+
+// Clearing the pre-removal backing identity before RemoveAll ensures a freed
+// inode recycled by the OS for a completely unrelated store never triggers a
+// false errStoreBusy collision, while the resetting store itself still contends.
+func TestClearDataResetDoesNotBlockUnrelatedStoreOnReusedInode(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(storeB, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+
+	// Store A itself must still contend during the removal window.
+	kA2, _ := storeReservationKey(storeA)
+	if _, _, _, err := reserveStore(kA2, nil, 10*time.Millisecond, storeA); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("resetting storeA was bypassed: %v", err)
+	}
+
+	// An unrelated store B whose directory synthetically reuses store A's
+	// freed FileInfo/inode must NOT collide with store A's resetting entry.
+	kB, _ := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iA, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("unrelated storeB blocked by freed inode of resetting storeA: %v", err)
+	}
+	releaseB()
+}
+
+// Clearing the pre-removal backing identity must still exclude a concurrent
+// start whose jetstream child symlinks to the resetting store's jetstream dir,
+// both before and after RemoveAll runs.
+func TestClearDataResetExcludesJetStreamChildAlias(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(storeA, "jetstream"), filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+
+	// Before RemoveAll: B/jetstream -> A/jetstream must still be excluded.
+	kB, iB := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("jetstream-child alias bypassed resetting reservation before removal: %v", err)
+	}
+
+	// After RemoveAll: B/jetstream is a dangling symlink to A/jetstream and
+	// must remain excluded while storeA holds the resetting reservation.
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+	kB2, iB2 := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB2, iB2, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("jetstream-child alias bypassed resetting reservation after removal: %v", err)
+	}
+}
+
+// A JetStream-child symlink spelled through /proc/<pid>/root must canonicalize
+// to the same logical path as the resetting store so concurrent starts stay
+// excluded across clearResetIdentity.
+func TestClearDataResetExcludesProcRootJetStreamChildAlias(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" || !hasProcFSMount() {
+		t.Skip("procfs is not available")
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	storeA := filepath.Join(base, "store-a")
+	storeB := filepath.Join(base, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	procTarget := filepath.Join(fmt.Sprintf("/proc/%d/root", os.Getpid()), storeA, "jetstream")
+	if err := os.Symlink(procTarget, filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kA, rA)
+
+	kB, iB := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation before removal: %v", err)
+	}
+
+	// After RemoveAll: B/jetstream is a dangling /proc/<pid>/root symlink, so
+	// live-handle comparison returns false and procfs canonicalization in
+	// logicalJetstreamPath must keep storeB excluded.
+	if err := os.RemoveAll(storeA); err != nil {
+		t.Fatal(err)
+	}
+	kB2, iB2 := storeReservationKey(storeB)
+	if _, _, _, err := reserveStore(kB2, iB2, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("/proc/<pid>/root jetstream-child alias bypassed resetting reservation after removal: %v", err)
+	}
+}
+
+// Before removal, a resetting reservation must still compare live filesystem
+// identities so differently cased spellings on case-insensitive volumes contend,
+// while distinct case-variant directories on case-sensitive volumes stay separate.
+func TestClearDataResetLiveFilesystemIdentityPreservesCaseSensitivity(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	upper := filepath.Join(base, "Store")
+	lower := filepath.Join(base, "store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+
+	// Probe whether this filesystem treats Store and store as the same directory.
+	fiUpper, err := os.Stat(upper)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiLower, lowerErr := os.Stat(lower)
+	caseInsensitive := lowerErr == nil && os.SameFile(fiUpper, fiLower)
+
+	if caseInsensitive {
+		kLower, iLower := storeReservationKey(lower)
+		if _, _, _, err := reserveStore(kLower, iLower, 10*time.Millisecond, lower); !errors.Is(err, errStoreBusy) {
+			t.Fatalf("case-insensitive alias bypassed resetting reservation before removal: %v", err)
+		}
+		return
+	}
+
+	// Case-sensitive volume: a distinct sibling with different casing must not be blocked.
+	if err := os.MkdirAll(filepath.Join(lower, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kLower, iLower := storeReservationKey(lower)
+	_, releaseLower, _, err := reserveStore(kLower, iLower, 50*time.Millisecond, lower)
+	if err != nil {
+		t.Fatalf("distinct case-variant store blocked on case-sensitive volume: %v", err)
+	}
+	releaseLower()
+}
+
+// After clearResetIdentity drops the owner's FileInfo and os.RemoveAll removes
+// the store, a concurrent start that captured its key/info before removal
+// under a differently cased spelling must still contend with the resetting
+// reservation on a case-insensitive volume, via the retained logical root and
+// jetstream path. On a case-sensitive volume the differently cased path is a
+// distinct store and must not be blocked, so the test skips there.
+func TestClearDataResetAbsentCaseVariantBlocked(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	// Determine case sensitivity independently of the production probe: if
+	// this volume folds case, the production probe must agree (fail here
+	// rather than skip), so a probe regression cannot hide behind a skip.
+	probeDir := filepath.Join(base, "ProbeDir")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probeFile := filepath.Join(probeDir, "CaseProbeFile")
+	if err := os.WriteFile(probeFile, []byte("probe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flippedFile := filepath.Join(probeDir, flipCase("CaseProbeFile"))
+	probeInfo, probeErr := os.Stat(probeFile)
+	flippedInfo, flippedErr := os.Stat(flippedFile)
+	volumeFolds := probeErr == nil && flippedErr == nil && os.SameFile(probeInfo, flippedInfo)
+	if !volumeFolds {
+		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
+	}
+	if !volumeFoldsCase(probeDir) {
+		t.Fatal("production case-fold probe disagrees with independent volume check")
+	}
+	upper := filepath.Join(base, "Store")
+	lower := filepath.Join(base, "store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	// Capture the second start's key/info while the store still exists, as a
+	// start that began before the reset would.
+	kLower, iLower := storeReservationKey(lower)
+	if iLower == nil {
+		t.Fatal("case-variant start captured no backing info before removal")
+	}
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := reserveStore(kLower, iLower, 10*time.Millisecond, lower); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("absent case-variant start bypassed resetting reservation: %v", err)
+	}
+}
+
+// A resetting reservation for a missing store must not block an unrelated
+// caller whose jetstream resolves to the reservation's ancestor root: the
+// root is an ancestor key, not the complete reset target.
+func TestResettingMissingStoreDoesNotBlockAncestorJetstreamAlias(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	parent := filepath.Join(base, "p")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	storeA := filepath.Join(parent, "a")
+	kA, iA := storeReservationKey(storeA)
+	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve missing store: %v", err)
+	}
+	defer releaseA()
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kA]; existing == rA {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+
+	// B's jetstream is a symlink to A's ancestor root /data/p. A's reset only
+	// removes /data/p/a, so B must be admitted.
+	storeB := filepath.Join(base, "b")
+	if err := os.MkdirAll(storeB, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent, filepath.Join(storeB, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	kB, iB := storeReservationKey(storeB)
+	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	if err != nil {
+		t.Fatalf("ancestor jetstream alias blocked by missing-store reset: %v", err)
+	}
+	releaseB()
+}
+
+// A caller whose jetstream child is a dangling symlink to a case-variant
+// spelling of the resetting store's target must wait out the reset: its
+// literal jetstream path sits under its own wrapper, so only the resolved
+// logical target can match the resetting owner's target.
+func TestClearDataResetAbsentDanglingCaseVariantSymlinkBlocked(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	// Gate on the volume folding case, checked independently of the
+	// production probe (as in TestClearDataResetAbsentCaseVariantBlocked).
+	probeDir := filepath.Join(base, "ProbeDir")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probeFile := filepath.Join(probeDir, "CaseProbeFile")
+	if err := os.WriteFile(probeFile, []byte("probe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flippedFile := filepath.Join(probeDir, flipCase("CaseProbeFile"))
+	probeInfo, probeErr := os.Stat(probeFile)
+	flippedInfo, flippedErr := os.Stat(flippedFile)
+	volumeFolds := probeErr == nil && flippedErr == nil && os.SameFile(probeInfo, flippedInfo)
+	if !volumeFolds {
+		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
+	}
+	if !volumeFoldsCase(probeDir) {
+		t.Fatal("production case-fold probe disagrees with independent volume check")
+	}
+
+	upper := filepath.Join(base, "Store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	// The competing caller: its own wrapper exists, and its jetstream child
+	// is a dangling symlink to the case-variant spelling of the resetting
+	// store's jetstream target.
+	caller := filepath.Join(base, "caller")
+	if err := os.MkdirAll(caller, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lowerTarget := filepath.Join(base, "store", "jetstream")
+	if err := os.Symlink(lowerTarget, filepath.Join(caller, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	kCaller, iCaller := storeReservationKey(caller)
+	if iCaller == nil {
+		t.Fatal("caller captured no backing info")
+	}
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := reserveStore(kCaller, iCaller, 10*time.Millisecond, caller); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("dangling case-variant symlink start bypassed resetting reservation: %v", err)
+	}
+}
+
+// isUnexpectedIdentityError must treat only genuine absence and
+// non-directory entries as conclusive nonmatches; transient failures
+// such as EMFILE leave the identity unknown and must propagate.
+func TestIsUnexpectedIdentityError(t *testing.T) {
+	t.Parallel()
+	if isUnexpectedIdentityError(nil) {
+		t.Fatal("nil error reported unexpected")
+	}
+	if isUnexpectedIdentityError(os.ErrNotExist) {
+		t.Fatal("ErrNotExist reported unexpected")
+	}
+	if isUnexpectedIdentityError(fmt.Errorf("open: %w", os.ErrNotExist)) {
+		t.Fatal("wrapped ErrNotExist reported unexpected")
+	}
+	if isUnexpectedIdentityError(os.ErrInvalid) {
+		t.Fatal("ErrInvalid reported unexpected")
+	}
+	if !isUnexpectedIdentityError(syscall.EMFILE) {
+		t.Fatal("EMFILE not reported unexpected")
+	}
+	if !isUnexpectedIdentityError(syscall.EACCES) {
+		t.Fatal("EACCES not reported unexpected")
+	}
+}
+
+// While a reservation is resetting, an unexpected identity-inspection
+// error (simulated here by a path whose open fails with a non-NotExist
+// error: a path through a regular file yields ENOTDIR) must fail closed
+// when the pair could plausibly denote the same store, and must not
+// block an unrelated store that cannot denote the same target.
+func TestResettingIdentityErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blockedStore := filepath.Join(blocker, "store")
+	liveStore := filepath.Join(tmp, "live")
+	if err := os.MkdirAll(liveStore, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	candidate := &storeReservation{resetting: true, storeDir: blockedStore, root: blockedStore, tail: "."}
+	// Unrelated live store under a different existing prefix: the
+	// candidate's uninspectable JetStream path cannot denote it, so
+	// no error propagates and the caller is not blocked.
+	if same, err := sameReservationTargetE(candidate, liveStore, ""); err != nil || same {
+		t.Fatalf("unrelated caller = (%v, %v), want (false, nil)", same, err)
+	}
+	// Same literal store path: plausibly the same target, so the
+	// unexpected inspection error propagates (callers fail busy).
+	// On Windows the file-prefix open reports ErrNotExist
+	// (ERROR_PATH_NOT_FOUND), which is conclusive, so no error
+	// propagates; the exact target match must still report same.
+	if same, err := sameReservationTargetE(candidate, blockedStore, ""); err == nil && !same {
+		t.Fatal("resetting candidate with uninspectable same store admitted caller, want blocked or propagated identity error")
+	}
+	// A resetting candidate whose ancestor identity cannot be inspected
+	// (prefix is a regular file) must fail closed for a caller whose
+	// missing suffix could denote the same store, instead of the
+	// ancestor error being misread as proof the stores differ. On
+	// Windows opening the file prefix reports ErrInvalid (conclusive),
+	// so this sub-case is unix-only.
+	if runtime.GOOS != "windows" {
+		inconclusive := &storeReservation{resetting: true, storeDir: filepath.Join(blocker, "store"), root: filepath.Join(blocker, "store"), tail: "."}
+		if _, err := sameReservationTargetE(inconclusive, filepath.Join(tmp, "store"), ""); err == nil {
+			t.Fatal("resetting candidate with uninspectable ancestor admitted matching-suffix caller, want propagated identity error")
+		}
+	}
+	// A genuinely absent resetting target is still a conclusive nonmatch
+	// for an unrelated live store.
+	absentCandidate := &storeReservation{resetting: true, storeDir: filepath.Join(tmp, "gone"), root: filepath.Join(tmp, "gone"), tail: "."}
+	if same, err := sameReservationTargetE(absentCandidate, liveStore, ""); err != nil || same {
+		t.Fatalf("absent resetting candidate = (%v, %v), want (false, nil)", same, err)
+	}
+}
+
+func TestCandidateSharesPlausibleTarget(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	plausible := func(a, b string) bool {
+		got, err := candidateSharesPlausibleTarget(a, b, ".", ".")
+		if err != nil {
+			t.Fatalf("candidateSharesPlausibleTarget(%q, %q) error: %v", a, b, err)
+		}
+		return got
+	}
+	if !plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "a", "jetstream")) {
+		t.Fatal("exact-equal paths not plausible")
+	}
+	if !plausible(filepath.Join(tmp, "Store", "jetstream"), filepath.Join(tmp, "store", "jetstream")) {
+		t.Fatal("fold-equal suffixes under shared ancestor not plausible")
+	}
+	if plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "b", "jetstream")) {
+		t.Fatal("unrelated suffixes under shared ancestor marked plausible")
+	}
+	other := t.TempDir()
+	if plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(other, "a", "jetstream")) {
+		t.Fatal("paths under different existing prefixes marked plausible")
+	}
+	// Inconclusive ancestor identity: one prefix is a regular file, so
+	// opening it for identity fails unexpectedly (ENOTDIR on unix). The
+	// verdict must propagate that error when the missing suffixes could
+	// match, and stay a conclusive nonmatch when they cannot, so an
+	// unrelated suffix is never blocked by another store's error.
+	if runtime.GOOS != "windows" {
+		blocker := filepath.Join(tmp, "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := candidateSharesPlausibleTarget(filepath.Join(blocker, "store"), filepath.Join(tmp, "store"), ".", ".")
+		if err == nil || !got {
+			t.Fatalf("matching suffixes with uninspectable ancestor = (%v, %v), want (true, propagated error)", got, err)
+		}
+		got, err = candidateSharesPlausibleTarget(filepath.Join(blocker, "store"), filepath.Join(tmp, "other"), ".", ".")
+		if err == nil || got {
+			t.Fatalf("incompatible suffixes with uninspectable ancestor = (%v, %v), want (false, propagated error)", got, err)
+		}
+		// Both targets fully exist but are distinct: empty missing suffixes
+		// must not be read as matching suffixes under an unknown ancestor.
+		// A searchable-but-unreadable directory (0111) still resolves via
+		// Stat/EvalSymlinks yet fails the identity open with EACCES; the
+		// fully-existing distinct prefixes are conclusively different
+		// targets regardless, so no error propagates and unrelated stores
+		// are never blocked by another store's inspection failure. Skipped
+		// for root (EACCES does not apply).
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			unreadable := filepath.Join(tmp, "unreadable")
+			otherExisting := filepath.Join(tmp, "other-existing")
+			if err := os.MkdirAll(unreadable, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(otherExisting, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadable, 0o111); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(unreadable, 0o755) }()
+			got, err = candidateSharesPlausibleTarget(unreadable, otherExisting, ".", ".")
+			if err != nil || got {
+				t.Fatalf("distinct fully-existing targets with unreadable prefix = (%v, %v), want (false, nil)", got, err)
+			}
+		}
+	}
+}
+
+func TestStatPrefixAmbiguous(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	info, err := os.Stat(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if statPrefixAmbiguous(info, nil) {
+		t.Fatal("successful stat of a directory reported ambiguous")
+	}
+	if statPrefixAmbiguous(nil, os.ErrNotExist) {
+		t.Fatal("ErrNotExist reported ambiguous, want conclusive absence")
+	}
+	if statPrefixAmbiguous(nil, fmt.Errorf("stat: %w", os.ErrNotExist)) {
+		t.Fatal("wrapped ErrNotExist reported ambiguous, want conclusive absence")
+	}
+	if !statPrefixAmbiguous(nil, syscall.EACCES) {
+		t.Fatal("EACCES reported conclusive, want inconclusive (ambiguous)")
+	}
+	if !statPrefixAmbiguous(nil, syscall.EIO) {
+		t.Fatal("EIO reported conclusive, want inconclusive (ambiguous)")
+	}
+	// A path through a regular file yields ENOTDIR, which is not
+	// ErrNotExist: the probes must treat it as inconclusive, matching
+	// each other, rather than as proof of a sensitive volume. On
+	// Windows the same fixture reports ErrNotExist
+	// (ERROR_PATH_NOT_FOUND), which is conclusive, so unix-only.
+	if runtime.GOOS != "windows" {
+		blocker := filepath.Join(tmp, "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(blocker, "store")); err == nil {
+			t.Fatal("stat through a regular file succeeded, want ENOTDIR")
+		} else if !statPrefixAmbiguous(nil, err) {
+			t.Fatalf("ENOTDIR (%v) reported conclusive, want inconclusive (ambiguous)", err)
+		}
+	}
+}
+
+func TestProbeNormalizationAmbiguousNonDirectoryPrefix(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The longest existing prefix is a regular file, so neither probe can
+	// prove folding: both report conclusively not ambiguous.
+	if probeNormalizationAmbiguous(filepath.Join(blocker, "store")) {
+		t.Fatal("normalization probe on a non-directory prefix reported ambiguous")
+	}
+	if probeFoldsOrInconclusive(filepath.Join(blocker, "store")) {
+		t.Fatal("case-fold probe on a non-directory prefix reported ambiguous")
+	}
+}
+
+// Publication revisions are scoped per full reservation key: churn on
+// unrelated stores must not invalidate a publication snapshot, while
+// churn on the same key must still be detected. Scoping by tail alone
+// is not enough because every initialized store carries tail ".", so
+// distinct initialized stores would still share one revision and could
+// exhaust the bounded publication retries (and, for ClearData, fail
+// busy after the old store was removed and recreated).
+func TestReservationsRevScopedByKey(t *testing.T) {
+	// Not parallel: asserts process-wide reservation revision state.
+	storeReserveMu.Lock()
+	publishKey := "publish-store\x00."
+	basePublish := reservationsRevForKey(publishKey)
+	storeReserveMu.Unlock()
+
+	// Unrelated-store churn with the same "." tail every initialized
+	// store carries: distinct roots, so distinct keys.
+	otherRevs := make(map[string]uint64)
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("unrelated-%d\x00.", i)
+		storeReserveMu.Lock()
+		otherRevs[key] = reservationsRevForKey(key)
+		storeReserveMu.Unlock()
+		res, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("unrelated-%d", i))
+		if err != nil {
+			t.Fatalf("reserveStore unrelated %d: %v", i, err)
+		}
+		if res.tail != "." {
+			t.Fatalf("unrelated reservation tail = %q, want %q", res.tail, ".")
+		}
+		release()
+	}
+
+	storeReserveMu.Lock()
+	gotPublish := reservationsRevForKey(publishKey)
+	storeReserveMu.Unlock()
+	if gotPublish != basePublish {
+		t.Fatalf("unrelated-store churn (same tail) bumped publish key revision %d -> %d, want unchanged", basePublish, gotPublish)
+	}
+	for key := range otherRevs {
+		// Release retires the key's revision entry, so a key with no live
+		// reservation reports 0 and holds no retained map entry.
+		storeReserveMu.Lock()
+		got := reservationsRevForKey(key)
+		_, retained := storeReservationsRev[key]
+		storeReserveMu.Unlock()
+		if got != 0 || retained {
+			t.Fatalf("released key %q retained revision (%d, retained=%v), want retired", key, got, retained)
+		}
+	}
+
+	// Same-key churn is still detected: while the reservation is live its
+	// key's revision has advanced past the pre-reserve baseline.
+	_, release, _, err := reserveStore(publishKey, nil, time.Second, "publish-store")
+	if err != nil {
+		t.Fatalf("reserveStore publish key: %v", err)
+	}
+	storeReserveMu.Lock()
+	gotPublish = reservationsRevForKey(publishKey)
+	storeReserveMu.Unlock()
+	if gotPublish <= basePublish {
+		t.Fatalf("same-key churn did not bump publish key revision %d -> %d, want increase", basePublish, gotPublish)
+	}
+	release()
+	storeReserveMu.Lock()
+	_, retained := storeReservationsRev[publishKey]
+	storeReserveMu.Unlock()
+	if retained {
+		t.Fatal("publish key revision retained after release, want retired")
+	}
+	// A key still watched by an in-flight publication snapshot must not
+	// retire on release: deleting its entry would reset the revision to
+	// zero and let a stale snapshot captured before a full
+	// reserve/reset/release cycle validate again. Retirement runs when
+	// the last watcher finishes.
+	watchKey := "watched-store\x00."
+	_, releaseW, _, err := reserveStore(watchKey, nil, time.Second, "watched-store")
+	if err != nil {
+		t.Fatalf("reserveStore watched key: %v", err)
+	}
+	storeReserveMu.Lock()
+	watchRev := watchPublicationRevLocked(watchKey)
+	storeReserveMu.Unlock()
+	releaseW()
+	storeReserveMu.Lock()
+	_, retainedW := storeReservationsRev[watchKey]
+	storeReserveMu.Unlock()
+	if !retainedW {
+		t.Fatal("watched key revision retired on release, want deferred until last watcher finishes")
+	}
+	storeReserveMu.Lock()
+	if got := reservationsRevForKey(watchKey); got != watchRev {
+		storeReserveMu.Unlock()
+		t.Fatalf("watched key revision %d after release, want snapshot revision %d", got, watchRev)
+	}
+	unwatchPublicationRevLocked(watchKey)
+	_, retainedW = storeReservationsRev[watchKey]
+	storeReserveMu.Unlock()
+	if retainedW {
+		t.Fatal("watched key revision retained after last watcher finished, want retired")
+	}
+}
+
+// End to end: a ClearData start whose publication window overlaps
+// heavy unrelated-store churn must still succeed instead of failing
+// busy after the old store was removed and recreated.
+func TestStartClearDataSucceedsUnderUnrelatedReservationChurn(t *testing.T) {
+	// Not parallel: churns the process-wide reservation map.
+	dir := filepath.Join(t.TempDir(), "nats")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			key := fmt.Sprintf("churn-%d\x00.", i)
+			if _, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("churn-%d", i)); err == nil {
+				release()
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	// Seed data so ClearData has something to remove.
+	if err := os.MkdirAll(filepath.Join(dir, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "jetstream", "seed.txt"), []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Start(Config{StoreDir: dir, ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData) under unrelated churn: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if info, err := os.Stat(filepath.Join(dir, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir: info=%v err=%v, want existing directory", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "jetstream", "seed.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("seed file after ClearData: err=%v, want not-exist (store was cleared)", err)
 	}
 }

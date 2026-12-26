@@ -8,12 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
+	"golang.org/x/text/unicode/norm"
 )
 
 // isPathSeparator reports whether r separates path components on this OS.
@@ -316,9 +319,86 @@ type EmbeddedServer struct {
 var (
 	storeReserveMu    sync.Mutex
 	storeReservations = map[string]*storeReservation{}
+	// storeReservationsRev tracks reservation-map mutations per
+	// full reservation key (root and tail), bumped under
+	// storeReserveMu. Publication snapshots the filesystem before
+	// taking the mutex and re-checks only its own key's revision
+	// under it, so a reset that completed (and published a new
+	// identity) for the same store in between is detected instead
+	// of publishing the stale snapshot over it, while inserts,
+	// releases, and key moves on unrelated stores cannot invalidate
+	// the snapshot. Scoping by tail alone is not enough: every
+	// initialized store carries tail ".", so distinct stores would
+	// still share one revision and exhaust the bounded publication
+	// retries under churn.
+	storeReservationsRev = map[string]uint64{}
+	// storePublicationWatchers counts in-flight publication snapshots per
+	// key. A publisher snapshots its publish key before resolving the
+	// JetStream path, so it may watch a key it does not (yet) hold a
+	// reservation under (wrapper-to-child move). Retirement of a key's
+	// revision entry is deferred while any snapshot still watches the
+	// key: deleting the entry would reset its revision to zero and let
+	// a stale snapshot validate again after a full reserve/reset/release
+	// cycle returned the revision to zero.
+	storePublicationWatchers = map[string]int{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
+
+// bumpReservationsRevLocked records a reservation-map mutation for
+// key (the full reservation key). Callers must hold storeReserveMu.
+func bumpReservationsRevLocked(key string) {
+	if storeReservationsRev == nil {
+		storeReservationsRev = map[string]uint64{}
+	}
+	storeReservationsRev[key]++
+}
+
+// reservationsRevForKey returns the current revision for key. Callers
+// must hold storeReserveMu.
+func reservationsRevForKey(key string) uint64 {
+	return storeReservationsRev[key]
+}
+
+// deleteReservationsRevLocked retires key's revision entry. Callers must
+// hold storeReserveMu. Retirement is deferred while publication
+// snapshots still watch the key (see storePublicationWatchers): the
+// entry is dropped when the last watcher finishes instead, so a
+// captured revision can never read as zero again underneath a live
+// snapshot. Callers invoke it when no reservation remains under the
+// key; a key with no watchers retires at once.
+func deleteReservationsRevLocked(key string) {
+	if storePublicationWatchers[key] > 0 {
+		return
+	}
+	delete(storeReservationsRev, key)
+}
+
+// watchPublicationRevLocked registers an in-flight publication snapshot
+// for key and returns its current revision. Callers must hold
+// storeReserveMu; pair with unwatchPublicationRevLocked.
+func watchPublicationRevLocked(key string) uint64 {
+	if storePublicationWatchers == nil {
+		storePublicationWatchers = map[string]int{}
+	}
+	storePublicationWatchers[key]++
+	return reservationsRevForKey(key)
+}
+
+// unwatchPublicationRevLocked ends a publication snapshot for key. When
+// the last watcher finishes and no reservation remains under key, the
+// deferred revision retirement runs now. Callers must hold
+// storeReserveMu.
+func unwatchPublicationRevLocked(key string) {
+	if n := storePublicationWatchers[key] - 1; n > 0 {
+		storePublicationWatchers[key] = n
+		return
+	}
+	delete(storePublicationWatchers, key)
+	if _, occupied := storeReservations[key]; !occupied {
+		delete(storeReservationsRev, key)
+	}
+}
 
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
 // caller commits to waiting on a busy reservation. Test-only
@@ -359,7 +439,7 @@ type storeReservation struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	info      os.FileInfo
-	tail string
+	tail      string
 	// identity is the backing identity (device+inode) the reservation was
 	// acquired for. A recreated directory keeps the reservation's key but
 	// gains a new identity, so a later start on the new inode is not
@@ -380,6 +460,11 @@ type storeReservation struct {
 	// during removal (the key root becomes an ancestor with the store as
 	// its missing child).
 	storeDir string
+	// jetstreamPath is the resolved logical path of "<storeDir>/jetstream"
+	// (following any JetStream-child symlink). Kept across clearResetIdentity
+	// so a resetting store still excludes JetStream-child symlink aliases
+	// without retaining the retired inode.
+	jetstreamPath string
 }
 
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
@@ -506,6 +591,738 @@ func sameStoreDir(storedDir, storeDir string) bool {
 // storeDir from the live filesystem so a wait that coincided with the
 // directory being created observes the new representation rather than a
 // stale ancestor key.
+// logicalJetstreamPath resolves the logical backing path of "<storeDir>/jetstream",
+// following any symlink on storeDir or its jetstream child (including dangling
+// symlinks or missing suffixes during ClearData removal). Non-absolute synthetic
+// keys return "".
+func logicalJetstreamPath(storeDir string) string {
+	if storeDir == "" {
+		return ""
+	}
+	path, _, hadSep := strings.Cut(storeDir, "\x00")
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	jsPath := clean
+	if !hadSep || filepath.Base(clean) != "jetstream" {
+		jsPath = filepath.Join(clean, "jetstream")
+	}
+	if resolved, err := walkSymlinkPath(jsPath, nil, true); err == nil && resolved != "" {
+		canonical, missing := splitExistingPrefix(resolved)
+		return filepath.Clean(canonical + missing)
+	}
+	prefix, missing := splitExistingPrefix(jsPath)
+	return filepath.Clean(prefix + missing)
+}
+
+func cleanStorePath(storeDir string) (string, bool) {
+	if storeDir == "" {
+		return "", false
+	}
+	path, _, hadSep := strings.Cut(storeDir, "\x00")
+	return filepath.Clean(path), hadSep
+}
+
+func storeJetstreamPath(storeDir string) string {
+	clean, hadSep := cleanStorePath(storeDir)
+	if clean == "" {
+		return ""
+	}
+	if hadSep && filepath.Base(clean) == "jetstream" {
+		return clean
+	}
+	return filepath.Join(clean, "jetstream")
+}
+
+// sameLiveFilesystemTarget compares two paths by their current filesystem
+// identity (os.SameFile) only while both currently exist on disk. This matches
+// bind mounts and differently cased spellings on case-insensitive volumes
+// without retaining a retired inode after removal or merging distinct paths on
+// case-sensitive volumes.
+// isUnexpectedIdentityError reports whether err from opening or statting a
+// path for identity comparison describes anything other than a path that is
+// simply absent or not a directory. Absence and non-directory entries are
+// conclusive nonmatches: the target does not currently name a live store
+// directory. Every other failure (EMFILE, EACCES, EIO, ...) leaves the
+// target's identity unknown rather than different, so callers must not
+// treat it as proof that two stores differ.
+func isUnexpectedIdentityError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrInvalid)
+}
+
+// sameLiveFilesystemTargetE is sameLiveFilesystemTarget plus an error
+// return: an unexpected open or stat failure is propagated so a resetting
+// reservation fails closed (busy) instead of admitting a competing start
+// whose target could not actually be compared. Genuine absence still
+// reports (false, nil).
+func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
+	if pathA == "" || pathB == "" {
+		return false, nil
+	}
+	// Stat and close each handle in turn instead of holding both open:
+	// on Windows a delete-shared handle held across the second lookup
+	// keeps the first directory delete-pending, so a concurrent
+	// ClearData reset can remove it but then fail to recreate the
+	// store at the same path until this comparison returns. The
+	// FileInfo values remain comparable after Close, so releasing
+	// handle A before opening B loses no identity information.
+	fiA, errA := statDirForIdentity(pathA)
+	if errA != nil {
+		if isUnexpectedIdentityError(errA) {
+			return false, errA
+		}
+		return false, nil
+	}
+	if !fiA.IsDir() {
+		return false, nil
+	}
+	fiB, errB := statDirForIdentity(pathB)
+	if errB != nil {
+		if isUnexpectedIdentityError(errB) {
+			return false, errB
+		}
+		return false, nil
+	}
+	if !fiB.IsDir() {
+		return false, nil
+	}
+	return os.SameFile(fiA, fiB), nil
+}
+
+// statDirForIdentity opens path for identity, stats the opened handle,
+// and closes it before returning, so no delete-shared handle is
+// retained across a second lookup (see sameLiveFilesystemTargetE).
+func statDirForIdentity(path string) (os.FileInfo, error) {
+	f, err := openDirForIdentity(path)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil {
+		return nil, statErr
+	}
+	return info, nil
+}
+
+func sameLiveFilesystemTarget(pathA, pathB string) bool {
+	same, _ := sameLiveFilesystemTargetE(pathA, pathB)
+	return same
+}
+
+// tailOfStoreDir returns the reservation-key tail storeDir would carry:
+// "." when its JetStream child currently exists as a directory, otherwise
+// the missing child name under the nearest existing ancestor (mirroring
+// storeReservationKey's tail without the key itself).
+func tailOfStoreDir(storeDir string) string {
+	clean, _ := cleanStorePath(storeDir)
+	if clean == "" {
+		return "."
+	}
+	if info, err := os.Stat(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
+		return "."
+	}
+	for dir := clean; ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			child, relErr := filepath.Rel(dir, clean)
+			if relErr != nil {
+				return "."
+			}
+			return filepath.Clean(child)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "."
+		}
+	}
+}
+
+// candidateSharesPlausibleTarget reports whether two paths could denote
+// the same store target, for gating fail-closed identity errors: exact
+// equality always qualifies; otherwise the paths must share the same
+// existing ancestor identity with fold- or normalization-equal missing
+// suffixes. Paths with different existing prefixes, or unrelated
+// suffixes under a shared ancestor, never qualify, so an unrelated
+// store is not blocked by another store's inspection error.
+//
+// When the ancestor identities cannot be compared (an unexpected
+// identity error) the result is inconclusive: the error is returned
+// together with a plausible verdict computed from the suffixes alone,
+// so callers fail closed only when the missing suffixes could match
+// under the fold/normalization rules. A conclusively different
+// ancestor, or incompatible suffixes, stays a conclusive nonmatch
+// with no error, so an unrelated suffix is never blocked.
+func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) (bool, error) {
+	if pathA == "" || pathB == "" {
+		return false, nil
+	}
+	if pathA == pathB {
+		return true, nil
+	}
+	prefixA, missingA := splitExistingPrefix(pathA)
+	prefixB, missingB := splitExistingPrefix(pathB)
+	// Both targets fully exist: their existing prefixes are the whole
+	// paths, so distinct prefixes are conclusively different targets.
+	// An identity-open failure (e.g. EACCES on a searchable but
+	// unreadable directory, which Stat and EvalSymlinks still resolve)
+	// must not demote that proof to "unknown ancestor" and let the
+	// empty suffixes match every pair. Only a genuinely missing suffix
+	// can leave the ancestor comparison inconclusive.
+	if missingA == "" && missingB == "" && prefixA != prefixB {
+		return false, nil
+	}
+	suffixesMatch := strings.EqualFold(missingA, missingB)
+	if !suffixesMatch {
+		nA := norm.NFC.String(missingA)
+		nB := norm.NFC.String(missingB)
+		suffixesMatch = nA == nB || strings.EqualFold(nA, nB)
+	}
+	if prefixA != prefixB {
+		same, err := sameExistingPrefixIdentityE(prefixA, prefixB)
+		if err != nil {
+			// Ancestor identity unknown: plausible only when the
+			// suffixes could still match; propagate so callers
+			// fail closed instead of treating this as a proof
+			// that the stores differ.
+			return suffixesMatch, err
+		}
+		if !same {
+			return false, nil
+		}
+	}
+	// Equal tails alone do not make differently named targets under a
+	// shared ancestor the same store (two sibling stores both carry
+	// tail "."); only fold- or normalization-equal suffixes qualify.
+	return suffixesMatch, nil
+}
+
+// shouldFailClosedForIdentityError reports whether an identity error for
+// a pair should fail closed. Only a plausible pair fails closed: an
+// inconclusive ancestor identity (perr != nil) already makes the pair
+// plausible exactly when its suffixes could match (see
+// candidateSharesPlausibleTarget), so an unrelated suffix stays a
+// conclusive nonmatch and is never blocked by another store's error.
+func shouldFailClosedForIdentityError(plausible bool, perr error) bool {
+	return plausible
+}
+
+// sameReservationTarget reports whether candidate covers the same store as
+// storeDir. For resetting reservations (whose stored FileInfo/inode was cleared
+// before removal), it checks live filesystem identity while the directory still
+// exists (catching bind mounts and case-insensitive spellings without matching
+// recycled inodes after unlink) before falling back to logical path matching.
+// When both paths are absent, it falls back to a probe-gated case-folded
+// logical comparison (see sameAbsentResetTarget).
+func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
+	same, _ := sameReservationTargetE(candidate, storeDir, "")
+	return same
+}
+
+// sameReservationTargetE is sameReservationTarget plus an error return.
+// While a candidate is resetting, an unexpected identity-inspection error
+// (see isUnexpectedIdentityError) means the candidate may cover the
+// caller's store but could not be proven different, so the error is
+// propagated and callers fail closed with errStoreBusy rather than
+// granting an overlapping reservation. Non-resetting candidates never
+// inspect live identity here, so they never produce this error.
+// callLogicalJS, when non-empty, is the caller's pre-resolved logical
+// JetStream path (see logicalJetstreamPath), supplied by callers that
+// resolved it before taking storeReserveMu so the resolution's symlink
+// walk does not run under the process-wide mutex; an empty value resolves
+// it here as before.
+func sameReservationTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
+	if candidate.resetting {
+		candStore, _ := cleanStorePath(candidate.storeDir)
+		callStore, _ := cleanStorePath(storeDir)
+		if same, err := sameLiveFilesystemTargetE(candStore, callStore); err != nil {
+			if plausible, perr := candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+				return false, err
+			}
+		} else if same {
+			return true, nil
+		}
+		callJS := storeJetstreamPath(storeDir)
+		for _, candJS := range []string{storeJetstreamPath(candidate.storeDir), candidate.jetstreamPath, resetTargetPath(candidate)} {
+			if same, err := sameLiveFilesystemTargetE(candJS, callJS); err != nil {
+				// Fail closed only when the pair could plausibly
+				// denote the same store: exact equality, a shared
+				// existing ancestor with fold- or
+				// normalization-equal suffixes, or an equal-tail
+				// pair already proven to share an ancestor. An
+				// unrelated store whose paths share neither must
+				// not fail to start because another store's
+				// inspection errored.
+				if plausible, perr := candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+					return false, err
+				}
+			} else if same {
+				return true, nil
+			}
+		}
+		if same, err := sameAbsentResetTargetE(candidate, storeDir, callLogicalJS); err != nil {
+			return false, err
+		} else if same {
+			return true, nil
+		}
+	}
+	if sameStoreDir(candidate.storeDir, storeDir) {
+		return true, nil
+	}
+	if (candidate.resetting || candidate.tail != ".") && candidate.jetstreamPath != "" {
+		target := callLogicalJS
+		if target == "" {
+			target = logicalJetstreamPath(storeDir)
+		}
+		if target != "" && target == candidate.jetstreamPath {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// resetTargetPath returns the directory candidate's reservation key actually
+// identifies: the root itself when the tail is ".", otherwise the root joined
+// with its tail. Comparing the bare root of a missing-store reservation (e.g.
+// root=/data/p, tail=a for a missing /data/p/a) against a caller whose
+// jetstream resolves to that ancestor (/data/p) would falsely block an
+// unrelated store, so the tail must be reconstructed before comparison.
+func resetTargetPath(candidate *storeReservation) string {
+	if candidate.tail == "" || candidate.tail == "." {
+		return candidate.root
+	}
+	return filepath.Join(candidate.root, candidate.tail)
+}
+
+// sameAbsentResetTarget reports whether a resetting candidate and the caller
+// denote the same store while both paths are absent, on a volume that folds
+// case. clearResetIdentity drops the owner's FileInfo before removal, so a
+// concurrent start that captured its key/info before the removal (using a
+// differently cased spelling of the same store) can no longer match by inode
+// or by live filesystem identity. The owner's logical root and jetstream path
+// remain as match inputs, but they are compared case-insensitively only after
+// parentFoldsCase probes the parent volume, so distinct case-variant stores
+// on case-sensitive volumes stay separate. Wrapper stores and JetStream
+// targets are guarded independently: a caller whose wrapper exists but whose
+// JetStream-child symlink target was removed still matches on the absent
+// resolved targets. When the case probe is inconclusive (cannot create its
+// probe file) for a resetting candidate, the match fails closed (busy) so a
+// competing start cannot write during the reset window; non-resetting
+// candidates keep the exact-match-only behavior.
+func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
+	same, _ := sameAbsentResetTargetE(candidate, storeDir, "")
+	return same
+}
+
+// sameAbsentResetTargetE is sameAbsentResetTarget plus an error return and
+// an optional pre-resolved caller logical JetStream path (see
+// sameReservationTargetE). The only errors propagated are unexpected
+// identity-inspection failures from the shared-prefix comparison while the
+// candidate is resetting; genuine absence stays a conclusive nonmatch.
+func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
+	candStore, _ := cleanStorePath(candidate.storeDir)
+	callStore, _ := cleanStorePath(storeDir)
+	if candStore == "" || callStore == "" {
+		return false, nil
+	}
+	candJS := storeJetstreamPath(candidate.storeDir)
+	callJS := storeJetstreamPath(storeDir)
+	if candJS == "" || callJS == "" {
+		return false, nil
+	}
+	_, candStoreErr := os.Stat(candStore)
+	_, callStoreErr := os.Stat(callStore)
+	_, candJSErr := os.Stat(candJS)
+	_, callJSErr := os.Stat(callJS)
+	// Only a genuine non-existence result counts as absence. Permission or
+	// I/O errors on a live store must not be misread as a removed target
+	// (the same rule probeCaseFolding documents): they can only make the
+	// absent-target shortcut below decline, leaving the exact and live
+	// identity matches to decide.
+	wrappersAbsent := errors.Is(candStoreErr, os.ErrNotExist) && errors.Is(callStoreErr, os.ErrNotExist)
+	targetsAbsent := errors.Is(candJSErr, os.ErrNotExist) && errors.Is(callJSErr, os.ErrNotExist)
+	if !wrappersAbsent && !targetsAbsent {
+		return false, nil
+	}
+	// The caller captured the same logical store before removal when its
+	// jetstream path or its reservation root folds onto the owner's. The
+	// owner's root folds onto the caller's jetstream path only when the
+	// owner's tail identifies the root itself; otherwise the reconstructed
+	// target must be used (see resetTargetPath).
+	// The caller's resolved JetStream target must be compared too: a
+	// caller whose jetstream child is a dangling symlink to a case-variant
+	// spelling of the resetting target has a literal callJS under its own
+	// wrapper, so parentFoldsCase on the literal pairs (whose existing
+	// prefixes differ) and the exact-string check both miss it, admitting
+	// the start to fail later at MkdirAll with EEXIST instead of waiting
+	// out the reset with errStoreBusy.
+	if callLogicalJS == "" {
+		callLogicalJS = logicalJetstreamPath(storeDir)
+	}
+	pairs := [][2]string{
+		{candJS, callJS},
+		{candidate.jetstreamPath, callJS},
+		{resetTargetPath(candidate), callJS},
+		{candidate.jetstreamPath, callLogicalJS},
+		{resetTargetPath(candidate), callLogicalJS},
+	}
+	if wrappersAbsent {
+		pairs = append(pairs, [2]string{candStore, callStore}, [2]string{resetTargetPath(candidate), callStore})
+	}
+	for _, pair := range pairs {
+		if pair[0] == "" || pair[1] == "" {
+			continue
+		}
+		if folds, err := parentFoldsCaseE(pair[0], pair[1]); err != nil {
+			if candidate.resetting {
+				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+					return false, err
+				}
+			}
+		} else if folds {
+			return true, nil
+		}
+	}
+	// Fail closed for a resetting owner when the probe could not decide:
+	// a fold-equal or normalization-equivalent pair whose volume probe
+	// folds or is inconclusive must wait for the reset rather than be
+	// admitted to write during recreation. The pair must also share the
+	// same existing ancestor identity, so distinct case-variant siblings
+	// on a case-sensitive volume are not blocked by a probe in one of them.
+	if candidate.resetting && targetsAbsent {
+		for _, pair := range pairs {
+			if pair[0] == "" || pair[1] == "" || pair[0] == pair[1] {
+				continue
+			}
+			prefixA, missingA := splitExistingPrefix(pair[0])
+			prefixB, missingB := splitExistingPrefix(pair[1])
+			if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+					return false, err
+				}
+				continue
+			} else if !same {
+				continue
+			}
+			if probeSpellingAmbiguous(prefixA+missingA, prefixA+missingB) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// sameExistingPrefixIdentity reports whether two resolved existing prefixes
+// denote the same directory, by live filesystem identity. Equal strings
+// short-circuit; differently spelled prefixes (case or normalization
+// variants, or symlink targets already resolved by splitExistingPrefix)
+// match only when they currently open as the same directory.
+func sameExistingPrefixIdentityE(prefixA, prefixB string) (bool, error) {
+	if prefixA == prefixB {
+		return true, nil
+	}
+	if prefixA == "" || prefixB == "" {
+		return false, nil
+	}
+	return sameLiveFilesystemTargetE(prefixA, prefixB)
+}
+
+func sameExistingPrefixIdentity(prefixA, prefixB string) bool {
+	same, _ := sameExistingPrefixIdentityE(prefixA, prefixB)
+	return same
+}
+
+// parentFoldsCase reports whether paths a and b denote the same absent
+// target. It first requires both paths' longest existing prefixes to
+// identify the same directory, so a probe inside one ancestor never merges
+// distinct siblings (e.g. DATA vs data on a case-sensitive volume, even if
+// names inside DATA fold case). Under a shared ancestor, exact-equal
+// missing suffixes match directly; suffixes differing only by case match
+// only when a live probe proves the volume folds case (see
+// volumeFoldsCase), and suffixes differing only by Unicode normalization
+// (possibly also by case) match only when a live probe proves the volume
+// treats normalization variants as one name (see volumeNormalizes).
+// Case-sensitive volumes therefore keep distinct case-variant stores
+// separate.
+func parentFoldsCase(a, b string) bool {
+	folds, _ := parentFoldsCaseE(a, b)
+	return folds
+}
+
+// parentFoldsCaseE is parentFoldsCase plus an error return for unexpected
+// identity-inspection failures while comparing the existing prefixes.
+func parentFoldsCaseE(a, b string) (bool, error) {
+	if a == b {
+		return true, nil
+	}
+	prefixA, missingA := splitExistingPrefix(a)
+	prefixB, missingB := splitExistingPrefix(b)
+	if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+		return false, err
+	} else if !same {
+		return false, nil
+	}
+	if missingA == missingB {
+		return true, nil
+	}
+	info, err := os.Stat(prefixA)
+	if err != nil {
+		if isUnexpectedIdentityError(err) {
+			return false, err
+		}
+		return false, nil
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	if strings.EqualFold(missingA, missingB) {
+		return volumeFoldsCase(prefixA), nil
+	}
+	nA := norm.NFC.String(missingA)
+	nB := norm.NFC.String(missingB)
+	if nA == nB {
+		return volumeNormalizes(prefixA), nil
+	}
+	if strings.EqualFold(nA, nB) {
+		return volumeFoldsCase(prefixA) && volumeNormalizes(prefixA), nil
+	}
+	return false, nil
+}
+
+// statPrefixAmbiguous classifies an os.Stat(prefix) outcome for the
+// volume probes: a non-NotExist error is inconclusive (ambiguous), while
+// a NotExist error is conclusive (not ambiguous). Callers invoke it only
+// when the stat failed or the prefix is not a directory, so a nil error
+// (a non-directory prefix) is conclusive. An unexpected stat failure
+// cannot prove the volume sensitive either way, so resetting candidates
+// fail closed on it; genuine absence of the ancestor positively proves
+// nothing folds or normalizes here.
+func statPrefixAmbiguous(info os.FileInfo, err error) bool {
+	return err != nil && !errors.Is(err, os.ErrNotExist)
+}
+
+// probeFoldsOrInconclusive reports whether the case-fold probe for path's
+// longest existing ancestor either proves folding or cannot decide (its
+// probe file cannot be created, e.g. a read-only ancestor), as opposed to
+// positively proving a case-sensitive volume. sameAbsentResetTarget fails
+// closed on either outcome for resetting candidates, using one decision
+// per pair: a conclusive folding result from a fallback probe counts just
+// like an inconclusive one, so a transient first-probe failure that clears
+// within the same call sequence cannot admit a competing start.
+func probeFoldsOrInconclusive(path string) bool {
+	prefix, _ := splitExistingPrefix(path)
+	info, err := os.Stat(prefix)
+	if err != nil || !info.IsDir() {
+		return statPrefixAmbiguous(info, err)
+	}
+	folds, inconclusive := probeCaseFolding(prefix)
+	return folds || inconclusive
+}
+
+// probeSpellingAmbiguous reports whether the volume probes for a pair of
+// differently spelled paths cannot rule out that the spellings denote the
+// same absent target: fold-equal pairs use the case probe (folds or
+// inconclusive), normalization-equal pairs use the normalization probe
+// (normalizes or inconclusive), and pairs differing by both require both
+// probes to fold or be inconclusive. Callers must already have verified
+// that both paths share the same existing ancestor identity.
+func probeSpellingAmbiguous(a, b string) bool {
+	if strings.EqualFold(a, b) {
+		return probeFoldsOrInconclusive(a)
+	}
+	nA := norm.NFC.String(a)
+	nB := norm.NFC.String(b)
+	if nA == nB {
+		return probeNormalizationAmbiguous(a)
+	}
+	if strings.EqualFold(nA, nB) {
+		return probeFoldsOrInconclusive(a) && probeNormalizationAmbiguous(a)
+	}
+	return false
+}
+
+// volumeFoldsCase probes whether the volume containing dir treats names
+// case-insensitively by creating a uniquely named probe file inside dir and
+// stating it under a case-flipped spelling. Only a collision-free probe name
+// is conclusive: an existing alias (symlink/hardlink) must never count as
+// proof of folding, because on a case-sensitive volume DATA -> data would
+// otherwise falsely merge distinct Store/store stores. The probe file is
+// removed immediately; if it cannot be created or cleaned up, or its flipped
+// spelling resolves to a different file, the volume is treated as
+// case-sensitive (false), so distinct stores are never merged on an
+// inconclusive probe.
+func volumeFoldsCase(dir string) bool {
+	folds, _ := probeCaseFolding(dir)
+	return folds
+}
+
+// volumeNormalizes probes whether the volume containing dir treats Unicode
+// normalization variants (composed vs decomposed spellings) as one name, by
+// creating a uniquely named probe file inside dir under a composed spelling
+// and stating it under the decomposed spelling. Only SameFile evidence for
+// the fresh file counts, so volumes that keep the variants distinct are
+// treated as normalization-sensitive.
+func volumeNormalizes(dir string) bool {
+	normalizes, _ := probeNormalization(dir)
+	return normalizes
+}
+
+// probeNormalizationAmbiguous reports whether the normalization probe for
+// path's longest existing ancestor either proves normalization folding or
+// cannot decide, as opposed to positively proving a normalization-sensitive
+// volume.
+func probeNormalizationAmbiguous(path string) bool {
+	prefix, _ := splitExistingPrefix(path)
+	info, err := os.Stat(prefix)
+	if err != nil || !info.IsDir() {
+		return statPrefixAmbiguous(info, err)
+	}
+	normalizes, inconclusive := probeNormalization(prefix)
+	return normalizes || inconclusive
+}
+
+// probeNormalization creates a uniquely named probe file in dir under a
+// composed spelling, stats it under the decomposed spelling, and removes
+// it. It returns (normalizes, inconclusive): normalizes is true only on
+// SameFile evidence for the fresh file; inconclusive is true when
+// creation/stat/close failed, or the decomposed stat failed for a reason
+// other than non-existence, before any comparison could decide. Cleanup
+// failures are logged so a leftover probe file is visible.
+func probeNormalization(dir string) (bool, bool) {
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 10)
+	composed := "RitaNormProbe\u00e9" + suffix
+	decomposed := "RitaNormProbe" + "e\u0301" + suffix
+	probePath := filepath.Join(dir, composed)
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, true
+	}
+	probeInfo, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil || closeErr != nil {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS normalization probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+		return false, true
+	}
+	defer func() {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS normalization probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+	}()
+	variantInfo, err := os.Stat(filepath.Join(dir, decomposed))
+	if err != nil {
+		return false, !errors.Is(err, os.ErrNotExist)
+	}
+	return os.SameFile(probeInfo, variantInfo), false
+}
+
+// probeCaseFolding creates a uniquely named probe file in dir, stats it
+// under a case-flipped spelling, and removes it. It returns (folds,
+// inconclusive): folds is true only on SameFile evidence for the fresh
+// file; inconclusive is true when creation/stat/close failed, or the
+// flipped-name stat failed for a reason other than non-existence, before
+// any comparison could decide. Only os.ErrNotExist from the flipped stat
+// proves the flipped spelling is absent (a case-sensitive result);
+// permission or I/O errors must not be classified as a negative result.
+// Cleanup failures are logged so a leftover probe file is visible.
+func probeCaseFolding(dir string) (bool, bool) {
+	probeName := "RitaCaseProbe" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	probePath := filepath.Join(dir, probeName)
+	f, err := os.OpenFile(probePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, true
+	}
+	probeInfo, statErr := f.Stat()
+	closeErr := f.Close()
+	if statErr != nil || closeErr != nil {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS case probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+		return false, true
+	}
+	defer func() {
+		if removeErr := os.Remove(probePath); removeErr != nil {
+			slog.Warn("remove NATS case probe file", slog.String("path", probePath), slog.Any("error", removeErr))
+		}
+	}()
+	flippedPath := filepath.Join(dir, flipCase(probeName))
+	variantInfo, err := os.Stat(flippedPath)
+	if err != nil {
+		return false, !errors.Is(err, os.ErrNotExist)
+	}
+	return os.SameFile(probeInfo, variantInfo), false
+}
+
+// flipCase swaps the case of every cased rune in s.
+func flipCase(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsUpper(r) {
+			return unicode.ToLower(r)
+		}
+		return unicode.ToUpper(r)
+	}, s)
+}
+
+// clearResetIdentity drops the pre-removal FileInfo and inode identity from a
+// resetting reservation immediately before os.RemoveAll unlinks storeDir.
+// Without clearing, the freed inode can be recycled by the OS for a completely
+// unrelated store created concurrently, causing a false backing-identity
+// collision in reserveStore or post-creation publication. Concurrent starts on
+// the same store or its symlink aliases remain blocked via resetting +
+// sameStoreDir.
+func clearResetIdentity(key string, res *storeReservation) {
+	// Resolve the logical JetStream path before taking the process-wide
+	// mutex: resolution performs filesystem operations (Lstat/Readlink/
+	// EvalSymlinks) that can stall and would block unrelated reservations
+	// whose deadline checks run only after acquiring storeReserveMu.
+	// Callers pass a non-nil reservation and only the owning Start
+	// goroutine writes its storeDir, so this unlocked read is safe here.
+	var jsPath string
+	if res != nil {
+		jsPath = logicalJetstreamPath(res.storeDir)
+	}
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
+		if jsPath != "" {
+			existing.jetstreamPath = jsPath
+		}
+		existing.info = nil
+		existing.identity = identityKey{}
+	}
+	storeReserveMu.Unlock()
+}
+
+// mkdirStoreDir creates storeDir with private permissions. After a
+// ClearData reset on Windows, a concurrent identity comparison may still
+// hold a delete-shared handle on the just-removed directory: the removed
+// directory stays delete-pending until that handle closes, and creating a
+// directory at the same path can fail in that window. The comparison
+// releases its handles promptly (stat-and-close per path), but a
+// comparison already in flight can still be inspecting its second path
+// when removal completes, so the retry window must comfortably outlast
+// one comparison's remaining work rather than assuming the handle is
+// released immediately. Keeping FILE_SHARE_DELETE on the comparison
+// handle is required so the reset's RemoveAll does not fail with a
+// sharing violation. The retry applies only on the reset path, where a
+// removal just happened; other startup MkdirAll failures surface at once.
+func mkdirStoreDir(storeDir string, afterReset bool) error {
+	err := os.MkdirAll(storeDir, 0o700)
+	if err == nil || runtime.GOOS != "windows" || !afterReset {
+		return err
+	}
+	for _, d := range []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond, 1600 * time.Millisecond, 2000 * time.Millisecond} {
+		time.Sleep(d)
+		if err = os.MkdirAll(storeDir, 0o700); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
 func currentReservationKey(storeDir string) (string, os.FileInfo, error) {
 	if storeDir == "" {
 		return "", nil, nil
@@ -525,6 +1342,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 	deadline := time.Now().Add(timeout)
 	waited := false
 	for {
+		// Resolve the logical JetStream path before taking the
+		// process-wide reservation mutex: the resolution walks symlinks
+		// on disk, and holding the mutex across it would stall unrelated
+		// stores (and reservation cleanup) behind this store's I/O on
+		// the ordinary uncontended startup path.
+		logicalJS := logicalJetstreamPath(storeDir)
 		storeReserveMu.Lock()
 		if waited && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
@@ -580,9 +1403,20 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					current, busy = candidate, true
 					break
 				}
-				if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
-					current, busy = candidate, true
-					break
+				if candidate.resetting || candidate.tail != tail {
+					same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
+					if targetErr != nil {
+						// Identity inspection failed for a pair that
+						// could be the same store while it resets:
+						// wait for the reset (busy) instead of
+						// surfacing the probe error from Start.
+						storeReserveMu.Unlock()
+						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+					}
+					if same {
+						current, busy = candidate, true
+						break
+					}
 				}
 			}
 		}
@@ -613,9 +1447,16 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 							current, busy = candidate, true
 							break
 						}
-						if (candidate.resetting || candidate.tail != tail) && sameStoreDir(candidate.storeDir, storeDir) {
-							current, busy = candidate, true
-							break
+						if candidate.resetting || candidate.tail != tail {
+							same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
+							if targetErr != nil {
+								storeReserveMu.Unlock()
+								return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+							}
+							if same {
+								current, busy = candidate, true
+								break
+							}
 						}
 					}
 				}
@@ -638,13 +1479,15 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				}
 			}
 			if !busy {
-				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir}
+				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 				storeReservations[mapKey] = reservation
+				bumpReservationsRevLocked(mapKey)
 				storeReserveMu.Unlock()
 				return reservation, func() {
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
+						deleteReservationsRevLocked(mapKey)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -908,6 +1751,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if err := syncChain(resolvedExisting); err != nil {
 				return nil, err
 			}
+			clearResetIdentity(reservationKey, reservation)
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
@@ -915,7 +1759,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// Match the provider's private directory permissions (0700)
 		// instead of choosing more permissive modes for directories
 		// the provider would otherwise create privately.
-		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		if err := mkdirStoreDir(storeDir, cfg.ClearData && explicitStoreDir); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
 		}
 		// Invalidate entries cached during preflight before RemoveAll+MkdirAll
@@ -1020,11 +1864,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				} else {
 					// Same key but the symlink target changed: refresh the
 					// backing identity to the resolved inode.
+					// Resolve the logical JetStream path before taking the
+					// mutex so its symlink walk cannot stall unrelated stores.
+					resolvedJS := logicalJetstreamPath(resolvedDir)
 					storeReserveMu.Lock()
 					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 						existing.info = info
 						existing.identity = identityOf(info)
 						existing.storeDir = resolvedDir
+						existing.jetstreamPath = resolvedJS
 					}
 					storeReserveMu.Unlock()
 				}
@@ -1041,77 +1889,158 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if reservation != nil {
 			newKey, newInfo := storeReservationKey(storeDir)
 			if newInfo != nil {
-				var moveErr error
+				// Resolve the logical JetStream path and re-stat the
+				// JetStream child before taking the mutex: both walk the
+				// filesystem, and holding the process-wide mutex across
+				// them would stall unrelated starts and reservation
+				// cleanup behind this store's I/O on the ordinary
+				// uncontended startup path. Only the map and reservation
+				// fields are mutated under the lock below.
+				_, publishTail, _ := strings.Cut(newKey, "\x00")
+				publishKey := newKey
+				publishJS := logicalJetstreamPath(storeDir)
+				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				storeReserveMu.Lock()
-				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-					// Re-stat and check backing-identity conflicts under the
-					// mutex on every publication, even when newKey equals
-					// reservationKey (e.g. a directory replaced in place).
-					freshInfo, statErr := os.Stat(filepath.Join(storeDir, "jetstream"))
-					if statErr != nil {
-						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), statErr)
-					} else {
-						newInfo = freshInfo
-						newID := identityOf(newInfo)
-						_, targetTail, _ := strings.Cut(newKey, "\x00")
-						for _, candidate := range storeReservations {
-							if candidate == existing || candidate == nil || !tailsMatch(candidate.tail, targetTail) {
-								continue
-							}
-							if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
+				publishRev := watchPublicationRevLocked(publishKey)
+				storeReserveMu.Unlock()
+				defer func() {
+					storeReserveMu.Lock()
+					unwatchPublicationRevLocked(publishKey)
+					storeReserveMu.Unlock()
+				}()
+				// Re-resolve and re-stat until this key's reservation
+				// revision is stable across the snapshot window: a
+				// concurrent reset that publishes a new identity for
+				// the same store in between must not be overwritten
+				// by this stale snapshot. The final revision
+				// comparison and the publication itself run inside
+				// this bounded loop under a single lock hold: a
+				// same-key reservation change between the snapshot
+				// and the lock retries with a fresh snapshot instead
+				// of failing busy, while reservation churn on
+				// unrelated stores (other keys, including other
+				// initialized stores that share tail ".") leaves
+				// the snapshot valid, and actual target conflicts
+				// below still fail busy at once. Bounded retries
+				// keep a pathological same-store pin from spinning
+				// forever; on exhaustion publication fails busy.
+				var moveErr error
+				for attempt := 0; attempt < 4; attempt++ {
+					storeReserveMu.Lock()
+					if reservationsRevForKey(publishKey) != publishRev {
+						storeReserveMu.Unlock()
+						if attempt == 3 {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						publishJS = logicalJetstreamPath(storeDir)
+						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+						storeReserveMu.Lock()
+						publishRev = watchPublicationRevLocked(publishKey)
+						unwatchPublicationRevLocked(publishKey)
+						storeReserveMu.Unlock()
+						continue
+					}
+					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+						// Re-stat and check backing-identity conflicts under the
+						// mutex on every publication, even when newKey equals
+						// reservationKey (e.g. a directory replaced in place).
+						if freshJSErr != nil {
+							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
+						} else {
+							newInfo = freshJSInfo
+							newID := identityOf(newInfo)
+							for _, candidate := range storeReservations {
+								if candidate == existing || candidate == nil {
+									continue
+								}
+								if candidate.resetting {
+									same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
+									if targetErr != nil {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+									if same {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+								}
+								if !tailsMatch(candidate.tail, publishTail) {
+									continue
+								}
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									break
+								}
 							}
 						}
-					}
-					if moveErr == nil && newKey != reservationKey {
-						targetKey := newKey
-						newID := identityOf(newInfo)
-						if other, occupied := storeReservations[targetKey]; occupied && other != existing {
-							if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-							} else {
-								// Keep the displaced live reservation discoverable
-								// under its original key by storing this reservation
-								// under a distinct identity-qualified map key.
-								targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
-								if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+						if moveErr == nil && newKey != reservationKey {
+							targetKey := newKey
+							newID := identityOf(newInfo)
+							if other, occupied := storeReservations[targetKey]; occupied && other != existing {
+								if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
 									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								} else {
+									// Keep the displaced live reservation discoverable
+									// under its original key by storing this reservation
+									// under a distinct identity-qualified map key.
+									targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
+									if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									}
+								}
+							}
+							if moveErr == nil {
+								sourceKey := reservationKey
+								delete(storeReservations, reservationKey)
+								reservationKey = targetKey
+								storeReservations[reservationKey] = existing
+								if sourceKey != publishKey {
+									bumpReservationsRevLocked(sourceKey)
+									deleteReservationsRevLocked(sourceKey)
+								}
+								bumpReservationsRevLocked(publishKey)
+								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
+								movedKey := reservationKey
+								prevRelease := releaseStore
+								releaseStore = func() {
+									storeReserveMu.Lock()
+									if storeReservations[movedKey] == existing {
+										delete(storeReservations, movedKey)
+										deleteReservationsRevLocked(movedKey)
+									}
+									existing.closeOnce.Do(func() {
+										close(existing.done)
+									})
+									storeReserveMu.Unlock()
+									if prevRelease != nil {
+										prevRelease()
+									}
 								}
 							}
 						}
 						if moveErr == nil {
-							delete(storeReservations, reservationKey)
-							reservationKey = targetKey
-							storeReservations[reservationKey] = existing
-							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
-							movedKey := reservationKey
-							prevRelease := releaseStore
-							releaseStore = func() {
-								storeReserveMu.Lock()
-								if storeReservations[movedKey] == existing {
-									delete(storeReservations, movedKey)
-								}
-								existing.closeOnce.Do(func() {
-									close(existing.done)
-								})
-								storeReserveMu.Unlock()
-								if prevRelease != nil {
-									prevRelease()
-								}
+							// A same-key publication can still change the backing
+							// identity or complete a reset (newKey == reservationKey):
+							// bump this key's revision so a concurrent publisher that
+							// snapshotted the old identity retries instead of
+							// publishing its stale snapshot over the refresh.
+							newID := identityOf(newInfo)
+							if newID != existing.identity || (cfg.ClearData && explicitStoreDir && existing.resetting) {
+								bumpReservationsRevLocked(publishKey)
+							}
+							existing.info = newInfo
+							existing.identity = newID
+							existing.storeDir = storeDir
+							existing.jetstreamPath = publishJS
+							if cfg.ClearData && explicitStoreDir {
+								existing.resetting = false
 							}
 						}
 					}
-					if moveErr == nil {
-						existing.info = newInfo
-						existing.identity = identityOf(newInfo)
-						existing.storeDir = storeDir
-						if cfg.ClearData && explicitStoreDir {
-							existing.resetting = false
-						}
-					}
+					storeReserveMu.Unlock()
+					break
 				}
-				storeReserveMu.Unlock()
 				if moveErr != nil {
 					return nil, moveErr
 				}

@@ -27,3 +27,31 @@ func identityOf(info os.FileInfo) identityKey {
 	}
 	return identityKey{}
 }
+
+// openDirForIdentity opens path only when it resolves to a directory.
+func openDirForIdentity(path string) (*os.File, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, os.ErrInvalid
+	}
+	f, err := openDirHandle(path)
+	if err != nil {
+		return nil, err
+	}
+	openedInfo, err := f.Stat()
+	if err != nil || !openedInfo.IsDir() {
+		_ = f.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, os.ErrInvalid
+	}
+	return f, nil
+}
+
+// openDirHandle opens path for identity pinning. The Windows build shares
+// delete access so the pinned handle cannot block a concurrent reset's
+// os.RemoveAll; other !unix platforms use os.Open.
