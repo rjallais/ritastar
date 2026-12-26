@@ -332,6 +332,15 @@ var (
 	// still share one revision and exhaust the bounded publication
 	// retries under churn.
 	storeReservationsRev = map[string]uint64{}
+	// storePublicationWatchers counts in-flight publication snapshots per
+	// key. A publisher snapshots its publish key before resolving the
+	// JetStream path, so it may watch a key it does not (yet) hold a
+	// reservation under (wrapper-to-child move). Retirement of a key's
+	// revision entry is deferred while any snapshot still watches the
+	// key: deleting the entry would reset its revision to zero and let
+	// a stale snapshot validate again after a full reserve/reset/release
+	// cycle returned the revision to zero.
+	storePublicationWatchers = map[string]int{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
@@ -352,12 +361,43 @@ func reservationsRevForKey(key string) uint64 {
 }
 
 // deleteReservationsRevLocked retires key's revision entry. Callers must
-// hold storeReserveMu. Only used when no reservation remains under the
-// key and no publisher can be mid-snapshot on it (release paths): a
-// publisher that already captured the revision holds the reservation
-// itself, so its key is still present and never retired under it.
+// hold storeReserveMu. Retirement is deferred while publication
+// snapshots still watch the key (see storePublicationWatchers): the
+// entry is dropped when the last watcher finishes instead, so a
+// captured revision can never read as zero again underneath a live
+// snapshot. Callers invoke it when no reservation remains under the
+// key; a key with no watchers retires at once.
 func deleteReservationsRevLocked(key string) {
+	if storePublicationWatchers[key] > 0 {
+		return
+	}
 	delete(storeReservationsRev, key)
+}
+
+// watchPublicationRevLocked registers an in-flight publication snapshot
+// for key and returns its current revision. Callers must hold
+// storeReserveMu; pair with unwatchPublicationRevLocked.
+func watchPublicationRevLocked(key string) uint64 {
+	if storePublicationWatchers == nil {
+		storePublicationWatchers = map[string]int{}
+	}
+	storePublicationWatchers[key]++
+	return reservationsRevForKey(key)
+}
+
+// unwatchPublicationRevLocked ends a publication snapshot for key. When
+// the last watcher finishes and no reservation remains under key, the
+// deferred revision retirement runs now. Callers must hold
+// storeReserveMu.
+func unwatchPublicationRevLocked(key string) {
+	if n := storePublicationWatchers[key] - 1; n > 0 {
+		storePublicationWatchers[key] = n
+		return
+	}
+	delete(storePublicationWatchers, key)
+	if _, occupied := storeReservations[key]; !occupied {
+		delete(storeReservationsRev, key)
+	}
 }
 
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
@@ -725,6 +765,16 @@ func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) (bool, er
 	}
 	prefixA, missingA := splitExistingPrefix(pathA)
 	prefixB, missingB := splitExistingPrefix(pathB)
+	// Both targets fully exist: their existing prefixes are the whole
+	// paths, so distinct prefixes are conclusively different targets.
+	// An identity-open failure (e.g. EACCES on a searchable but
+	// unreadable directory, which Stat and EvalSymlinks still resolve)
+	// must not demote that proof to "unknown ancestor" and let the
+	// empty suffixes match every pair. Only a genuinely missing suffix
+	// can leave the ancestor comparison inconclusive.
+	if missingA == "" && missingB == "" && prefixA != prefixB {
+		return false, nil
+	}
 	suffixesMatch := strings.EqualFold(missingA, missingB)
 	if !suffixesMatch {
 		nA := norm.NFC.String(missingA)
@@ -1851,8 +1901,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				publishJS := logicalJetstreamPath(storeDir)
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				storeReserveMu.Lock()
-				publishRev := reservationsRevForKey(publishKey)
+				publishRev := watchPublicationRevLocked(publishKey)
 				storeReserveMu.Unlock()
+				defer func() {
+					storeReserveMu.Lock()
+					unwatchPublicationRevLocked(publishKey)
+					storeReserveMu.Unlock()
+				}()
 				// Re-resolve and re-stat until this key's reservation
 				// revision is stable across the snapshot window: a
 				// concurrent reset that publishes a new identity for
@@ -1881,7 +1936,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						publishJS = logicalJetstreamPath(storeDir)
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						storeReserveMu.Lock()
-						publishRev = reservationsRevForKey(publishKey)
+						publishRev = watchPublicationRevLocked(publishKey)
+						unwatchPublicationRevLocked(publishKey)
 						storeReserveMu.Unlock()
 						continue
 					}
@@ -1935,9 +1991,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								}
 							}
 							if moveErr == nil {
+								sourceKey := reservationKey
 								delete(storeReservations, reservationKey)
 								reservationKey = targetKey
 								storeReservations[reservationKey] = existing
+								if sourceKey != publishKey {
+									bumpReservationsRevLocked(sourceKey)
+									deleteReservationsRevLocked(sourceKey)
+								}
 								bumpReservationsRevLocked(publishKey)
 								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 								movedKey := reservationKey

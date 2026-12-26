@@ -693,17 +693,19 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); }") {
 		t.Fatal("stream start must record open time and signal patches must mark admission without resetting backoff")
 	}
-	if !strings.Contains(recoveryHTML, "const streamHealthy = (host._streamSawBoard && host._streamConfirmedAt > 0 && Date.now() - host._streamConfirmedAt > 5000) || (host._streamSawSignal && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt > 5000);") ||
+	if !strings.Contains(recoveryHTML, "const streamHealthy = (host._streamSawBoard && host._streamConfirmedAt > 0) || (host._streamSawSignal && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt > 5000);") ||
+		!strings.Contains(recoveryHTML, "const boardConfirmed = host._streamSawBoard && host._streamConfirmedAt > 0;") ||
 		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
-		t.Fatal("the finished handler must reset retry backoff only after a board patch or signal-only stream stayed open past 5s")
+		t.Fatal("the finished handler must reset retry backoff on a confirmed board patch or after a signal-only stream stayed open past 5s")
 	}
 	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
 		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
 		t.Fatal("non-transient 4xx stream responses must suppress automatic retries")
 	}
 	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
-		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") {
-		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget")
+		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") ||
+		!strings.Contains(recoveryHTML, "Math.max(boardConfirmed ? 1000 : 0,") {
+		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget and keep a minimum delay after a confirmed board patch")
 	}
 	view := props.Board
 	view.CanReplay = true

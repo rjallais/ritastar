@@ -1647,6 +1647,32 @@ func TestCandidateSharesPlausibleTarget(t *testing.T) {
 		if err == nil || got {
 			t.Fatalf("incompatible suffixes with uninspectable ancestor = (%v, %v), want (false, propagated error)", got, err)
 		}
+		// Both targets fully exist but are distinct: empty missing suffixes
+		// must not be read as matching suffixes under an unknown ancestor.
+		// A searchable-but-unreadable directory (0111) still resolves via
+		// Stat/EvalSymlinks yet fails the identity open with EACCES; the
+		// fully-existing distinct prefixes are conclusively different
+		// targets regardless, so no error propagates and unrelated stores
+		// are never blocked by another store's inspection failure. Skipped
+		// for root (EACCES does not apply).
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			unreadable := filepath.Join(tmp, "unreadable")
+			otherExisting := filepath.Join(tmp, "other-existing")
+			if err := os.MkdirAll(unreadable, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(otherExisting, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(unreadable, 0o111); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chmod(unreadable, 0o755) }()
+			got, err = candidateSharesPlausibleTarget(unreadable, otherExisting, ".", ".")
+			if err != nil || got {
+				t.Fatalf("distinct fully-existing targets with unreadable prefix = (%v, %v), want (false, nil)", got, err)
+			}
+		}
 	}
 }
 
@@ -1775,6 +1801,37 @@ func TestReservationsRevScopedByKey(t *testing.T) {
 	storeReserveMu.Unlock()
 	if retained {
 		t.Fatal("publish key revision retained after release, want retired")
+	}
+	// A key still watched by an in-flight publication snapshot must not
+	// retire on release: deleting its entry would reset the revision to
+	// zero and let a stale snapshot captured before a full
+	// reserve/reset/release cycle validate again. Retirement runs when
+	// the last watcher finishes.
+	watchKey := "watched-store\x00."
+	_, releaseW, _, err := reserveStore(watchKey, nil, time.Second, "watched-store")
+	if err != nil {
+		t.Fatalf("reserveStore watched key: %v", err)
+	}
+	storeReserveMu.Lock()
+	watchRev := watchPublicationRevLocked(watchKey)
+	storeReserveMu.Unlock()
+	releaseW()
+	storeReserveMu.Lock()
+	_, retainedW := storeReservationsRev[watchKey]
+	storeReserveMu.Unlock()
+	if !retainedW {
+		t.Fatal("watched key revision retired on release, want deferred until last watcher finishes")
+	}
+	storeReserveMu.Lock()
+	if got := reservationsRevForKey(watchKey); got != watchRev {
+		storeReserveMu.Unlock()
+		t.Fatalf("watched key revision %d after release, want snapshot revision %d", got, watchRev)
+	}
+	unwatchPublicationRevLocked(watchKey)
+	_, retainedW = storeReservationsRev[watchKey]
+	storeReserveMu.Unlock()
+	if retainedW {
+		t.Fatal("watched key revision retained after last watcher finished, want retired")
 	}
 }
 
