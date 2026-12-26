@@ -29,14 +29,10 @@ func identityOf(info os.FileInfo) identityKey {
 }
 
 // openDirForIdentity opens path only when it resolves to a directory.
+// It skips a preflight os.Stat so Windows opens the path directly with
+// FILE_SHARE_DELETE (os.Stat can open a directory symlink or junction
+// without delete sharing and disrupt a concurrent reset's os.RemoveAll).
 func openDirForIdentity(path string) (*os.File, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.IsDir() {
-		return nil, os.ErrInvalid
-	}
 	f, err := openDirHandle(path)
 	if err != nil {
 		return nil, err
