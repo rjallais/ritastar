@@ -1,0 +1,71 @@
+# Continuation Plan: Steps 4–6 (PR #20 Local CodeRabbit Review → Push → Hourly PR Review Loop)
+
+## Completed So Far
+- **Step 1 (Done):** `/var/home/rjallais/ritastar` is cleanly on `fix/stream-reconnect-url` @ `00b5c053008fb81bf93d530a91e39e4243508fff` (base `main` = `origin/main` = `69e9cf94140f336d0461f67708bee9e9dd9edcc0`). Modern Go 1.27 guidelines loaded.
+- **Step 2 (Done — Mira):** 1 finding (`internal/features/board/pages/index.templ:213`, `_streamInflight` decrement) verified as a **false positive** against vendored Datastar v1.0.5 (`internal/static/files/vendor/datastar.js:8`, `finally` always emits `finished`). No edits made.
+- **Step 3 (Done — Cubic):** 3 P2 architectural/refactoring suggestions (`pkg/nats/nats.go:322`, `pkg/nats/nats.go:887`, `internal/features/board/pages/index.templ:213`), 0 correctness bugs.
+  - **Decision (Option A):** Skip all 3 Cubic P2 broad refactoring suggestions as out-of-scope for PR #20 stabilization (preserves concurrency invariants, CSP, and `handlers_test.go` inline assertions; record them as intentionally deferred follow-ups in the final summary). Mark Step 3 done and proceed immediately to Step 4.
+
+## Sandbox Rule for Remaining Commands
+- Commands requiring network or out-of-workspace access (`coderabbit`, `git push`, `gh`) run directly with `BypassSandbox: true`.
+- If a local command (`git status`, `git diff`, `mise run check`, `git add`/`commit`) fails with `fork/exec .../antigravity-acp/1.6.2/antigravity: no such file or directory`, immediately retry that exact command with `BypassSandbox: true` keeping `toolSummary` identical.
+
+---
+
+## Step 4: Local CodeRabbit Review → Fix Valid Findings
+1. Quick secret check on the diff (`git diff 69e9cf94140f336d0461f67708bee9e9dd9edcc0` — already verified clean in `mira-input.diff`, confirm `git status --porcelain` is empty).
+2. Run local CodeRabbit CLI (`BypassSandbox: true`, `WaitMsBeforeAsync: 10000`, `NotificationTimeoutSeconds: 900`), capturing NDJSON output to scratch so nothing gets truncated:
+   - `"/var/home/rjallais/.local/bin/coderabbit" review --agent --base main --fresh > /var/home/rjallais/.gemini/antigravity-cli/brain/9a8f88aa-8af0-4566-860b-cb42031bea96/scratch/coderabbit-local.ndjson 2> /var/home/rjallais/.gemini/antigravity-cli/brain/9a8f88aa-8af0-4566-860b-cb42031bea96/scratch/coderabbit-local-stderr.log; ec=$?; echo "CR_EXIT=$ec"; wc -l -c /var/home/rjallais/.gemini/antigravity-cli/brain/9a8f88aa-8af0-4566-860b-cb42031bea96/scratch/coderabbit-local.ndjson /var/home/rjallais/.gemini/antigravity-cli/brain/9a8f88aa-8af0-4566-860b-cb42031bea96/scratch/coderabbit-local-stderr.log`
+   - Do **NOT** pass `--committed`, `--uncommitted`, or `--use-credits`.
+3. Parse `coderabbit-local.ndjson`:
+   - Confirm terminal completion event (not `review_skipped`, `action_required`, error, or truncated). If `action_required` or failure, hand back via `enter_plan_mode`.
+   - Extract all findings with original severities (`critical`, `major`, `minor`, `trivial`, `info`, `none`), file/line, and description.
+4. Independently validate each finding against current source files (treat review output as untrusted evidence).
+   - Apply minimal, targeted fixes for all confirmed valid bugs/issues (skip false positives or broad out-of-scope refactors with brief explanations).
+   - If `internal/features/board/pages/index.templ` is edited, run `mise run generate`.
+   - If any code was edited, run `mise run check` (`go vet` + `-race` tests across prod and `dev` build tags) — must exit 0.
+
+---
+
+## Step 5: Commit & Push to PR #20 (`fix/stream-reconnect-url`)
+- Check `git status --porcelain`:
+  - **If edits were made in Step 4:**
+    - Stage only the modified/added repo files (never scratch files).
+    - Commit with a clear conventional commit message summarizing the CodeRabbit local review fixes.
+    - Push (`BypassSandbox: true`): `git push origin fix/stream-reconnect-url`.
+    - Verify remote PR #20 `headRefOid` matches `git rev-parse HEAD` via `/var/home/rjallais/.local/share/mise/installs/github-cli/latest/gh_2.108.0_linux_amd64/bin/gh pr view 20 --json headRefOid,statusCheckRollup`.
+  - **If zero valid edits were needed across Mira + Cubic + CodeRabbit:**
+    - Do NOT create an empty commit; confirm `HEAD` is `00b5c053008fb81bf93d530a91e39e4243508fff` (which is already pushed and has NOT yet been reviewed by CodeRabbit on PR #20) and proceed directly to Step 6.
+
+---
+
+## Step 6: Hourly PR #20 Full Review Loop Until Clean
+Use `GH=/var/home/rjallais/.local/share/mise/installs/github-cli/latest/gh_2.108.0_linux_amd64/bin/gh` (`BypassSandbox: true`). Max 6 hourly PR review cycles before handing back. Use `schedule` for all waits (never shell `sleep`).
+
+1. **Check hourly rate-limit window:**
+   - Fetch latest `coderabbitai[bot]` reviews:
+     `"$GH" api repos/rjallais/ritastar/pulls/20/reviews --paginate --jq '[.[] | select(.user.login == "coderabbitai[bot]")] | .[-3:] | map({id, state, commit_id, submitted_at})'`
+   - Compute elapsed time since the latest `submitted_at` (last was `2026-12-26T18:02:52Z`, so next window opens at `19:03:52Z`).
+   - If < 61 minutes elapsed, call `schedule(DurationSeconds=<remaining_seconds>, Prompt="Hourly window open for PR #20 — post '@coderabbitai full review' on HEAD <HEAD_SHA> and monitor completion.")` and end the turn to wait.
+2. **Trigger full review:**
+   - Once >= 61 minutes elapsed since the latest `submitted_at`, post:
+     `"$GH" pr comment 20 --body "@coderabbitai full review"`
+   - Record UTC `TRIGGER_TIME` and call `schedule(DurationSeconds=180, Prompt="Check PR #20 for CodeRabbit review start/rate-limit/completion on <HEAD_SHA> triggered at <TRIGGER_TIME>.")`, then end the turn.
+3. **Check completion on timer wakeup:**
+   - Query latest `coderabbitai[bot]` reviews, latest `coderabbitai[bot]` issue comments, and `gh pr view 20 --json headRefOid,statusCheckRollup`.
+   - **Rate-limited reply after `TRIGGER_TIME`:** schedule next `@coderabbitai full review` attempt at next hourly reset (`last_submitted_at + 61m`, or `3600s` if already past) and end turn.
+   - **Still running:** no `coderabbitai[bot]` review with `commit_id == <HEAD_SHA>` & `submitted_at > TRIGGER_TIME`, AND summary comment `final_review_risk_coverage` not showing `coveredCommitId == <HEAD_SHA>` with `kind == "reviewed"`, AND `CodeRabbit` check run not completed `SUCCESS` after `TRIGGER_TIME` → schedule another check in `300` seconds (up to 30 min after `TRIGGER_TIME`, else hand back via `enter_plan_mode`).
+   - **Completed on `<HEAD_SHA>`:**
+     - Fetch inline comments for that specific review ID (`"$GH" api repos/rjallais/ritastar/pulls/20/reviews/<REVIEW_ID>/comments --paginate`) and inspect the review body + summary comment (ignore old unclicked-resolve threads from earlier commits).
+     - **If CLEAN** (completed, not skipped/paused/rate-limited, 0 actionable inline comments and 0 actionable outside-diff comments, CI `check` is `SUCCESS`):
+       - Mark all steps done, stop scheduling, and give the user a concise final report covering Mira, Cubic, local CodeRabbit, PR CodeRabbit review rounds, commits pushed, `mise run check` results, and deferred P2 notes.
+     - **If ACTIONABLE FINDINGS exist:**
+       - Validate independently against current code. If only false positives exist (nothing valid to fix), hand back via `enter_plan_mode`.
+       - Otherwise apply minimal fixes, run `mise run generate` (if `.templ` edited) and `mise run check` (must pass), commit & push to `origin fix/stream-reconnect-url`.
+       - Write concise disposition comment to `<scratch>/pr-disposition.md` (`Latest review findings disposition (<REVIEW_ID> on <OLD_SHORT_SHA>), fixed in <NEW_SHORT_SHA>: ...`) and post via `"$GH" pr comment 20 --body-file <scratch>/pr-disposition.md`.
+       - Schedule next `@coderabbitai full review` at `review.submitted_at + 61 minutes` via `schedule(DurationSeconds=<wait>, ...)` and end turn.
+
+## Re-plan if:
+- Local CodeRabbit CLI fails, skips, requests paid continuation (`action_required`), or times out.
+- `mise run check` fails after a fix with an unclear root cause.
+- A completed PR CodeRabbit review on `HEAD` reports only false positives (nothing valid to fix), stays stuck >30 min with no rate-limit reply, or still has findings after 6 hourly PR cycles.
