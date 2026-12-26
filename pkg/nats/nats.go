@@ -959,15 +959,49 @@ func flipCase(s string) string {
 // the same store or its symlink aliases remain blocked via resetting +
 // sameStoreDir.
 func clearResetIdentity(key string, res *storeReservation) {
+	// Resolve the logical JetStream path before taking the process-wide
+	// mutex: resolution performs filesystem operations (Lstat/Readlink/
+	// EvalSymlinks) that can stall and would block unrelated reservations
+	// whose deadline checks run only after acquiring storeReserveMu.
+	// Callers pass a non-nil reservation and only the owning Start
+	// goroutine writes its storeDir, so this unlocked read is safe here.
+	var jsPath string
+	if res != nil {
+		jsPath = logicalJetstreamPath(res.storeDir)
+	}
 	storeReserveMu.Lock()
 	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
-		if jsPath := logicalJetstreamPath(existing.storeDir); jsPath != "" {
+		if jsPath != "" {
 			existing.jetstreamPath = jsPath
 		}
 		existing.info = nil
 		existing.identity = identityKey{}
 	}
 	storeReserveMu.Unlock()
+}
+
+// mkdirStoreDir creates storeDir with private permissions. After a
+// ClearData reset on Windows, a concurrent identity comparison may still
+// hold a delete-shared handle on the just-removed directory: the removed
+// directory stays delete-pending until that handle closes, and creating a
+// directory at the same path can fail in that window. The comparison
+// closes its handles before returning, so retrying with backoff succeeds
+// once the handle closes. Keeping FILE_SHARE_DELETE on the comparison
+// handle is required so the reset's RemoveAll does not fail with a
+// sharing violation. The retry applies only on the reset path, where a
+// removal just happened; other startup MkdirAll failures surface at once.
+func mkdirStoreDir(storeDir string, afterReset bool) error {
+	err := os.MkdirAll(storeDir, 0o700)
+	if err == nil || runtime.GOOS != "windows" || !afterReset {
+		return err
+	}
+	for _, d := range []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond} {
+		time.Sleep(d)
+		if err = os.MkdirAll(storeDir, 0o700); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 func currentReservationKey(storeDir string) (string, os.FileInfo, error) {
@@ -1386,7 +1420,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// Match the provider's private directory permissions (0700)
 		// instead of choosing more permissive modes for directories
 		// the provider would otherwise create privately.
-		if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		if err := mkdirStoreDir(storeDir, cfg.ClearData && explicitStoreDir); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
 		}
 		// Invalidate entries cached during preflight before RemoveAll+MkdirAll
