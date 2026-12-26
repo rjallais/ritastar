@@ -439,14 +439,18 @@ func releaseReservationsRevLocked(key string) {
 // same logical store. Callers must hold storeReserveMu and invoke it
 // before the reservation is deleted from the map (release sites
 // delete first, so this reads the entry directly). The released
-// reservation qualifies only by its stored jetstreamPath: a late
-// alias denotes the same target through that field, whereas a
-// watched key's own release is already caught by its revision bump.
-// For every other watched key whose recorded alias set does not
-// already contain key (a watched alias release is covered by the
-// revision check) and whose epoch map shows this publisher still
-// watches the target, the epoch is advanced. Watch registration
-// records the publisher's logical JetStream path per watched key in
+// reservation qualifies by its stored jetstreamPath, or — for a
+// non-resetting reservation whose reset already finished — by live
+// filesystem identity against the watched JetStream path: a
+// bind-mount alias spells the same directory with a different
+// string, so string equality alone misses it (a watched key's own
+// release is already caught by its revision bump). For every other
+// watched key denoting the same target, the epoch is advanced.
+// Membership of key in the shared storePublicationAliases union must
+// not suppress the advance: that set combines every snapshot's alias
+// sets, so another snapshot watching key does not prove this
+// snapshot captured key's revision. Watch registration records the
+// publisher's logical JetStream path per watched key in
 // storePublicationAliasesJS so the match stays scoped to the same
 // store: unrelated releases advance nothing.
 func noteLateAliasReleaseLocked(key string) {
@@ -458,16 +462,28 @@ func noteLateAliasReleaseLocked(key string) {
 		return
 	}
 	for watchedKey, jsPath := range storePublicationAliasesJS {
-		if watchedKey == key || jsPath != released.jetstreamPath {
+		if watchedKey == key {
 			continue
 		}
 		if storePublicationWatchers[watchedKey] == 0 {
 			continue
 		}
-		if aliases := storePublicationAliases[watchedKey]; aliases != nil {
-			if _, watched := aliases[key]; watched {
-				continue
+		matched := jsPath != "" && jsPath == released.jetstreamPath
+		if !matched && !released.resetting && jsPath != "" {
+			_, watchedTail, _ := strings.Cut(watchedKey, "\x00")
+			if tailsMatch(released.tail, watchedTail) {
+				liveSame, liveErr := sameLiveFilesystemTargetE(released.jetstreamPath, jsPath)
+				if liveErr != nil {
+					if plausible, _ := candidateSharesPlausibleTarget(released.jetstreamPath, jsPath, released.tail, watchedTail); plausible {
+						matched = true
+					}
+				} else if liveSame {
+					matched = true
+				}
 			}
+		}
+		if !matched {
+			continue
 		}
 		if storePublicationEpochs == nil {
 			storePublicationEpochs = map[string]uint64{}
@@ -497,7 +513,8 @@ func watchPublicationRevLocked(key string) uint64 {
 //     reports the same store, or
 //   - any reservation whose stored logical JetStream path is
 //     non-empty and equal to the publisher's logical JetStream
-//     path.
+//     path, or whose tail matches and whose stored path denotes
+//     the same live directory (bind-mount spelling).
 //
 // The publisher's own reservation is included through the publish
 // key when it has already moved to that key, and through the
@@ -513,6 +530,7 @@ func watchPublicationRevLocked(key string) uint64 {
 func publicationAliasKeysLocked(publishKey string, publisher *storeReservation, storeDir, publishJS string) ([]string, error) {
 	keys := []string{publishKey}
 	seen := map[string]struct{}{publishKey: {}}
+	_, publishTail, _ := strings.Cut(publishKey, "\x00")
 	for key, candidate := range storeReservations {
 		if candidate == nil {
 			continue
@@ -527,6 +545,22 @@ func publicationAliasKeysLocked(publishKey string, publisher *storeReservation, 
 				return nil, targetErr
 			}
 			same = targetSame
+		} else if !same && !candidate.resetting && publishJS != "" && candidate.jetstreamPath != "" && tailsMatch(candidate.tail, publishTail) {
+			// A non-resetting alias that finished its reset may denote
+			// the same directory through a bind-mount spelling whose
+			// string differs from publishJS. Compare live identity
+			// (bounded by the reservation count and gated on tail
+			// match); distinct stores compare unequal and stay
+			// unwatched. An unexpected probe error fails closed only
+			// for a pair that could plausibly be the same target.
+			liveSame, liveErr := sameLiveFilesystemTargetE(candidate.jetstreamPath, publishJS)
+			if liveErr != nil {
+				if plausible, _ := candidateSharesPlausibleTarget(candidate.jetstreamPath, publishJS, candidate.tail, publishTail); plausible {
+					return nil, liveErr
+				}
+			} else if liveSame {
+				same = true
+			}
 		}
 		if same {
 			seen[key] = struct{}{}
@@ -2329,6 +2363,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// above, and the displaced-reservation check
 						// catches a replacement published under a
 						// distinct key in the same window.
+						// Refresh the snapshot under this lock hold before
+						// the conflict scan: validation passed, but the
+						// directory may have been replaced after the
+						// pre-lock stat by a path the watches could not
+						// see. Comparing the current identity against
+						// other reservations fails busy against a live
+						// replacement instead of publishing the stale one.
+						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						if freshJSErr != nil {
 							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
 						} else {

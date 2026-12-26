@@ -2372,3 +2372,171 @@ func TestSameLiveFilesystemTargetPinnedWithinSingleComparison(t *testing.T) {
 		t.Fatalf("replaced dir vs itself = (%v, %v), want (true, nil)", same, err)
 	}
 }
+
+// Regression (CodeRabbit 6516214112 Minor): the shared
+// storePublicationAliases union must not suppress a late-alias
+// epoch advance. Publisher A watches K alone; overlapping
+// publisher B registers K and B (B reset a replacement store), so
+// B lands in K's shared alias set. When B then fails and releases,
+// A's epoch for K must still advance — B's membership in the union
+// does not prove A captured B's revision. Without the advance A's
+// snapshot validates over B's replacement.
+func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasStore := filepath.Join(tmp, "alias-store")
+	aliasKey := filepath.Join(aliasStore, "jetstream") + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	// Publisher A watches only its publish key.
+	storeReserveMu.Lock()
+	aliasKeysA, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked A: %v", err)
+	}
+	storeReserveMu.Lock()
+	capturedA, capturedEpochsA := watchPublicationAliasesLocked(aliasKeysA, jetstreamDir)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeysA)
+		storeReserveMu.Unlock()
+	}()
+	// Overlapping publisher B reserves through an alias spelling
+	// after a reset and registers watches on K and B.
+	_, releaseB, _, err := reserveStore(aliasKey, nil, time.Second, aliasStore)
+	if err != nil {
+		t.Fatalf("reserve B alias: %v", err)
+	}
+	storeReserveMu.Lock()
+	if aliasRes := storeReservations[aliasKey]; aliasRes != nil {
+		aliasRes.jetstreamPath = jetstreamDir
+	}
+	keysB, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked B: %v", err)
+	}
+	storeReserveMu.Lock()
+	_, _ = watchPublicationAliasesLocked(keysB, jetstreamDir)
+	// B is now in K's shared alias union (registered by B, not A).
+	_, inUnion := storePublicationAliases[publishKey][aliasKey]
+	storeReserveMu.Unlock()
+	if !inUnion {
+		t.Fatal("setup: B alias missing from shared alias union for K")
+	}
+	// B fails and releases. A's snapshot must invalidate via the
+	// epoch even though B was in the shared union.
+	releaseB()
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked(keysB)
+	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeysA, capturedA, capturedEpochsA)
+	storeReserveMu.Unlock()
+	if valid {
+		t.Fatal("other snapshot's alias membership suppressed epoch advance; stale snapshot validated")
+	}
+}
+
+// Regression (CodeRabbit 6516214112 Minor): a bind-mount alias
+// (same directory, different string) that reserves after the watch,
+// finishes its reset, and releases before validation must
+// invalidate the snapshot. String equality on jetstreamPath misses
+// the alias, so both the re-derived alias set and the release
+// epoch must match by live filesystem identity for non-resetting
+// reservations. A symlink alias to the same jetstream directory
+// stands in for the bind mount (same inode, different spelling).
+func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink alias spelling of the same jetstream directory.
+	aliasJS := filepath.Join(tmp, "alias-js")
+	if err := os.Symlink(jetstreamDir, aliasJS); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasKey := aliasJS + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	storeReserveMu.Lock()
+	aliasKeys, err := publicationAliasKeysLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir)
+	storeReserveMu.Unlock()
+	if err != nil {
+		t.Fatalf("publicationAliasKeysLocked: %v", err)
+	}
+	for _, k := range aliasKeys {
+		if k == aliasKey {
+			t.Fatal("alias key watched before its reservation existed")
+		}
+	}
+	storeReserveMu.Lock()
+	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+	// While the alias reservation is live (non-resetting, reset
+	// finished), re-derivation must recognise it by live identity
+	// despite the different string spelling.
+	// Insert the alias reservation directly: reserveStore would
+	// (correctly) refuse it as busy against the publisher's live
+	// reservation on the same inode, but the publication logic must
+	// still recognise the alias if one is ever admitted (e.g. after
+	// the publisher's identity refresh). The release closure below
+	// mirrors reserveStore's so the epoch note runs identically.
+	aliasRes := &storeReservation{done: make(chan struct{}), tail: ".", root: aliasJS, storeDir: filepath.Dir(aliasJS), jetstreamPath: aliasJS}
+	storeReserveMu.Lock()
+	storeReservations[aliasKey] = aliasRes
+	storeReserveMu.Unlock()
+	releaseAlias := func() {
+		storeReserveMu.Lock()
+		if storeReservations[aliasKey] == aliasRes {
+			releaseReservationsRevLocked(aliasKey)
+			delete(storeReservations, aliasKey)
+		}
+		aliasRes.closeOnce.Do(func() { close(aliasRes.done) })
+		storeReserveMu.Unlock()
+	}
+	storeReserveMu.Lock()
+	validLive := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	storeReserveMu.Unlock()
+	if validLive {
+		t.Fatal("live bind-mount alias reservation left stale snapshot valid")
+	}
+	// Simulate the alias's completed reset replacing the directory:
+	// remove and recreate the jetstream dir so the publisher's
+	// captured identity is retired, then release the alias. The
+	// release-time epoch (live-identity match) is the only trace.
+	if err := os.RemoveAll(jetstreamDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	releaseAlias()
+	storeReserveMu.Lock()
+	valid := publicationSnapshotValidLocked(publishKey, storeReservations[publishKey], storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	storeReserveMu.Unlock()
+	if valid {
+		t.Fatal("bind-mount alias reset+release left stale snapshot valid")
+	}
+}
