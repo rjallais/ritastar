@@ -563,29 +563,71 @@ func storeJetstreamPath(storeDir string) string {
 // bind mounts and differently cased spellings on case-insensitive volumes
 // without retaining a retired inode after removal or merging distinct paths on
 // case-sensitive volumes.
-func sameLiveFilesystemTarget(pathA, pathB string) bool {
-	if pathA == "" || pathB == "" {
+// isUnexpectedIdentityError reports whether err from opening or statting a
+// path for identity comparison describes anything other than a path that is
+// simply absent or not a directory. Absence and non-directory entries are
+// conclusive nonmatches: the target does not currently name a live store
+// directory. Every other failure (EMFILE, EACCES, EIO, ...) leaves the
+// target's identity unknown rather than different, so callers must not
+// treat it as proof that two stores differ.
+func isUnexpectedIdentityError(err error) bool {
+	if err == nil {
 		return false
+	}
+	return !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrInvalid)
+}
+
+// sameLiveFilesystemTargetE is sameLiveFilesystemTarget plus an error
+// return: an unexpected open or stat failure is propagated so a resetting
+// reservation fails closed (busy) instead of admitting a competing start
+// whose target could not actually be compared. Genuine absence still
+// reports (false, nil).
+func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
+	if pathA == "" || pathB == "" {
+		return false, nil
 	}
 	fA, errA := openDirForIdentity(pathA)
 	if errA != nil {
-		return false
+		if isUnexpectedIdentityError(errA) {
+			return false, errA
+		}
+		return false, nil
 	}
 	defer func() { _ = fA.Close() }()
 	fB, errB := openDirForIdentity(pathB)
 	if errB != nil {
-		return false
+		if isUnexpectedIdentityError(errB) {
+			return false, errB
+		}
+		return false, nil
 	}
 	defer func() { _ = fB.Close() }()
 	fiA, errA := fA.Stat()
-	if errA != nil || !fiA.IsDir() {
-		return false
+	if errA != nil {
+		if isUnexpectedIdentityError(errA) {
+			return false, errA
+		}
+		return false, nil
+	}
+	if !fiA.IsDir() {
+		return false, nil
 	}
 	fiB, errB := fB.Stat()
-	if errB != nil || !fiB.IsDir() {
-		return false
+	if errB != nil {
+		if isUnexpectedIdentityError(errB) {
+			return false, errB
+		}
+		return false, nil
 	}
-	return os.SameFile(fiA, fiB)
+	if !fiB.IsDir() {
+		return false, nil
+	}
+	return os.SameFile(fiA, fiB), nil
+}
+
+func sameLiveFilesystemTarget(pathA, pathB string) bool {
+	same, _ := sameLiveFilesystemTargetE(pathA, pathB)
+	return same
 }
 
 // sameReservationTarget reports whether candidate covers the same store as
@@ -596,31 +638,58 @@ func sameLiveFilesystemTarget(pathA, pathB string) bool {
 // When both paths are absent, it falls back to a probe-gated case-folded
 // logical comparison (see sameAbsentResetTarget).
 func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
+	same, _ := sameReservationTargetE(candidate, storeDir, "")
+	return same
+}
+
+// sameReservationTargetE is sameReservationTarget plus an error return.
+// While a candidate is resetting, an unexpected identity-inspection error
+// (see isUnexpectedIdentityError) means the candidate may cover the
+// caller's store but could not be proven different, so the error is
+// propagated and callers fail closed with errStoreBusy rather than
+// granting an overlapping reservation. Non-resetting candidates never
+// inspect live identity here, so they never produce this error.
+// callLogicalJS, when non-empty, is the caller's pre-resolved logical
+// JetStream path (see logicalJetstreamPath), supplied by callers that
+// resolved it before taking storeReserveMu so the resolution's symlink
+// walk does not run under the process-wide mutex; an empty value resolves
+// it here as before.
+func sameReservationTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
 	if candidate.resetting {
 		candStore, _ := cleanStorePath(candidate.storeDir)
 		callStore, _ := cleanStorePath(storeDir)
-		if sameLiveFilesystemTarget(candStore, callStore) {
-			return true
+		if same, err := sameLiveFilesystemTargetE(candStore, callStore); err != nil {
+			return false, err
+		} else if same {
+			return true, nil
 		}
 		callJS := storeJetstreamPath(storeDir)
-		if sameLiveFilesystemTarget(storeJetstreamPath(candidate.storeDir), callJS) ||
-			sameLiveFilesystemTarget(candidate.jetstreamPath, callJS) ||
-			sameLiveFilesystemTarget(resetTargetPath(candidate), callJS) {
-			return true
+		for _, candJS := range []string{storeJetstreamPath(candidate.storeDir), candidate.jetstreamPath, resetTargetPath(candidate)} {
+			if same, err := sameLiveFilesystemTargetE(candJS, callJS); err != nil {
+				return false, err
+			} else if same {
+				return true, nil
+			}
 		}
-		if sameAbsentResetTarget(candidate, storeDir) {
-			return true
+		if same, err := sameAbsentResetTargetE(candidate, storeDir, callLogicalJS); err != nil {
+			return false, err
+		} else if same {
+			return true, nil
 		}
 	}
 	if sameStoreDir(candidate.storeDir, storeDir) {
-		return true
+		return true, nil
 	}
 	if (candidate.resetting || candidate.tail != ".") && candidate.jetstreamPath != "" {
-		if target := logicalJetstreamPath(storeDir); target != "" && target == candidate.jetstreamPath {
-			return true
+		target := callLogicalJS
+		if target == "" {
+			target = logicalJetstreamPath(storeDir)
+		}
+		if target != "" && target == candidate.jetstreamPath {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // resetTargetPath returns the directory candidate's reservation key actually
@@ -652,15 +721,25 @@ func resetTargetPath(candidate *storeReservation) string {
 // competing start cannot write during the reset window; non-resetting
 // candidates keep the exact-match-only behavior.
 func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
+	same, _ := sameAbsentResetTargetE(candidate, storeDir, "")
+	return same
+}
+
+// sameAbsentResetTargetE is sameAbsentResetTarget plus an error return and
+// an optional pre-resolved caller logical JetStream path (see
+// sameReservationTargetE). The only errors propagated are unexpected
+// identity-inspection failures from the shared-prefix comparison while the
+// candidate is resetting; genuine absence stays a conclusive nonmatch.
+func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
 	candStore, _ := cleanStorePath(candidate.storeDir)
 	callStore, _ := cleanStorePath(storeDir)
 	if candStore == "" || callStore == "" {
-		return false
+		return false, nil
 	}
 	candJS := storeJetstreamPath(candidate.storeDir)
 	callJS := storeJetstreamPath(storeDir)
 	if candJS == "" || callJS == "" {
-		return false
+		return false, nil
 	}
 	_, candStoreErr := os.Stat(candStore)
 	_, callStoreErr := os.Stat(callStore)
@@ -674,7 +753,7 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	wrappersAbsent := errors.Is(candStoreErr, os.ErrNotExist) && errors.Is(callStoreErr, os.ErrNotExist)
 	targetsAbsent := errors.Is(candJSErr, os.ErrNotExist) && errors.Is(callJSErr, os.ErrNotExist)
 	if !wrappersAbsent && !targetsAbsent {
-		return false
+		return false, nil
 	}
 	// The caller captured the same logical store before removal when its
 	// jetstream path or its reservation root folds onto the owner's. The
@@ -688,7 +767,9 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	// prefixes differ) and the exact-string check both miss it, admitting
 	// the start to fail later at MkdirAll with EEXIST instead of waiting
 	// out the reset with errStoreBusy.
-	callLogicalJS := logicalJetstreamPath(storeDir)
+	if callLogicalJS == "" {
+		callLogicalJS = logicalJetstreamPath(storeDir)
+	}
 	pairs := [][2]string{
 		{candJS, callJS},
 		{candidate.jetstreamPath, callJS},
@@ -703,8 +784,12 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 		if pair[0] == "" || pair[1] == "" {
 			continue
 		}
-		if parentFoldsCase(pair[0], pair[1]) {
-			return true
+		if folds, err := parentFoldsCaseE(pair[0], pair[1]); err != nil {
+			if candidate.resetting {
+				return false, err
+			}
+		} else if folds {
+			return true, nil
 		}
 	}
 	// Fail closed for a resetting owner when the probe could not decide:
@@ -720,15 +805,17 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 			}
 			prefixA, missingA := splitExistingPrefix(pair[0])
 			prefixB, missingB := splitExistingPrefix(pair[1])
-			if !sameExistingPrefixIdentity(prefixA, prefixB) {
+			if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+				return false, err
+			} else if !same {
 				continue
 			}
 			if probeSpellingAmbiguous(prefixA+missingA, prefixA+missingB) {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, nil
 }
 
 // sameExistingPrefixIdentity reports whether two resolved existing prefixes
@@ -736,14 +823,19 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 // short-circuit; differently spelled prefixes (case or normalization
 // variants, or symlink targets already resolved by splitExistingPrefix)
 // match only when they currently open as the same directory.
-func sameExistingPrefixIdentity(prefixA, prefixB string) bool {
+func sameExistingPrefixIdentityE(prefixA, prefixB string) (bool, error) {
 	if prefixA == prefixB {
-		return true
+		return true, nil
 	}
 	if prefixA == "" || prefixB == "" {
-		return false
+		return false, nil
 	}
-	return sameLiveFilesystemTarget(prefixA, prefixB)
+	return sameLiveFilesystemTargetE(prefixA, prefixB)
+}
+
+func sameExistingPrefixIdentity(prefixA, prefixB string) bool {
+	same, _ := sameExistingPrefixIdentityE(prefixA, prefixB)
+	return same
 }
 
 // parentFoldsCase reports whether paths a and b denote the same absent
@@ -759,33 +851,42 @@ func sameExistingPrefixIdentity(prefixA, prefixB string) bool {
 // Case-sensitive volumes therefore keep distinct case-variant stores
 // separate.
 func parentFoldsCase(a, b string) bool {
+	folds, _ := parentFoldsCaseE(a, b)
+	return folds
+}
+
+// parentFoldsCaseE is parentFoldsCase plus an error return for unexpected
+// identity-inspection failures while comparing the existing prefixes.
+func parentFoldsCaseE(a, b string) (bool, error) {
 	if a == b {
-		return true
+		return true, nil
 	}
 	prefixA, missingA := splitExistingPrefix(a)
 	prefixB, missingB := splitExistingPrefix(b)
-	if !sameExistingPrefixIdentity(prefixA, prefixB) {
-		return false
+	if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+		return false, err
+	} else if !same {
+		return false, nil
 	}
 	if missingA == missingB {
-		return true
+		return true, nil
 	}
 	info, err := os.Stat(prefixA)
 	if err != nil || !info.IsDir() {
-		return false
+		return false, nil
 	}
 	if strings.EqualFold(missingA, missingB) {
-		return volumeFoldsCase(prefixA)
+		return volumeFoldsCase(prefixA), nil
 	}
 	nA := norm.NFC.String(missingA)
 	nB := norm.NFC.String(missingB)
 	if nA == nB {
-		return volumeNormalizes(prefixA)
+		return volumeNormalizes(prefixA), nil
 	}
 	if strings.EqualFold(nA, nB) {
-		return volumeFoldsCase(prefixA) && volumeNormalizes(prefixA)
+		return volumeFoldsCase(prefixA) && volumeNormalizes(prefixA), nil
 	}
-	return false
+	return false, nil
 }
 
 // probeFoldsOrInconclusive reports whether the case-fold probe for path's
@@ -1084,9 +1185,16 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					current, busy = candidate, true
 					break
 				}
-				if (candidate.resetting || candidate.tail != tail) && sameReservationTarget(candidate, storeDir) {
-					current, busy = candidate, true
-					break
+				if candidate.resetting || candidate.tail != tail {
+					same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
+					if targetErr != nil {
+						storeReserveMu.Unlock()
+						return nil, nil, "", targetErr
+					}
+					if same {
+						current, busy = candidate, true
+						break
+					}
 				}
 			}
 		}
@@ -1117,9 +1225,16 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 							current, busy = candidate, true
 							break
 						}
-						if (candidate.resetting || candidate.tail != tail) && sameReservationTarget(candidate, storeDir) {
-							current, busy = candidate, true
-							break
+						if candidate.resetting || candidate.tail != tail {
+							same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
+							if targetErr != nil {
+								storeReserveMu.Unlock()
+								return nil, nil, "", targetErr
+							}
+							if same {
+								current, busy = candidate, true
+								break
+							}
 						}
 					}
 				}
@@ -1525,12 +1640,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				} else {
 					// Same key but the symlink target changed: refresh the
 					// backing identity to the resolved inode.
+					// Resolve the logical JetStream path before taking the
+					// mutex so its symlink walk cannot stall unrelated stores.
+					resolvedJS := logicalJetstreamPath(resolvedDir)
 					storeReserveMu.Lock()
 					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 						existing.info = info
 						existing.identity = identityOf(info)
 						existing.storeDir = resolvedDir
-						existing.jetstreamPath = logicalJetstreamPath(resolvedDir)
+						existing.jetstreamPath = resolvedJS
 					}
 					storeReserveMu.Unlock()
 				}
@@ -1547,26 +1665,41 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if reservation != nil {
 			newKey, newInfo := storeReservationKey(storeDir)
 			if newInfo != nil {
+				// Resolve the logical JetStream path and re-stat the
+				// JetStream child before taking the mutex: both walk the
+				// filesystem, and holding the process-wide mutex across
+				// them would stall unrelated starts and reservation
+				// cleanup behind this store's I/O on the ordinary
+				// uncontended startup path. Only the map and reservation
+				// fields are mutated under the lock below.
+				publishJS := logicalJetstreamPath(storeDir)
+				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				var moveErr error
 				storeReserveMu.Lock()
 				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 					// Re-stat and check backing-identity conflicts under the
 					// mutex on every publication, even when newKey equals
 					// reservationKey (e.g. a directory replaced in place).
-					freshInfo, statErr := os.Stat(filepath.Join(storeDir, "jetstream"))
-					if statErr != nil {
-						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), statErr)
+					if freshJSErr != nil {
+						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
 					} else {
-						newInfo = freshInfo
+						newInfo = freshJSInfo
 						newID := identityOf(newInfo)
 						_, targetTail, _ := strings.Cut(newKey, "\x00")
 						for _, candidate := range storeReservations {
 							if candidate == existing || candidate == nil {
 								continue
 							}
-							if candidate.resetting && sameReservationTarget(candidate, storeDir) {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
+							if candidate.resetting {
+								same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
+								if targetErr != nil {
+									moveErr = targetErr
+									break
+								}
+								if same {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									break
+								}
 							}
 							if !tailsMatch(candidate.tail, targetTail) {
 								continue
@@ -1619,7 +1752,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						existing.info = newInfo
 						existing.identity = identityOf(newInfo)
 						existing.storeDir = storeDir
-						existing.jetstreamPath = logicalJetstreamPath(storeDir)
+						existing.jetstreamPath = publishJS
 						if cfg.ClearData && explicitStoreDir {
 							existing.resetting = false
 						}

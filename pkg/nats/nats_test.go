@@ -1527,3 +1527,57 @@ func TestClearDataResetAbsentDanglingCaseVariantSymlinkBlocked(t *testing.T) {
 		t.Fatalf("dangling case-variant symlink start bypassed resetting reservation: %v", err)
 	}
 }
+
+// isUnexpectedIdentityError must treat only genuine absence and
+// non-directory entries as conclusive nonmatches; transient failures
+// such as EMFILE leave the identity unknown and must propagate.
+func TestIsUnexpectedIdentityError(t *testing.T) {
+	t.Parallel()
+	if isUnexpectedIdentityError(nil) {
+		t.Fatal("nil error reported unexpected")
+	}
+	if isUnexpectedIdentityError(os.ErrNotExist) {
+		t.Fatal("ErrNotExist reported unexpected")
+	}
+	if isUnexpectedIdentityError(fmt.Errorf("open: %w", os.ErrNotExist)) {
+		t.Fatal("wrapped ErrNotExist reported unexpected")
+	}
+	if isUnexpectedIdentityError(os.ErrInvalid) {
+		t.Fatal("ErrInvalid reported unexpected")
+	}
+	if !isUnexpectedIdentityError(syscall.EMFILE) {
+		t.Fatal("EMFILE not reported unexpected")
+	}
+	if !isUnexpectedIdentityError(syscall.EACCES) {
+		t.Fatal("EACCES not reported unexpected")
+	}
+}
+
+// While a reservation is resetting, an unexpected identity-inspection
+// error (simulated here by a path whose open fails with a non-NotExist
+// error: a path through a regular file yields ENOTDIR) must fail closed
+// instead of admitting a competing start. Genuine absence on the same
+// shapes must remain a conclusive nonmatch.
+func TestResettingIdentityErrorFailsClosed(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	blocker := filepath.Join(tmp, "blocker")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blockedStore := filepath.Join(blocker, "store")
+	liveStore := filepath.Join(tmp, "live")
+	if err := os.MkdirAll(liveStore, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	candidate := &storeReservation{resetting: true, storeDir: blockedStore, root: blockedStore, tail: "."}
+	if _, err := sameReservationTargetE(candidate, liveStore, ""); err == nil {
+		t.Fatal("resetting candidate with uninspectable store admitted caller, want propagated identity error")
+	}
+	// A genuinely absent resetting target is still a conclusive nonmatch
+	// for an unrelated live store.
+	absentCandidate := &storeReservation{resetting: true, storeDir: filepath.Join(tmp, "gone"), root: filepath.Join(tmp, "gone"), tail: "."}
+	if same, err := sameReservationTargetE(absentCandidate, liveStore, ""); err != nil || same {
+		t.Fatalf("absent resetting candidate = (%v, %v), want (false, nil)", same, err)
+	}
+}
