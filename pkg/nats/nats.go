@@ -382,6 +382,25 @@ var (
 	// distinct in memory without probing another store's filesystem.
 	// Removed when the last watcher finishes.
 	storePublicationWatcherInfo = map[string]*watchedInfoState{}
+	// storeAliasMutationRev is a process-wide, never-retired counter
+	// bumped under storeReserveMu whenever a reservation publication
+	// changes the backing identity for a store (see
+	// bumpAliasMutationRevLocked). reserveStore captures it before its
+	// unlocked freshRoot stat and re-checks it under the mutex: a reset
+	// published through another alias spelling (K2) leaves dir's own
+	// revision (K1) untouched, so the per-key check alone would accept
+	// the retired identity X from the stale stat. The counter is
+	// global and monotonic (never deleted or reset), so no
+	// delete/reinsert cycle can make a stale snapshot read as current;
+	// unrelated-store publications may cause one extra retry, bounded
+	// by the caller's deadline via the loop-top check.
+	storeAliasMutationRev uint64
+	// storeReserveStatProbe, when non-nil, runs inside reserveStore
+	// after the freshRoot stat and before the mutex is reacquired.
+	// Test-only seam: it lets a test complete a concurrent reset inside
+	// the exact window the revision revalidation must survive, which a
+	// between-calls replacement cannot reach. Always nil in production.
+	storeReserveStatProbe func()
 )
 
 type watchedInfoState struct {
@@ -498,6 +517,10 @@ func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, er
 			delete(identityProbeInflight, key)
 		}
 		identityProbeInflightMu.Unlock()
+		// Publish the error before closing done: followers coalesced on
+		// this call observe call.res, and the zero result would read as
+		// a confirmed nonmatch that authorizes reservation admission.
+		call.res = identityProbeResult{err: errIdentityProbeBusy}
 		close(call.done)
 		return false, errIdentityProbeBusy
 	}
@@ -575,6 +598,12 @@ func bumpReservationsRevLocked(key string) {
 // must hold storeReserveMu.
 func reservationsRevForKey(key string) uint64 {
 	return storeReservationsRev[key]
+}
+
+// bumpAliasMutationRevLocked records a backing-identity publication
+// for any store. Callers must hold storeReserveMu.
+func bumpAliasMutationRevLocked() {
+	storeAliasMutationRev++
 }
 
 // deleteReservationsRevLocked retires key's revision entry. Callers must
@@ -2224,19 +2253,25 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// Resolve the logical JetStream path and stat root before taking
 		// the process-wide reservation mutex so zero filesystem syscalls
 		// execute while storeReserveMu is held. Capture the target-scoped
-		// reservation revision for dir's key before the stat: if a
-		// concurrent reset replaced the directory while the stat ran (or
-		// before the mutex was acquired), the revision advances and
-		// freshRoot may name a retired inode, so the stat is retried
-		// instead of granting a reservation from the stale snapshot.
+		// reservation revision for dir's key (and the alias-visible
+		// mutation counter, which a reset published through another
+		// spelling K2 advances without touching dir's revision) before
+		// the stat: if a concurrent reset replaced the directory while
+		// the stat ran (or before the mutex was acquired), freshRoot may
+		// name a retired inode, so the stat is retried instead of
+		// granting a reservation from the stale snapshot.
 		logicalJS := logicalJetstreamPath(storeDir)
 		root, tail, _ := strings.Cut(dir, "\x00")
 		storeReserveMu.Lock()
 		preStatRev := reservationsRevForKey(dir)
+		preStatAliasRev := storeAliasMutationRev
 		storeReserveMu.Unlock()
 		freshRoot, freshRootErr := os.Stat(root)
+		if storeReserveStatProbe != nil {
+			storeReserveStatProbe()
+		}
 		storeReserveMu.Lock()
-		if reservationsRevForKey(dir) != preStatRev {
+		if reservationsRevForKey(dir) != preStatRev || storeAliasMutationRev != preStatAliasRev {
 			// The reservation state for this store changed across the
 			// stat: freshRoot may be stale. Retry with a fresh stat
 			// (bounded by the caller's deadline via the loop-top check)
@@ -3073,6 +3108,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								deleteReservationsRevLocked(sourceKey)
 							}
 							bumpReservationsRevLocked(publishKey)
+							bumpAliasMutationRevLocked()
 							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 							movedKey := reservationKey
 							prevRelease := releaseStore
@@ -3092,6 +3128,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// publishing its stale snapshot over the refresh.
 						if newID != existing.identity || (cfg.ClearData && explicitStoreDir && existing.resetting) {
 							bumpReservationsRevLocked(publishKey)
+							bumpAliasMutationRevLocked()
 						}
 						existing.info = newInfo
 						existing.identity = newID
