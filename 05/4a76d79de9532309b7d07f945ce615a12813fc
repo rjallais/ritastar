@@ -1,0 +1,16 @@
+pkg/nats/identity_other.go
+  h_5f9163df4afaee 32-34
+pkg/nats/nats_test.go
+  h_5f9163df4afaee 2469
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "054a76d79de9532309b7d07f945ce615a12813fc",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
