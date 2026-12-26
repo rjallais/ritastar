@@ -379,6 +379,75 @@ var (
 
 var errStoreBusy = errors.New("NATS store is busy")
 
+// errIdentityProbeTimeout reports that a bounded filesystem identity
+// probe exceeded identityProbeTimeout. It is deliberately neither
+// os.ErrNotExist nor os.ErrInvalid, so isUnexpectedIdentityError
+// treats it as inconclusive: callers fail closed (busy/invalid)
+// instead of treating the stores as proven different.
+var errIdentityProbeTimeout = errors.New("identity probe timed out")
+
+// identityProbeTimeout bounds each cross-store filesystem identity
+// comparison (see runIdentityProbe). A stalled filesystem must not
+// block startup or reservation cleanup indefinitely: the caller
+// fails closed on timeout while other goroutines keep running. The
+// blocked goroutine itself cannot be cancelled; its result channel
+// is buffered so it can always finish once the filesystem responds.
+var identityProbeTimeout = 2 * time.Second
+
+// runIdentityProbe runs fn (a filesystem identity comparison) in its
+// own goroutine and returns its result, or errIdentityProbeTimeout
+// when deadline passes first. Callers must treat a timeout as
+// inconclusive, never as proof that two stores differ.
+func runIdentityProbe(deadline time.Time, fn func() (bool, error)) (bool, error) {
+	if !time.Now().Before(deadline) {
+		return false, errIdentityProbeTimeout
+	}
+	type probeResult struct {
+		same bool
+		err  error
+	}
+	done := make(chan probeResult, 1)
+	go func() {
+		same, err := fn()
+		done <- probeResult{same: same, err: err}
+	}()
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case r := <-done:
+		return r.same, r.err
+	case <-timer.C:
+		return false, errIdentityProbeTimeout
+	}
+}
+
+// probeDeadlineFor returns the deadline bounding one identity probe:
+// never past deadline (the caller's own budget, when sooner) and
+// never more than identityProbeTimeout from now.
+func probeDeadlineFor(deadline time.Time) time.Time {
+	bound := time.Now().Add(identityProbeTimeout)
+	if !deadline.IsZero() && deadline.Before(bound) {
+		return deadline
+	}
+	return bound
+}
+
+// boundedSameLiveFilesystemTargetE is sameLiveFilesystemTargetE run
+// under runIdentityProbe with the given deadline.
+func boundedSameLiveFilesystemTargetE(pathA, pathB string, deadline time.Time) (bool, error) {
+	return runIdentityProbe(deadline, func() (bool, error) {
+		return sameLiveFilesystemTargetE(pathA, pathB)
+	})
+}
+
+// boundedSameReservationTargetE is sameReservationTargetE run under
+// runIdentityProbe with the given deadline.
+func boundedSameReservationTargetE(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, error) {
+	return runIdentityProbe(deadline, func() (bool, error) {
+		return sameReservationTargetE(candidate, storeDir, callLogicalJS)
+	})
+}
+
 // identityLookupProbe, when non-nil, runs inside
 // sameLiveFilesystemTargetE on Unix after the first directory lookup
 // and before the second. Test-only seam: it lets a test replace the
@@ -464,6 +533,13 @@ func releaseReservation(key string, res *storeReservation) {
 // last watcher retires it in unwatchPublicationRevLocked.
 func commitReservationReleaseLocked(key string, matched []string) {
 	for _, watchedKey := range matched {
+		// The last watcher may have finished (deleting the epoch)
+		// while this release probed unlocked. Recreating the entry
+		// would retain an orphan no watcher remains to retire, so
+		// only keys still watched advance their epoch.
+		if storePublicationWatchers[watchedKey] == 0 {
+			continue
+		}
 		if storePublicationEpochs == nil {
 			storePublicationEpochs = map[string]uint64{}
 		}
@@ -547,12 +623,20 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 func evaluateLateAliasProbes(probes []lateAliasProbe) []string {
 	var matched []string
 	for _, probe := range probes {
-		liveSame, liveErr := sameLiveFilesystemTargetE(probe.releasedJS, probe.jsPath)
-		if liveErr != nil {
-			if plausible, _ := candidateSharesPlausibleTarget(probe.releasedJS, probe.jsPath, probe.releasedTail, probe.watchedTail); plausible {
-				matched = append(matched, probe.watchedKey)
+		// Bound each comparison: a stalled filesystem must not block
+		// reservation cleanup indefinitely. A timeout is inconclusive
+		// and fails closed toward invalidation (matched), never
+		// toward proof that the stores differ.
+		deadline := time.Now().Add(identityProbeTimeout)
+		same, err := runIdentityProbe(deadline, func() (bool, error) {
+			liveSame, liveErr := sameLiveFilesystemTargetE(probe.releasedJS, probe.jsPath)
+			if liveErr != nil {
+				plausible, _ := candidateSharesPlausibleTarget(probe.releasedJS, probe.jsPath, probe.releasedTail, probe.watchedTail)
+				return plausible, nil
 			}
-		} else if liveSame {
+			return liveSame, nil
+		})
+		if err != nil || same {
 			matched = append(matched, probe.watchedKey)
 		}
 	}
@@ -576,11 +660,15 @@ func watchPublicationRevLocked(key string) uint64 {
 // outside the mutex.
 type reservationSnapshot struct {
 	key           string
+	ptr           *storeReservation
 	tail          string
 	resetting     bool
 	root          string
 	storeDir      string
 	jetstreamPath string
+	info          os.FileInfo
+	identity      identityKey
+	seq           uint64
 }
 
 // snapshotAliasCandidatesLocked copies the comparison fields of every
@@ -593,14 +681,31 @@ func snapshotAliasCandidatesLocked() []reservationSnapshot {
 		}
 		candidates = append(candidates, reservationSnapshot{
 			key:           key,
+			ptr:           candidate,
 			tail:          candidate.tail,
 			resetting:     candidate.resetting,
 			root:          candidate.root,
 			storeDir:      candidate.storeDir,
 			jetstreamPath: candidate.jetstreamPath,
+			info:          candidate.info,
+			identity:      candidate.identity,
+			seq:           candidate.seq,
 		})
 	}
 	return candidates
+}
+
+// reservationChangedSinceLocked reports whether snap's reservation
+// was mutated or removed since the snapshot was taken. Callers must
+// hold storeReserveMu.
+func reservationChangedSinceLocked(snap reservationSnapshot) bool {
+	if snap.ptr == nil {
+		return true
+	}
+	if storeReservations[snap.key] != snap.ptr {
+		return true
+	}
+	return snap.ptr.seq != snap.seq
 }
 
 // resolvePublicationAliasKeys returns the exact reservation-map keys
@@ -626,6 +731,11 @@ func snapshotAliasCandidatesLocked() []reservationSnapshot {
 // publication commit re-checks revisions/epochs under the mutex, so
 // a late alias is still caught before anything publishes.
 func resolvePublicationAliasKeys(candidates []reservationSnapshot, publishKey, publishTail, storeDir, publishJS string) ([]string, error) {
+	// Bound the total cross-store probe time: a stalled filesystem
+	// on another store must not block this startup indefinitely.
+	// A timeout surfaces as an error so callers fail closed (busy /
+	// invalid snapshot) instead of treating the stores as different.
+	probeDeadline := time.Now().Add(identityProbeTimeout)
 	keys := []string{publishKey}
 	seen := map[string]struct{}{publishKey: {}}
 	for _, candidate := range candidates {
@@ -634,13 +744,13 @@ func resolvePublicationAliasKeys(candidates []reservationSnapshot, publishKey, p
 		}
 		same := publishJS != "" && candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS
 		if !same && candidate.resetting {
-			targetSame, targetErr := sameReservationTargetE(&storeReservation{
+			targetSame, targetErr := boundedSameReservationTargetE(&storeReservation{
 				tail:          candidate.tail,
 				resetting:     candidate.resetting,
 				root:          candidate.root,
 				storeDir:      candidate.storeDir,
 				jetstreamPath: candidate.jetstreamPath,
-			}, storeDir, publishJS)
+			}, storeDir, publishJS, probeDeadline)
 			if targetErr != nil {
 				return nil, targetErr
 			}
@@ -653,7 +763,7 @@ func resolvePublicationAliasKeys(candidates []reservationSnapshot, publishKey, p
 			// match); distinct stores compare unequal and stay
 			// unwatched. An unexpected probe error fails closed only
 			// for a pair that could plausibly be the same target.
-			liveSame, liveErr := sameLiveFilesystemTargetE(candidate.jetstreamPath, publishJS)
+			liveSame, liveErr := boundedSameLiveFilesystemTargetE(candidate.jetstreamPath, publishJS, probeDeadline)
 			if liveErr != nil {
 				if plausible, _ := candidateSharesPlausibleTarget(candidate.jetstreamPath, publishJS, candidate.tail, publishTail); plausible {
 					return nil, liveErr
@@ -947,6 +1057,13 @@ type storeReservation struct {
 	// so a resetting store still excludes JetStream-child symlink aliases
 	// without retaining the retired inode.
 	jetstreamPath string
+	// seq counts mutations of this reservation's comparison fields
+	// (info/identity/resetting/storeDir/jetstreamPath/root/tail),
+	// bumped under storeReserveMu. Unlocked probe phases snapshot it
+	// and re-check it before committing, so a candidate that changed
+	// mid-probe forces a fresh snapshot while unrelated reservations
+	// churn freely.
+	seq uint64
 }
 
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
@@ -1827,6 +1944,7 @@ func clearResetIdentity(key string, res *storeReservation) {
 		}
 		existing.info = nil
 		existing.identity = identityKey{}
+		existing.seq++
 	}
 	storeReserveMu.Unlock()
 }
@@ -1883,6 +2001,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// stores (and reservation cleanup) behind this store's I/O on
 		// the ordinary uncontended startup path.
 		logicalJS := logicalJetstreamPath(storeDir)
+		// Phase 1 (locked, no filesystem I/O): run the backing-identity
+		// scan and snapshot every resetting / cross-tail candidate the
+		// target comparison needs. The identity comparisons themselves
+		// probe the filesystem and must not run under storeReserveMu:
+		// a stalled lookup would block acquisition and release for
+		// every store, and waiting callers cannot reach their deadline
+		// check until the mutex is free.
 		storeReserveMu.Lock()
 		if waited && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
@@ -1924,76 +2049,141 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				continue
 			}
 		}
+		// Resetting owner whose key representation changed during the
+		// removal (the reservation still keys the old path while the
+		// caller requests the now-missing store): match the logical
+		// store by resolved directory, but never by a shared ancestor
+		// alone (which would block an unrelated sibling). When the
+		// caller's and the owner's FileInfo still identify the same
+		// backing directory (e.g. an alias), the backing identity blocks
+		// immediately. Otherwise snapshot the candidates for the
+		// unlocked target comparison below.
+		var targetCandidates []reservationSnapshot
 		if !busy {
-			// Resetting owner whose key representation changed during the
-			// removal (the reservation still keys the old path while the
-			// caller requests the now-missing store): match the logical
-			// store by resolved directory, but never by a shared ancestor
-			// alone (which would block an unrelated sibling). When the
-			// caller's and the owner's FileInfo still identify the same
-			// backing directory (e.g. an alias), the backing identity blocks
-			// immediately.
 			for _, candidate := range storeReservations {
 				if candidate.resetting && sameBackingIdentity(info, candidate.info, tail, candidate.tail) {
 					current, busy = candidate, true
 					break
 				}
 				if candidate.resetting || candidate.tail != tail {
-					same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
-					if targetErr != nil {
-						// Identity inspection failed for a pair that
-						// could be the same store while it resets:
-						// wait for the reset (busy) instead of
-						// surfacing the probe error from Start.
-						storeReserveMu.Unlock()
-						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
-					}
-					if same {
-						current, busy = candidate, true
-						break
-					}
+					targetCandidates = append(targetCandidates, reservationSnapshot{
+						key:           "",
+						ptr:           candidate,
+						seq:           candidate.seq,
+						tail:          candidate.tail,
+						resetting:     candidate.resetting,
+						root:          candidate.root,
+						storeDir:      candidate.storeDir,
+						jetstreamPath: candidate.jetstreamPath,
+					})
 				}
 			}
 		}
-		// Revalidate before admitting or waiting: the info captured before
-		// the call (or before a wait) may be stale if the directory was
-		// replaced (e.g. a completed reset published a new inode). Re-stat
-		// and re-scan when uncontended or when a non-resetting match points
-		// to a displaced inode, so callers neither overwrite a live owner
-		// nor wait on a displaced one.
-		if fresh, statErr := os.Stat(root); statErr == nil {
-			staleMatch := busy && current != nil && !current.resetting && info != nil && !os.SameFile(fresh, info)
-			if !busy || staleMatch {
-				info = fresh
-				want = identityOf(fresh)
-				current, busy = (*storeReservation)(nil), false
-				for _, candidate := range storeReservations {
-					if !tailsMatch(candidate.tail, tail) {
+		storeReserveMu.Unlock()
+		// Phase 2 (unlocked): identity comparisons against the snapshot,
+		// each bounded so a stalled filesystem fails closed (busy)
+		// instead of blocking this caller indefinitely. A timeout is
+		// inconclusive, never proof that the stores differ.
+		if !busy {
+			for _, snap := range targetCandidates {
+				cand := &storeReservation{
+					tail:          snap.tail,
+					resetting:     snap.resetting,
+					root:          snap.root,
+					storeDir:      snap.storeDir,
+					jetstreamPath: snap.jetstreamPath,
+				}
+				same, targetErr := boundedSameReservationTargetE(cand, storeDir, logicalJS, probeDeadlineFor(deadline))
+				if targetErr != nil {
+					// Identity inspection failed (or timed out) for a
+					// pair that could be the same store while it
+					// resets: wait for the reset (busy) instead of
+					// surfacing the probe error from Start. A timeout
+					// aborted the whole comparison before its own
+					// plausibility gate could run, so re-apply that
+					// gate here: unrelated stores are not blocked.
+					plausible, _ := candidateSharesPlausibleTarget(snap.storeDir, storeDir, snap.tail, tailOfStoreDir(storeDir))
+					if !plausible {
 						continue
 					}
-					if (want != (identityKey{}) && candidate.identity == want) || (candidate.info != nil && os.SameFile(fresh, candidate.info)) {
-						current, busy = candidate, true
-						break
+					return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+				}
+				if same {
+					current, busy = snap.ptr, true
+					break
+				}
+			}
+		}
+		// Phase 3 (locked): revalidate before admitting or waiting. A
+		// mutation of a probed candidate during the unlocked window
+		// forces a fresh scan; the info captured before
+		// the call (or before a wait) may also be stale if the directory
+		// was replaced (e.g. a completed reset published a new inode),
+		// so re-stat and re-scan when uncontended or when a
+		// non-resetting match points to a displaced inode, so callers
+		// neither overwrite a live owner nor wait on a displaced one.
+		// The re-stat runs unlocked (its result only decides whether a
+		// locked rescan happens) so no filesystem call holds the mutex.
+		if !busy || (current != nil && !current.resetting && info != nil) {
+			if fresh, statErr := os.Stat(root); statErr == nil {
+				staleMatch := busy && current != nil && !current.resetting && info != nil && !os.SameFile(fresh, info)
+				if !busy || staleMatch {
+					info = fresh
+					want = identityOf(fresh)
+				}
+			}
+		}
+		storeReserveMu.Lock()
+		if waited && !time.Now().Before(deadline) {
+			storeReserveMu.Unlock()
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
+		// Scoped revalidation: a probed candidate that mutated or was
+		// removed during the unlocked window invalidates the snapshot
+		// (rescan from scratch); unrelated reservations churning do
+		// not. A busy match whose owner released mid-probe is likewise
+		// rescanned rather than waited on, since its done channel may
+		// already be closed with a stale identity.
+		staleSnapshot := false
+		if busy && current != nil {
+			if _, stillThere := func() (*storeReservation, bool) {
+				for _, c := range storeReservations {
+					if c == current {
+						return c, true
 					}
 				}
-				if !busy {
-					for _, candidate := range storeReservations {
-						if candidate.resetting && sameBackingIdentity(fresh, candidate.info, tail, candidate.tail) {
-							current, busy = candidate, true
-							break
-						}
-						if candidate.resetting || candidate.tail != tail {
-							same, targetErr := sameReservationTargetE(candidate, storeDir, logicalJS)
-							if targetErr != nil {
-								storeReserveMu.Unlock()
-								return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
-							}
-							if same {
-								current, busy = candidate, true
-								break
-							}
-						}
-					}
+				return nil, false
+			}(); !stillThere {
+				staleSnapshot = true
+			}
+		}
+		if !staleSnapshot {
+			for _, snap := range targetCandidates {
+				if snap.ptr == nil || snap.ptr.seq != snap.seq {
+					staleSnapshot = true
+					break
+				}
+			}
+		}
+		if staleSnapshot {
+			storeReserveMu.Unlock()
+			if !time.Now().Before(deadline) {
+				return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+			}
+			continue
+		}
+		// Recompute busy from the (possibly refreshed) backing identity
+		// against the live map.
+		if !busy && info != nil {
+			_, tailNow, _ := strings.Cut(dir, "\x00")
+			wantNow := identityOf(info)
+			for _, candidate := range storeReservations {
+				if !tailsMatch(candidate.tail, tailNow) {
+					continue
+				}
+				if (wantNow != (identityKey{}) && candidate.identity == wantNow) || (candidate.info != nil && os.SameFile(info, candidate.info)) {
+					current, busy = candidate, true
+					break
 				}
 			}
 		}
@@ -2240,6 +2430,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			storeReserveMu.Lock()
 			if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 				existing.resetting = true
+				existing.seq++
 			}
 			storeReserveMu.Unlock()
 			// Verify the sync prerequisites on the existing ancestor
@@ -2400,6 +2591,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						existing.identity = identityOf(info)
 						existing.storeDir = resolvedDir
 						existing.jetstreamPath = resolvedJS
+						existing.seq++
 					}
 					storeReserveMu.Unlock()
 				}
@@ -2507,6 +2699,59 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						continue
 					}
+					// Unlocked probe phase: stat the JetStream child and run
+					// the resetting-target identity comparisons against a
+					// snapshot taken under the mutex. Neither the stat nor
+					// the comparisons may run under storeReserveMu: a
+					// stalled filesystem would block reservation
+					// acquisition and release for every store (and the
+					// deadline checks behind them). Each comparison is
+					// bounded; a timeout fails closed (busy) below instead
+					// of treating the stores as proven different.
+					freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+					var resettingSnaps []reservationSnapshot
+					storeReserveMu.Lock()
+					for _, snap := range snapshotAliasCandidatesLocked() {
+						if snap.ptr == reservation || snap.ptr == nil {
+							continue
+						}
+						if snap.resetting {
+							resettingSnaps = append(resettingSnaps, snap)
+						}
+					}
+					storeReserveMu.Unlock()
+					probeConflict := false
+					if freshJSErr == nil {
+						for _, snap := range resettingSnaps {
+							cand := &storeReservation{
+								tail:          snap.tail,
+								resetting:     snap.resetting,
+								root:          snap.root,
+								storeDir:      snap.storeDir,
+								jetstreamPath: snap.jetstreamPath,
+							}
+							same, targetErr := boundedSameReservationTargetE(cand, storeDir, publishJS, probeDeadlineFor(time.Time{}))
+							if targetErr != nil {
+								// The bounded comparison timed out or
+								// errored before deciding. Fail closed
+								// only for a pair that could plausibly
+								// denote the same store (the same gate
+								// the unbounded comparison applies to
+								// its sub-errors); an unrelated resetting
+								// store must not block this publication.
+								plausible, _ := candidateSharesPlausibleTarget(snap.storeDir, storeDir, snap.tail, tailOfStoreDir(storeDir))
+								if plausible {
+									probeConflict = true
+									break
+								}
+								continue
+							}
+							if same {
+								probeConflict = true
+								break
+							}
+						}
+					}
 					storeReserveMu.Lock()
 					// Re-check the captured revisions/epochs atomically
 					// with the publication below: a same-target release
@@ -2514,6 +2759,27 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// hold must retry with a fresh snapshot instead of
 					// publishing the stale one.
 					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) {
+						storeReserveMu.Unlock()
+						if attempt == 3 {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						if !reregisterWatch() {
+							break
+						}
+						continue
+					}
+					probedChanged := false
+					for _, snap := range resettingSnaps {
+						if reservationChangedSinceLocked(snap) {
+							probedChanged = true
+							break
+						}
+					}
+					if probedChanged {
+						// A probed reservation changed while probing
+						// unlocked: retry with a fresh snapshot so the
+						// conflict scan runs against current state.
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -2543,50 +2809,36 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						continue
 					}
 					{
-						// Check backing-identity conflicts under the mutex
-						// on every publication, even when newKey equals
-						// reservationKey (e.g. a directory replaced in
-						// place). The identity snapshot itself was taken
-						// before this lock hold, but the watch registered
-						// before it guarantees any intervening same-target
-						// publication is caught by the revision check
-						// above, and the displaced-reservation check
-						// catches a replacement published under a
-						// distinct key in the same window.
-						// Refresh the snapshot under this lock hold before
-						// the conflict scan: validation passed, but the
-						// directory may have been replaced after the
-						// pre-lock stat by a path the watches could not
-						// see. Comparing the current identity against
-						// other reservations fails busy against a live
-						// replacement instead of publishing the stale one.
-						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+						// Backing-identity conflicts were probed unlocked
+						// above (stat + resetting-target comparisons) and
+						// are committed here under the mutex only after
+						// the revision/epoch re-checks: any
+						// intervening same-target publication is caught
+						// by those checks, and the displaced-reservation
+						// check catches a replacement published under a
+						// distinct key in the same window. Comparing the
+						// current identity against other reservations
+						// fails busy against a live replacement instead
+						// of publishing the stale snapshot.
 						if freshJSErr != nil {
 							moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
 						} else {
 							newInfo = freshJSInfo
-							newID := identityOf(newInfo)
-							for _, candidate := range storeReservations {
-								if candidate == existing || candidate == nil {
-									continue
-								}
-								if candidate.resetting {
-									same, targetErr := sameReservationTargetE(candidate, storeDir, publishJS)
-									if targetErr != nil {
+							if probeConflict {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							} else {
+								newID := identityOf(newInfo)
+								for _, candidate := range storeReservations {
+									if candidate == existing || candidate == nil {
+										continue
+									}
+									if !tailsMatch(candidate.tail, publishTail) {
+										continue
+									}
+									if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 										break
 									}
-									if same {
-										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-										break
-									}
-								}
-								if !tailsMatch(candidate.tail, publishTail) {
-									continue
-								}
-								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
-									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-									break
 								}
 							}
 						}
@@ -2616,6 +2868,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									deleteReservationsRevLocked(sourceKey)
 								}
 								bumpReservationsRevLocked(publishKey)
+								existing.seq++
 								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 								movedKey := reservationKey
 								prevRelease := releaseStore
@@ -2641,6 +2894,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							existing.identity = newID
 							existing.storeDir = storeDir
 							existing.jetstreamPath = publishJS
+							existing.seq++
 							if cfg.ClearData && explicitStoreDir {
 								existing.resetting = false
 							}
