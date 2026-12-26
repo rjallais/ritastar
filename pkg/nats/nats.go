@@ -319,19 +319,33 @@ type EmbeddedServer struct {
 var (
 	storeReserveMu    sync.Mutex
 	storeReservations = map[string]*storeReservation{}
-	// storeReservationsRev is bumped under storeReserveMu on every
-	// reservation-map mutation. Publication snapshots the filesystem
-	// before taking the mutex and re-checks the revision under it, so a
-	// reset that completed (and published a new identity) in between is
-	// detected instead of publishing the stale snapshot over it.
-	storeReservationsRev uint64
+	// storeReservationsRev tracks reservation-map mutations per
+	// reservation-key tail, bumped under storeReserveMu. Publication
+	// snapshots the filesystem before taking the mutex and re-checks
+	// only its own tail's revision under it, so a reset that completed
+	// (and published a new identity) for the same tail in between is
+	// detected instead of publishing the stale snapshot over it, while
+	// inserts, releases, and key moves on unrelated stores (other
+	// tails) cannot invalidate the snapshot.
+	storeReservationsRev = map[string]uint64{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
 
-// bumpReservationsRevLocked records a reservation-map mutation. Callers
+// bumpReservationsRevLocked records a reservation-map mutation for
+// tail. Callers must hold storeReserveMu.
+func bumpReservationsRevLocked(tail string) {
+	if storeReservationsRev == nil {
+		storeReservationsRev = map[string]uint64{}
+	}
+	storeReservationsRev[tail]++
+}
+
+// reservationsRevForTail returns the current revision for tail. Callers
 // must hold storeReserveMu.
-func bumpReservationsRevLocked() { storeReservationsRev++ }
+func reservationsRevForTail(tail string) uint64 {
+	return storeReservationsRev[tail]
+}
 
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
 // caller commits to waiting on a busy reservation. Test-only
@@ -1369,13 +1383,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if !busy {
 				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 				storeReservations[mapKey] = reservation
-				bumpReservationsRevLocked()
+				bumpReservationsRevLocked(reservation.tail)
 				storeReserveMu.Unlock()
 				return reservation, func() {
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
-						bumpReservationsRevLocked()
+						bumpReservationsRevLocked(reservation.tail)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -1784,26 +1798,31 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// cleanup behind this store's I/O on the ordinary
 				// uncontended startup path. Only the map and reservation
 				// fields are mutated under the lock below.
+				_, publishTail, _ := strings.Cut(newKey, "\x00")
 				publishJS := logicalJetstreamPath(storeDir)
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				storeReserveMu.Lock()
-				publishRev := storeReservationsRev
+				publishRev := reservationsRevForTail(publishTail)
 				storeReserveMu.Unlock()
-				// Re-resolve and re-stat until the reservation map is
-				// stable across the snapshot window: a concurrent reset
-				// that publishes a new identity in between must not be
-				// overwritten by this stale snapshot. The final revision
-				// comparison and the publication itself run inside this
-				// bounded loop under a single lock hold: an unrelated
+				// Re-resolve and re-stat until this tail's reservation
+				// revision is stable across the snapshot window: a
+				// concurrent reset that publishes a new identity for
+				// the same tail in between must not be overwritten by
+				// this stale snapshot. The final revision comparison
+				// and the publication itself run inside this bounded
+				// loop under a single lock hold: a same-tail
 				// reservation change between the snapshot and the lock
-				// retries with a fresh snapshot instead of failing busy,
-				// while actual target conflicts below still fail busy at
-				// once. Bounded retries keep a pathological pin from
-				// spinning forever; on exhaustion publication fails busy.
+				// retries with a fresh snapshot instead of failing
+				// busy, while reservation churn on unrelated tails
+				// (other stores) leaves the snapshot valid, and actual
+				// target conflicts below still fail busy at once.
+				// Bounded retries keep a pathological same-tail pin
+				// from spinning forever; on exhaustion publication
+				// fails busy.
 				var moveErr error
 				for attempt := 0; attempt < 4; attempt++ {
 					storeReserveMu.Lock()
-					if storeReservationsRev != publishRev {
+					if reservationsRevForTail(publishTail) != publishRev {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -1812,7 +1831,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						publishJS = logicalJetstreamPath(storeDir)
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						storeReserveMu.Lock()
-						publishRev = storeReservationsRev
+						publishRev = reservationsRevForTail(publishTail)
 						storeReserveMu.Unlock()
 						continue
 					}
@@ -1825,7 +1844,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						} else {
 							newInfo = freshJSInfo
 							newID := identityOf(newInfo)
-							_, targetTail, _ := strings.Cut(newKey, "\x00")
 							for _, candidate := range storeReservations {
 								if candidate == existing || candidate == nil {
 									continue
@@ -1841,7 +1859,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 										break
 									}
 								}
-								if !tailsMatch(candidate.tail, targetTail) {
+								if !tailsMatch(candidate.tail, publishTail) {
 									continue
 								}
 								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
@@ -1870,7 +1888,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								delete(storeReservations, reservationKey)
 								reservationKey = targetKey
 								storeReservations[reservationKey] = existing
-								bumpReservationsRevLocked()
+								bumpReservationsRevLocked(publishTail)
 								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 								movedKey := reservationKey
 								prevRelease := releaseStore
@@ -1878,7 +1896,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									storeReserveMu.Lock()
 									if storeReservations[movedKey] == existing {
 										delete(storeReservations, movedKey)
-										bumpReservationsRevLocked()
+										bumpReservationsRevLocked(existing.tail)
 									}
 									existing.closeOnce.Do(func() {
 										close(existing.done)

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1658,5 +1659,107 @@ func TestProbeNormalizationAmbiguousNonDirectoryPrefix(t *testing.T) {
 	}
 	if probeFoldsOrInconclusive(filepath.Join(blocker, "store")) {
 		t.Fatal("case-fold probe on a non-directory prefix reported ambiguous")
+	}
+}
+
+// Publication revisions are scoped per reservation-key tail: churn on
+// unrelated stores (other tails) must not invalidate a publication
+// snapshot, while churn on the same tail must still be detected. The
+// global revision let unrelated inserts/releases exhaust the bounded
+// publication retries and fail busy (and, for ClearData, after the
+// store had already been removed and recreated).
+func TestReservationsRevScopedByTail(t *testing.T) {
+	// Not parallel: asserts process-wide reservation revision state.
+	storeReserveMu.Lock()
+	publishTail := "."
+	otherTail := "jetstream"
+	basePublish := reservationsRevForTail(publishTail)
+	baseOther := reservationsRevForTail(otherTail)
+	storeReserveMu.Unlock()
+
+	// Unrelated-tail churn: insert and release reservations whose
+	// tails differ from the publishing tail.
+	for i := 0; i < 5; i++ {
+		key := fmt.Sprintf("unrelated-%d\x00%s", i, otherTail)
+		res, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("unrelated-%d", i))
+		if err != nil {
+			t.Fatalf("reserveStore unrelated %d: %v", i, err)
+		}
+		if res.tail != otherTail {
+			t.Fatalf("unrelated reservation tail = %q, want %q", res.tail, otherTail)
+		}
+		release()
+	}
+
+	storeReserveMu.Lock()
+	gotPublish := reservationsRevForTail(publishTail)
+	gotOther := reservationsRevForTail(otherTail)
+	storeReserveMu.Unlock()
+	if gotPublish != basePublish {
+		t.Fatalf("unrelated-tail churn bumped publish tail revision %d -> %d, want unchanged", basePublish, gotPublish)
+	}
+	if gotOther <= baseOther {
+		t.Fatalf("same-tail churn did not bump revision %d -> %d, want increase", baseOther, gotOther)
+	}
+
+	// Same-tail churn is still detected.
+	_, release, _, err := reserveStore("same-tail\x00.", nil, time.Second, "same-tail")
+	if err != nil {
+		t.Fatalf("reserveStore same-tail: %v", err)
+	}
+	release()
+	storeReserveMu.Lock()
+	gotPublish = reservationsRevForTail(publishTail)
+	storeReserveMu.Unlock()
+	if gotPublish <= basePublish {
+		t.Fatalf("same-tail churn did not bump publish tail revision %d -> %d, want increase", basePublish, gotPublish)
+	}
+}
+
+// End to end: a ClearData start whose publication window overlaps
+// heavy unrelated-store churn must still succeed instead of failing
+// busy after the old store was removed and recreated.
+func TestStartClearDataSucceedsUnderUnrelatedReservationChurn(t *testing.T) {
+	// Not parallel: churns the process-wide reservation map.
+	dir := filepath.Join(t.TempDir(), "nats")
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			key := fmt.Sprintf("churn-%d\x00jetstream", i)
+			if _, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("churn-%d", i)); err == nil {
+				release()
+			}
+		}
+	}()
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	// Seed data so ClearData has something to remove.
+	if err := os.MkdirAll(filepath.Join(dir, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "jetstream", "seed.txt"), []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := Start(Config{StoreDir: dir, ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatalf("Start(ClearData) under unrelated churn: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if info, err := os.Stat(filepath.Join(dir, "jetstream")); err != nil || !info.IsDir() {
+		t.Fatalf("jetstream dir: info=%v err=%v, want existing directory", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "jetstream", "seed.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("seed file after ClearData: err=%v, want not-exist (store was cleared)", err)
 	}
 }
