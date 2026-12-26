@@ -351,6 +351,15 @@ func reservationsRevForKey(key string) uint64 {
 	return storeReservationsRev[key]
 }
 
+// deleteReservationsRevLocked retires key's revision entry. Callers must
+// hold storeReserveMu. Only used when no reservation remains under the
+// key and no publisher can be mid-snapshot on it (release paths): a
+// publisher that already captured the revision holds the reservation
+// itself, so its key is still present and never retired under it.
+func deleteReservationsRevLocked(key string) {
+	delete(storeReservationsRev, key)
+}
+
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
 // caller commits to waiting on a busy reservation. Test-only
 // instrumentation for deterministic wait-boundary synchronization.
@@ -1428,7 +1437,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
-						bumpReservationsRevLocked(mapKey)
+						deleteReservationsRevLocked(mapKey)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -1937,7 +1946,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									storeReserveMu.Lock()
 									if storeReservations[movedKey] == existing {
 										delete(storeReservations, movedKey)
-										bumpReservationsRevLocked(movedKey)
+										deleteReservationsRevLocked(movedKey)
 									}
 									existing.closeOnce.Do(func() {
 										close(existing.done)
@@ -1950,8 +1959,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							}
 						}
 						if moveErr == nil {
+							// A same-key publication can still change the backing
+							// identity or complete a reset (newKey == reservationKey):
+							// bump this key's revision so a concurrent publisher that
+							// snapshotted the old identity retries instead of
+							// publishing its stale snapshot over the refresh.
+							newID := identityOf(newInfo)
+							if newID != existing.identity || (cfg.ClearData && explicitStoreDir && existing.resetting) {
+								bumpReservationsRevLocked(publishKey)
+							}
 							existing.info = newInfo
-							existing.identity = identityOf(newInfo)
+							existing.identity = newID
 							existing.storeDir = storeDir
 							existing.jetstreamPath = publishJS
 							if cfg.ClearData && explicitStoreDir {

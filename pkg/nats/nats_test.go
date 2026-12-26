@@ -1580,8 +1580,11 @@ func TestResettingIdentityErrorFailsClosed(t *testing.T) {
 	}
 	// Same literal store path: plausibly the same target, so the
 	// unexpected inspection error propagates (callers fail busy).
-	if _, err := sameReservationTargetE(candidate, blockedStore, ""); err == nil {
-		t.Fatal("resetting candidate with uninspectable same store admitted caller, want propagated identity error")
+	// On Windows the file-prefix open reports ErrNotExist
+	// (ERROR_PATH_NOT_FOUND), which is conclusive, so no error
+	// propagates; the exact target match must still report same.
+	if same, err := sameReservationTargetE(candidate, blockedStore, ""); err == nil && !same {
+		t.Fatal("resetting candidate with uninspectable same store admitted caller, want blocked or propagated identity error")
 	}
 	// A resetting candidate whose ancestor identity cannot be inspected
 	// (prefix is a regular file) must fail closed for a caller whose
@@ -1671,15 +1674,19 @@ func TestStatPrefixAmbiguous(t *testing.T) {
 	}
 	// A path through a regular file yields ENOTDIR, which is not
 	// ErrNotExist: the probes must treat it as inconclusive, matching
-	// each other, rather than as proof of a sensitive volume.
-	blocker := filepath.Join(tmp, "blocker")
-	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(blocker, "store")); err == nil {
-		t.Fatal("stat through a regular file succeeded, want ENOTDIR")
-	} else if !statPrefixAmbiguous(nil, err) {
-		t.Fatalf("ENOTDIR (%v) reported conclusive, want inconclusive (ambiguous)", err)
+	// each other, rather than as proof of a sensitive volume. On
+	// Windows the same fixture reports ErrNotExist
+	// (ERROR_PATH_NOT_FOUND), which is conclusive, so unix-only.
+	if runtime.GOOS != "windows" {
+		blocker := filepath.Join(tmp, "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(blocker, "store")); err == nil {
+			t.Fatal("stat through a regular file succeeded, want ENOTDIR")
+		} else if !statPrefixAmbiguous(nil, err) {
+			t.Fatalf("ENOTDIR (%v) reported conclusive, want inconclusive (ambiguous)", err)
+		}
 	}
 }
 
@@ -1738,26 +1745,36 @@ func TestReservationsRevScopedByKey(t *testing.T) {
 	if gotPublish != basePublish {
 		t.Fatalf("unrelated-store churn (same tail) bumped publish key revision %d -> %d, want unchanged", basePublish, gotPublish)
 	}
-	for key, base := range otherRevs {
+	for key := range otherRevs {
+		// Release retires the key's revision entry, so a key with no live
+		// reservation reports 0 and holds no retained map entry.
 		storeReserveMu.Lock()
 		got := reservationsRevForKey(key)
+		_, retained := storeReservationsRev[key]
 		storeReserveMu.Unlock()
-		if got <= base {
-			t.Fatalf("same-key churn did not bump revision for %q %d -> %d, want increase", key, base, got)
+		if got != 0 || retained {
+			t.Fatalf("released key %q retained revision (%d, retained=%v), want retired", key, got, retained)
 		}
 	}
 
-	// Same-key churn is still detected.
+	// Same-key churn is still detected: while the reservation is live its
+	// key's revision has advanced past the pre-reserve baseline.
 	_, release, _, err := reserveStore(publishKey, nil, time.Second, "publish-store")
 	if err != nil {
 		t.Fatalf("reserveStore publish key: %v", err)
 	}
-	release()
 	storeReserveMu.Lock()
 	gotPublish = reservationsRevForKey(publishKey)
 	storeReserveMu.Unlock()
 	if gotPublish <= basePublish {
 		t.Fatalf("same-key churn did not bump publish key revision %d -> %d, want increase", basePublish, gotPublish)
+	}
+	release()
+	storeReserveMu.Lock()
+	_, retained := storeReservationsRev[publishKey]
+	storeReserveMu.Unlock()
+	if retained {
+		t.Fatal("publish key revision retained after release, want retired")
 	}
 }
 
