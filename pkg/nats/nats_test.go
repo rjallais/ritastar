@@ -1456,3 +1456,74 @@ func TestResettingMissingStoreDoesNotBlockAncestorJetstreamAlias(t *testing.T) {
 	}
 	releaseB()
 }
+
+// A caller whose jetstream child is a dangling symlink to a case-variant
+// spelling of the resetting store's target must wait out the reset: its
+// literal jetstream path sits under its own wrapper, so only the resolved
+// logical target can match the resetting owner's target.
+func TestClearDataResetAbsentDanglingCaseVariantSymlinkBlocked(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	// Gate on the volume folding case, checked independently of the
+	// production probe (as in TestClearDataResetAbsentCaseVariantBlocked).
+	probeDir := filepath.Join(base, "ProbeDir")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	probeFile := filepath.Join(probeDir, "CaseProbeFile")
+	if err := os.WriteFile(probeFile, []byte("probe"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	flippedFile := filepath.Join(probeDir, flipCase("CaseProbeFile"))
+	probeInfo, probeErr := os.Stat(probeFile)
+	flippedInfo, flippedErr := os.Stat(flippedFile)
+	volumeFolds := probeErr == nil && flippedErr == nil && os.SameFile(probeInfo, flippedInfo)
+	if !volumeFolds {
+		t.Skip("volume is case-sensitive; absent case-variant matching does not apply")
+	}
+	if !volumeFoldsCase(probeDir) {
+		t.Fatal("production case-fold probe disagrees with independent volume check")
+	}
+
+	upper := filepath.Join(base, "Store")
+	if err := os.MkdirAll(filepath.Join(upper, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kUpper, iUpper := storeReservationKey(upper)
+	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	if err != nil {
+		t.Fatalf("reserve upper: %v", err)
+	}
+	defer releaseUpper()
+
+	// The competing caller: its own wrapper exists, and its jetstream child
+	// is a dangling symlink to the case-variant spelling of the resetting
+	// store's jetstream target.
+	caller := filepath.Join(base, "caller")
+	if err := os.MkdirAll(caller, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lowerTarget := filepath.Join(base, "store", "jetstream")
+	if err := os.Symlink(lowerTarget, filepath.Join(caller, "jetstream")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	kCaller, iCaller := storeReservationKey(caller)
+	if iCaller == nil {
+		t.Fatal("caller captured no backing info")
+	}
+
+	storeReserveMu.Lock()
+	if existing := storeReservations[kUpper]; existing == rUpper {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	clearResetIdentity(kUpper, rUpper)
+	if err := os.RemoveAll(upper); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, _, _, err := reserveStore(kCaller, iCaller, 10*time.Millisecond, caller); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("dangling case-variant symlink start bypassed resetting reservation: %v", err)
+	}
+}

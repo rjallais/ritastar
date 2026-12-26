@@ -666,8 +666,13 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	_, callStoreErr := os.Stat(callStore)
 	_, candJSErr := os.Stat(candJS)
 	_, callJSErr := os.Stat(callJS)
-	wrappersAbsent := candStoreErr != nil && callStoreErr != nil
-	targetsAbsent := candJSErr != nil && callJSErr != nil
+	// Only a genuine non-existence result counts as absence. Permission or
+	// I/O errors on a live store must not be misread as a removed target
+	// (the same rule probeCaseFolding documents): they can only make the
+	// absent-target shortcut below decline, leaving the exact and live
+	// identity matches to decide.
+	wrappersAbsent := errors.Is(candStoreErr, os.ErrNotExist) && errors.Is(callStoreErr, os.ErrNotExist)
+	targetsAbsent := errors.Is(candJSErr, os.ErrNotExist) && errors.Is(callJSErr, os.ErrNotExist)
 	if !wrappersAbsent && !targetsAbsent {
 		return false
 	}
@@ -676,10 +681,20 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 	// owner's root folds onto the caller's jetstream path only when the
 	// owner's tail identifies the root itself; otherwise the reconstructed
 	// target must be used (see resetTargetPath).
+	// The caller's resolved JetStream target must be compared too: a
+	// caller whose jetstream child is a dangling symlink to a case-variant
+	// spelling of the resetting target has a literal callJS under its own
+	// wrapper, so parentFoldsCase on the literal pairs (whose existing
+	// prefixes differ) and the exact-string check both miss it, admitting
+	// the start to fail later at MkdirAll with EEXIST instead of waiting
+	// out the reset with errStoreBusy.
+	callLogicalJS := logicalJetstreamPath(storeDir)
 	pairs := [][2]string{
 		{candJS, callJS},
 		{candidate.jetstreamPath, callJS},
 		{resetTargetPath(candidate), callJS},
+		{candidate.jetstreamPath, callLogicalJS},
+		{resetTargetPath(candidate), callLogicalJS},
 	}
 	if wrappersAbsent {
 		pairs = append(pairs, [2]string{candStore, callStore}, [2]string{resetTargetPath(candidate), callStore})
@@ -974,6 +989,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 	deadline := time.Now().Add(timeout)
 	waited := false
 	for {
+		// Resolve the logical JetStream path before taking the
+		// process-wide reservation mutex: the resolution walks symlinks
+		// on disk, and holding the mutex across it would stall unrelated
+		// stores (and reservation cleanup) behind this store's I/O on
+		// the ordinary uncontended startup path.
+		logicalJS := logicalJetstreamPath(storeDir)
 		storeReserveMu.Lock()
 		if waited && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
@@ -1087,7 +1108,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				}
 			}
 			if !busy {
-				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJetstreamPath(storeDir)}
+				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 				storeReservations[mapKey] = reservation
 				storeReserveMu.Unlock()
 				return reservation, func() {
