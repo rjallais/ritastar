@@ -1583,6 +1583,18 @@ func TestResettingIdentityErrorFailsClosed(t *testing.T) {
 	if _, err := sameReservationTargetE(candidate, blockedStore, ""); err == nil {
 		t.Fatal("resetting candidate with uninspectable same store admitted caller, want propagated identity error")
 	}
+	// A resetting candidate whose ancestor identity cannot be inspected
+	// (prefix is a regular file) must fail closed for a caller whose
+	// missing suffix could denote the same store, instead of the
+	// ancestor error being misread as proof the stores differ. On
+	// Windows opening the file prefix reports ErrInvalid (conclusive),
+	// so this sub-case is unix-only.
+	if runtime.GOOS != "windows" {
+		inconclusive := &storeReservation{resetting: true, storeDir: filepath.Join(blocker, "store"), root: filepath.Join(blocker, "store"), tail: "."}
+		if _, err := sameReservationTargetE(inconclusive, filepath.Join(tmp, "store"), ""); err == nil {
+			t.Fatal("resetting candidate with uninspectable ancestor admitted matching-suffix caller, want propagated identity error")
+		}
+	}
 	// A genuinely absent resetting target is still a conclusive nonmatch
 	// for an unrelated live store.
 	absentCandidate := &storeReservation{resetting: true, storeDir: filepath.Join(tmp, "gone"), root: filepath.Join(tmp, "gone"), tail: "."}
@@ -1594,18 +1606,44 @@ func TestResettingIdentityErrorFailsClosed(t *testing.T) {
 func TestCandidateSharesPlausibleTarget(t *testing.T) {
 	t.Parallel()
 	tmp := t.TempDir()
-	if !candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "a", "jetstream"), ".", ".") {
+	plausible := func(a, b string) bool {
+		got, err := candidateSharesPlausibleTarget(a, b, ".", ".")
+		if err != nil {
+			t.Fatalf("candidateSharesPlausibleTarget(%q, %q) error: %v", a, b, err)
+		}
+		return got
+	}
+	if !plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "a", "jetstream")) {
 		t.Fatal("exact-equal paths not plausible")
 	}
-	if !candidateSharesPlausibleTarget(filepath.Join(tmp, "Store", "jetstream"), filepath.Join(tmp, "store", "jetstream"), ".", ".") {
+	if !plausible(filepath.Join(tmp, "Store", "jetstream"), filepath.Join(tmp, "store", "jetstream")) {
 		t.Fatal("fold-equal suffixes under shared ancestor not plausible")
 	}
-	if candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "b", "jetstream"), ".", ".") {
+	if plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(tmp, "b", "jetstream")) {
 		t.Fatal("unrelated suffixes under shared ancestor marked plausible")
 	}
 	other := t.TempDir()
-	if candidateSharesPlausibleTarget(filepath.Join(tmp, "a", "jetstream"), filepath.Join(other, "a", "jetstream"), ".", ".") {
+	if plausible(filepath.Join(tmp, "a", "jetstream"), filepath.Join(other, "a", "jetstream")) {
 		t.Fatal("paths under different existing prefixes marked plausible")
+	}
+	// Inconclusive ancestor identity: one prefix is a regular file, so
+	// opening it for identity fails unexpectedly (ENOTDIR on unix). The
+	// verdict must propagate that error when the missing suffixes could
+	// match, and stay a conclusive nonmatch when they cannot, so an
+	// unrelated suffix is never blocked by another store's error.
+	if runtime.GOOS != "windows" {
+		blocker := filepath.Join(tmp, "blocker")
+		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := candidateSharesPlausibleTarget(filepath.Join(blocker, "store"), filepath.Join(tmp, "store"), ".", ".")
+		if err == nil || !got {
+			t.Fatalf("matching suffixes with uninspectable ancestor = (%v, %v), want (true, propagated error)", got, err)
+		}
+		got, err = candidateSharesPlausibleTarget(filepath.Join(blocker, "store"), filepath.Join(tmp, "other"), ".", ".")
+		if err == nil || got {
+			t.Fatalf("incompatible suffixes with uninspectable ancestor = (%v, %v), want (false, propagated error)", got, err)
+		}
 	}
 }
 
@@ -1662,57 +1700,64 @@ func TestProbeNormalizationAmbiguousNonDirectoryPrefix(t *testing.T) {
 	}
 }
 
-// Publication revisions are scoped per reservation-key tail: churn on
-// unrelated stores (other tails) must not invalidate a publication
-// snapshot, while churn on the same tail must still be detected. The
-// global revision let unrelated inserts/releases exhaust the bounded
-// publication retries and fail busy (and, for ClearData, after the
-// store had already been removed and recreated).
-func TestReservationsRevScopedByTail(t *testing.T) {
+// Publication revisions are scoped per full reservation key: churn on
+// unrelated stores must not invalidate a publication snapshot, while
+// churn on the same key must still be detected. Scoping by tail alone
+// is not enough because every initialized store carries tail ".", so
+// distinct initialized stores would still share one revision and could
+// exhaust the bounded publication retries (and, for ClearData, fail
+// busy after the old store was removed and recreated).
+func TestReservationsRevScopedByKey(t *testing.T) {
 	// Not parallel: asserts process-wide reservation revision state.
 	storeReserveMu.Lock()
-	publishTail := "."
-	otherTail := "jetstream"
-	basePublish := reservationsRevForTail(publishTail)
-	baseOther := reservationsRevForTail(otherTail)
+	publishKey := "publish-store\x00."
+	basePublish := reservationsRevForKey(publishKey)
 	storeReserveMu.Unlock()
 
-	// Unrelated-tail churn: insert and release reservations whose
-	// tails differ from the publishing tail.
+	// Unrelated-store churn with the same "." tail every initialized
+	// store carries: distinct roots, so distinct keys.
+	otherRevs := make(map[string]uint64)
 	for i := 0; i < 5; i++ {
-		key := fmt.Sprintf("unrelated-%d\x00%s", i, otherTail)
+		key := fmt.Sprintf("unrelated-%d\x00.", i)
+		storeReserveMu.Lock()
+		otherRevs[key] = reservationsRevForKey(key)
+		storeReserveMu.Unlock()
 		res, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("unrelated-%d", i))
 		if err != nil {
 			t.Fatalf("reserveStore unrelated %d: %v", i, err)
 		}
-		if res.tail != otherTail {
-			t.Fatalf("unrelated reservation tail = %q, want %q", res.tail, otherTail)
+		if res.tail != "." {
+			t.Fatalf("unrelated reservation tail = %q, want %q", res.tail, ".")
 		}
 		release()
 	}
 
 	storeReserveMu.Lock()
-	gotPublish := reservationsRevForTail(publishTail)
-	gotOther := reservationsRevForTail(otherTail)
+	gotPublish := reservationsRevForKey(publishKey)
 	storeReserveMu.Unlock()
 	if gotPublish != basePublish {
-		t.Fatalf("unrelated-tail churn bumped publish tail revision %d -> %d, want unchanged", basePublish, gotPublish)
+		t.Fatalf("unrelated-store churn (same tail) bumped publish key revision %d -> %d, want unchanged", basePublish, gotPublish)
 	}
-	if gotOther <= baseOther {
-		t.Fatalf("same-tail churn did not bump revision %d -> %d, want increase", baseOther, gotOther)
+	for key, base := range otherRevs {
+		storeReserveMu.Lock()
+		got := reservationsRevForKey(key)
+		storeReserveMu.Unlock()
+		if got <= base {
+			t.Fatalf("same-key churn did not bump revision for %q %d -> %d, want increase", key, base, got)
+		}
 	}
 
-	// Same-tail churn is still detected.
-	_, release, _, err := reserveStore("same-tail\x00.", nil, time.Second, "same-tail")
+	// Same-key churn is still detected.
+	_, release, _, err := reserveStore(publishKey, nil, time.Second, "publish-store")
 	if err != nil {
-		t.Fatalf("reserveStore same-tail: %v", err)
+		t.Fatalf("reserveStore publish key: %v", err)
 	}
 	release()
 	storeReserveMu.Lock()
-	gotPublish = reservationsRevForTail(publishTail)
+	gotPublish = reservationsRevForKey(publishKey)
 	storeReserveMu.Unlock()
 	if gotPublish <= basePublish {
-		t.Fatalf("same-tail churn did not bump publish tail revision %d -> %d, want increase", basePublish, gotPublish)
+		t.Fatalf("same-key churn did not bump publish key revision %d -> %d, want increase", basePublish, gotPublish)
 	}
 }
 
@@ -1733,7 +1778,7 @@ func TestStartClearDataSucceedsUnderUnrelatedReservationChurn(t *testing.T) {
 				return
 			default:
 			}
-			key := fmt.Sprintf("churn-%d\x00jetstream", i)
+			key := fmt.Sprintf("churn-%d\x00.", i)
 			if _, release, _, err := reserveStore(key, nil, time.Second, fmt.Sprintf("churn-%d", i)); err == nil {
 				release()
 			}

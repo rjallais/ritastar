@@ -320,31 +320,35 @@ var (
 	storeReserveMu    sync.Mutex
 	storeReservations = map[string]*storeReservation{}
 	// storeReservationsRev tracks reservation-map mutations per
-	// reservation-key tail, bumped under storeReserveMu. Publication
-	// snapshots the filesystem before taking the mutex and re-checks
-	// only its own tail's revision under it, so a reset that completed
-	// (and published a new identity) for the same tail in between is
-	// detected instead of publishing the stale snapshot over it, while
-	// inserts, releases, and key moves on unrelated stores (other
-	// tails) cannot invalidate the snapshot.
+	// full reservation key (root and tail), bumped under
+	// storeReserveMu. Publication snapshots the filesystem before
+	// taking the mutex and re-checks only its own key's revision
+	// under it, so a reset that completed (and published a new
+	// identity) for the same store in between is detected instead
+	// of publishing the stale snapshot over it, while inserts,
+	// releases, and key moves on unrelated stores cannot invalidate
+	// the snapshot. Scoping by tail alone is not enough: every
+	// initialized store carries tail ".", so distinct stores would
+	// still share one revision and exhaust the bounded publication
+	// retries under churn.
 	storeReservationsRev = map[string]uint64{}
 )
 
 var errStoreBusy = errors.New("NATS store is busy")
 
 // bumpReservationsRevLocked records a reservation-map mutation for
-// tail. Callers must hold storeReserveMu.
-func bumpReservationsRevLocked(tail string) {
+// key (the full reservation key). Callers must hold storeReserveMu.
+func bumpReservationsRevLocked(key string) {
 	if storeReservationsRev == nil {
 		storeReservationsRev = map[string]uint64{}
 	}
-	storeReservationsRev[tail]++
+	storeReservationsRev[key]++
 }
 
-// reservationsRevForTail returns the current revision for tail. Callers
+// reservationsRevForKey returns the current revision for key. Callers
 // must hold storeReserveMu.
-func reservationsRevForTail(tail string) uint64 {
-	return storeReservationsRev[tail]
+func reservationsRevForKey(key string) uint64 {
+	return storeReservationsRev[key]
 }
 
 // reserveWaitProbe holds per-key listeners invoked when a reserveStore
@@ -610,23 +614,14 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 	if pathA == "" || pathB == "" {
 		return false, nil
 	}
-	fA, errA := openDirForIdentity(pathA)
-	if errA != nil {
-		if isUnexpectedIdentityError(errA) {
-			return false, errA
-		}
-		return false, nil
-	}
-	defer func() { _ = fA.Close() }()
-	fB, errB := openDirForIdentity(pathB)
-	if errB != nil {
-		if isUnexpectedIdentityError(errB) {
-			return false, errB
-		}
-		return false, nil
-	}
-	defer func() { _ = fB.Close() }()
-	fiA, errA := fA.Stat()
+	// Stat and close each handle in turn instead of holding both open:
+	// on Windows a delete-shared handle held across the second lookup
+	// keeps the first directory delete-pending, so a concurrent
+	// ClearData reset can remove it but then fail to recreate the
+	// store at the same path until this comparison returns. The
+	// FileInfo values remain comparable after Close, so releasing
+	// handle A before opening B loses no identity information.
+	fiA, errA := statDirForIdentity(pathA)
 	if errA != nil {
 		if isUnexpectedIdentityError(errA) {
 			return false, errA
@@ -636,7 +631,7 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 	if !fiA.IsDir() {
 		return false, nil
 	}
-	fiB, errB := fB.Stat()
+	fiB, errB := statDirForIdentity(pathB)
 	if errB != nil {
 		if isUnexpectedIdentityError(errB) {
 			return false, errB
@@ -647,6 +642,22 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 		return false, nil
 	}
 	return os.SameFile(fiA, fiB), nil
+}
+
+// statDirForIdentity opens path for identity, stats the opened handle,
+// and closes it before returning, so no delete-shared handle is
+// retained across a second lookup (see sameLiveFilesystemTargetE).
+func statDirForIdentity(path string) (os.FileInfo, error) {
+	f, err := openDirForIdentity(path)
+	if err != nil {
+		return nil, err
+	}
+	info, statErr := f.Stat()
+	_ = f.Close()
+	if statErr != nil {
+		return nil, statErr
+	}
+	return info, nil
 }
 
 func sameLiveFilesystemTarget(pathA, pathB string) bool {
@@ -685,36 +696,59 @@ func tailOfStoreDir(storeDir string) string {
 // the same store target, for gating fail-closed identity errors: exact
 // equality always qualifies; otherwise the paths must share the same
 // existing ancestor identity with fold- or normalization-equal missing
-// suffixes, or carry equal reservation tails under a shared ancestor.
-// Paths with different existing prefixes, or unrelated suffixes under a
-// shared ancestor, never qualify, so an unrelated store is not blocked
-// by another store's inspection error.
-func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) bool {
+// suffixes. Paths with different existing prefixes, or unrelated
+// suffixes under a shared ancestor, never qualify, so an unrelated
+// store is not blocked by another store's inspection error.
+//
+// When the ancestor identities cannot be compared (an unexpected
+// identity error) the result is inconclusive: the error is returned
+// together with a plausible verdict computed from the suffixes alone,
+// so callers fail closed only when the missing suffixes could match
+// under the fold/normalization rules. A conclusively different
+// ancestor, or incompatible suffixes, stays a conclusive nonmatch
+// with no error, so an unrelated suffix is never blocked.
+func candidateSharesPlausibleTarget(pathA, pathB, tailA, tailB string) (bool, error) {
 	if pathA == "" || pathB == "" {
-		return false
+		return false, nil
 	}
 	if pathA == pathB {
-		return true
+		return true, nil
 	}
 	prefixA, missingA := splitExistingPrefix(pathA)
 	prefixB, missingB := splitExistingPrefix(pathB)
+	suffixesMatch := strings.EqualFold(missingA, missingB)
+	if !suffixesMatch {
+		nA := norm.NFC.String(missingA)
+		nB := norm.NFC.String(missingB)
+		suffixesMatch = nA == nB || strings.EqualFold(nA, nB)
+	}
 	if prefixA != prefixB {
-		if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil || !same {
-			return false
+		same, err := sameExistingPrefixIdentityE(prefixA, prefixB)
+		if err != nil {
+			// Ancestor identity unknown: plausible only when the
+			// suffixes could still match; propagate so callers
+			// fail closed instead of treating this as a proof
+			// that the stores differ.
+			return suffixesMatch, err
 		}
-	}
-	if strings.EqualFold(missingA, missingB) {
-		return true
-	}
-	nA := norm.NFC.String(missingA)
-	nB := norm.NFC.String(missingB)
-	if nA == nB || strings.EqualFold(nA, nB) {
-		return true
+		if !same {
+			return false, nil
+		}
 	}
 	// Equal tails alone do not make differently named targets under a
 	// shared ancestor the same store (two sibling stores both carry
 	// tail "."); only fold- or normalization-equal suffixes qualify.
-	return false
+	return suffixesMatch, nil
+}
+
+// shouldFailClosedForIdentityError reports whether an identity error for
+// a pair should fail closed. Only a plausible pair fails closed: an
+// inconclusive ancestor identity (perr != nil) already makes the pair
+// plausible exactly when its suffixes could match (see
+// candidateSharesPlausibleTarget), so an unrelated suffix stays a
+// conclusive nonmatch and is never blocked by another store's error.
+func shouldFailClosedForIdentityError(plausible bool, perr error) bool {
+	return plausible
 }
 
 // sameReservationTarget reports whether candidate covers the same store as
@@ -746,7 +780,7 @@ func sameReservationTargetE(candidate *storeReservation, storeDir string, callLo
 		candStore, _ := cleanStorePath(candidate.storeDir)
 		callStore, _ := cleanStorePath(storeDir)
 		if same, err := sameLiveFilesystemTargetE(candStore, callStore); err != nil {
-			if candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)) {
+			if plausible, perr := candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
 				return false, err
 			}
 		} else if same {
@@ -763,7 +797,7 @@ func sameReservationTargetE(candidate *storeReservation, storeDir string, callLo
 				// unrelated store whose paths share neither must
 				// not fail to start because another store's
 				// inspection errored.
-				if candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)) {
+				if plausible, perr := candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
 					return false, err
 				}
 			} else if same {
@@ -884,8 +918,10 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 			continue
 		}
 		if folds, err := parentFoldsCaseE(pair[0], pair[1]); err != nil {
-			if candidate.resetting && candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)) {
-				return false, err
+			if candidate.resetting {
+				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+					return false, err
+				}
 			}
 		} else if folds {
 			return true, nil
@@ -905,7 +941,7 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 			prefixA, missingA := splitExistingPrefix(pair[0])
 			prefixB, missingB := splitExistingPrefix(pair[1])
 			if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
-				if candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)) {
+				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
 					return false, err
 				}
 				continue
@@ -1206,8 +1242,11 @@ func clearResetIdentity(key string, res *storeReservation) {
 // hold a delete-shared handle on the just-removed directory: the removed
 // directory stays delete-pending until that handle closes, and creating a
 // directory at the same path can fail in that window. The comparison
-// closes its handles before returning, so retrying with backoff succeeds
-// once the handle closes. Keeping FILE_SHARE_DELETE on the comparison
+// releases its handles promptly (stat-and-close per path), but a
+// comparison already in flight can still be inspecting its second path
+// when removal completes, so the retry window must comfortably outlast
+// one comparison's remaining work rather than assuming the handle is
+// released immediately. Keeping FILE_SHARE_DELETE on the comparison
 // handle is required so the reset's RemoveAll does not fail with a
 // sharing violation. The retry applies only on the reset path, where a
 // removal just happened; other startup MkdirAll failures surface at once.
@@ -1216,7 +1255,7 @@ func mkdirStoreDir(storeDir string, afterReset bool) error {
 	if err == nil || runtime.GOOS != "windows" || !afterReset {
 		return err
 	}
-	for _, d := range []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond} {
+	for _, d := range []time.Duration{10 * time.Millisecond, 25 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond, 400 * time.Millisecond, 800 * time.Millisecond, 1200 * time.Millisecond, 1600 * time.Millisecond, 2000 * time.Millisecond} {
 		time.Sleep(d)
 		if err = os.MkdirAll(storeDir, 0o700); err == nil {
 			return nil
@@ -1383,13 +1422,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if !busy {
 				reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 				storeReservations[mapKey] = reservation
-				bumpReservationsRevLocked(reservation.tail)
+				bumpReservationsRevLocked(mapKey)
 				storeReserveMu.Unlock()
 				return reservation, func() {
 					storeReserveMu.Lock()
 					if storeReservations[mapKey] == reservation {
 						delete(storeReservations, mapKey)
-						bumpReservationsRevLocked(reservation.tail)
+						bumpReservationsRevLocked(mapKey)
 					}
 					reservation.closeOnce.Do(func() {
 						close(reservation.done)
@@ -1799,30 +1838,32 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// uncontended startup path. Only the map and reservation
 				// fields are mutated under the lock below.
 				_, publishTail, _ := strings.Cut(newKey, "\x00")
+				publishKey := newKey
 				publishJS := logicalJetstreamPath(storeDir)
 				freshJSInfo, freshJSErr := os.Stat(filepath.Join(storeDir, "jetstream"))
 				storeReserveMu.Lock()
-				publishRev := reservationsRevForTail(publishTail)
+				publishRev := reservationsRevForKey(publishKey)
 				storeReserveMu.Unlock()
-				// Re-resolve and re-stat until this tail's reservation
+				// Re-resolve and re-stat until this key's reservation
 				// revision is stable across the snapshot window: a
 				// concurrent reset that publishes a new identity for
-				// the same tail in between must not be overwritten by
-				// this stale snapshot. The final revision comparison
-				// and the publication itself run inside this bounded
-				// loop under a single lock hold: a same-tail
-				// reservation change between the snapshot and the lock
-				// retries with a fresh snapshot instead of failing
-				// busy, while reservation churn on unrelated tails
-				// (other stores) leaves the snapshot valid, and actual
-				// target conflicts below still fail busy at once.
-				// Bounded retries keep a pathological same-tail pin
-				// from spinning forever; on exhaustion publication
-				// fails busy.
+				// the same store in between must not be overwritten
+				// by this stale snapshot. The final revision
+				// comparison and the publication itself run inside
+				// this bounded loop under a single lock hold: a
+				// same-key reservation change between the snapshot
+				// and the lock retries with a fresh snapshot instead
+				// of failing busy, while reservation churn on
+				// unrelated stores (other keys, including other
+				// initialized stores that share tail ".") leaves
+				// the snapshot valid, and actual target conflicts
+				// below still fail busy at once. Bounded retries
+				// keep a pathological same-store pin from spinning
+				// forever; on exhaustion publication fails busy.
 				var moveErr error
 				for attempt := 0; attempt < 4; attempt++ {
 					storeReserveMu.Lock()
-					if reservationsRevForTail(publishTail) != publishRev {
+					if reservationsRevForKey(publishKey) != publishRev {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -1831,7 +1872,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						publishJS = logicalJetstreamPath(storeDir)
 						freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 						storeReserveMu.Lock()
-						publishRev = reservationsRevForTail(publishTail)
+						publishRev = reservationsRevForKey(publishKey)
 						storeReserveMu.Unlock()
 						continue
 					}
@@ -1888,7 +1929,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								delete(storeReservations, reservationKey)
 								reservationKey = targetKey
 								storeReservations[reservationKey] = existing
-								bumpReservationsRevLocked(publishTail)
+								bumpReservationsRevLocked(publishKey)
 								existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 								movedKey := reservationKey
 								prevRelease := releaseStore
@@ -1896,7 +1937,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									storeReserveMu.Lock()
 									if storeReservations[movedKey] == existing {
 										delete(storeReservations, movedKey)
-										bumpReservationsRevLocked(existing.tail)
+										bumpReservationsRevLocked(movedKey)
 									}
 									existing.closeOnce.Do(func() {
 										close(existing.done)
