@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2520,4 +2521,578 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	if valid {
 		t.Fatal("bind-mount alias reset+release left stale snapshot valid")
 	}
+}
+
+// Regression (CodeRabbit 6516903756 Minor 5062653366): if the last
+// watcher on a key finishes while releaseReservation is unlocked inside
+// evaluateLateAliasProbes, commitReservationReleaseLocked must not
+// recreate an orphan epoch entry for the unwatched key.
+func TestReleaseReservationDoesNotRecreateOrphanEpochWhenWatcherEnds(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe hook.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "a")
+	storeB := filepath.Join(tmp, "b")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	if err := os.MkdirAll(jsA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jsA + "\x00."
+	aliasKey := jsB + "\x00."
+	storeReserveMu.Lock()
+	watchPublicationAliasesLocked([]string{publishKey}, jsA)
+	aliasRes := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		root:          jsB,
+		storeDir:      storeB,
+		jetstreamPath: jsB,
+	}
+	storeReservations[aliasKey] = aliasRes
+	storeReserveMu.Unlock()
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var enterOnce sync.Once
+	var mu sync.Mutex
+	closed := false
+	var wg sync.WaitGroup
+	origLive := sameLiveFilesystemTargetFn
+	sameLiveFilesystemTargetFn = func(pathA, pathB string) (bool, error) {
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return true, nil
+		}
+		wg.Add(1)
+		mu.Unlock()
+		defer wg.Done()
+		enterOnce.Do(func() { close(entered) })
+		<-unblock
+		return true, nil
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(unblock)
+		}
+		mu.Unlock()
+		wg.Wait()
+		sameLiveFilesystemTargetFn = origLive
+		storeReserveMu.Lock()
+		delete(storeReservations, aliasKey)
+		if storePublicationWatchers[publishKey] > 0 {
+			unwatchPublicationAliasesLocked([]string{publishKey})
+		}
+		storeReserveMu.Unlock()
+	})
+
+	doneRel := make(chan struct{})
+	go func() {
+		defer close(doneRel)
+		releaseReservation(aliasKey, aliasRes)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for releaseReservation probe")
+	}
+
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked([]string{publishKey})
+	_, existedBefore := storePublicationEpochs[publishKey]
+	storeReserveMu.Unlock()
+	if existedBefore {
+		t.Fatal("epoch existed immediately after last watcher ended")
+	}
+
+	mu.Lock()
+	if !closed {
+		closed = true
+		close(unblock)
+	}
+	mu.Unlock()
+	select {
+	case <-doneRel:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for releaseReservation to finish")
+	}
+	wg.Wait()
+
+	storeReserveMu.Lock()
+	_, existsAfter := storePublicationEpochs[publishKey]
+	storeReserveMu.Unlock()
+	if existsAfter {
+		t.Fatal("releaseReservation recreated orphan epoch after last watcher ended")
+	}
+}
+
+// Regression (CodeRabbit 6516903756 Major 5062653369): initialized
+// non-resetting stores with distinct cached FileInfo identities must
+// be distinguished in memory during alias resolution, validation, and
+// release without invoking cross-store filesystem identity probes.
+func TestPublicationAliasResolutionSkipsCrossStoreProbeWhenCachedIdentityDiffers(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe hook.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store-a")
+	storeB := filepath.Join(tmp, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(storeB, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	kA, iA := storeReservationKey(storeA)
+	kB, iB := storeReservationKey(storeB)
+	_, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve storeA: %v", err)
+	}
+	defer releaseA()
+	_, releaseB, _, err := reserveStore(kB, iB, time.Second, storeB)
+	if err != nil {
+		t.Fatalf("reserve storeB: %v", err)
+	}
+
+	var calls atomic.Int64
+	origLive := sameLiveFilesystemTargetFn
+	sameLiveFilesystemTargetFn = func(pathA, pathB string) (bool, error) {
+		calls.Add(1)
+		return false, fmt.Errorf("unexpected cross-store probe %q vs %q", pathA, pathB)
+	}
+	t.Cleanup(func() {
+		sameLiveFilesystemTargetFn = origLive
+	})
+
+	deadline := time.Now().Add(time.Second)
+	aliasKeys, publishJS, revs, epochs, freshInfo, freshErr, err := beginPublicationWatch(kA, storeA, deadline)
+	if err != nil {
+		t.Fatalf("beginPublicationWatch: %v (freshErr=%v)", err, freshErr)
+	}
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+	if valid, _ := publicationSnapshotValidWithDeadline(kA, storeA, publishJS, aliasKeys, revs, epochs, freshInfo, deadline); !valid {
+		t.Fatal("publicationSnapshotValidWithDeadline returned false for distinct initialized stores")
+	}
+	releaseB()
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("cross-store identity probe called %d times, want 0", got)
+	}
+}
+
+// Regression (CodeRabbit 6516903756 Major 5062653369): stalled
+// cross-store identity probes must time out and fail closed promptly
+// both during alias resolution and during reservation release cleanup.
+func TestCrossStoreIdentityProbeTimeoutFailsClosedAndBoundsCleanup(t *testing.T) {
+	// Not parallel: mutates process-wide probe timeout and hook.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store-a")
+	storeB := filepath.Join(tmp, "store-b")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	if err := os.MkdirAll(jsA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jsA + "\x00."
+	aliasKey := jsB + "\x00."
+
+	origTimeout := identityProbeTimeout
+	origLive := sameLiveFilesystemTargetFn
+	unblock := make(chan struct{})
+	var mu sync.Mutex
+	closed := false
+	var wg sync.WaitGroup
+	identityProbeTimeout = 40 * time.Millisecond
+	sameLiveFilesystemTargetFn = func(pathA, pathB string) (bool, error) {
+		mu.Lock()
+		if closed {
+			mu.Unlock()
+			return false, nil
+		}
+		wg.Add(1)
+		mu.Unlock()
+		defer wg.Done()
+		<-unblock
+		return false, nil
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		closed = true
+		close(unblock)
+		mu.Unlock()
+		wg.Wait()
+		sameLiveFilesystemTargetFn = origLive
+		identityProbeTimeout = origTimeout
+		storeReserveMu.Lock()
+		delete(storeReservations, aliasKey)
+		if storePublicationWatchers[publishKey] > 0 {
+			unwatchPublicationAliasesLocked([]string{publishKey})
+		}
+		storeReserveMu.Unlock()
+	})
+
+	aliasRes := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		root:          jsB,
+		storeDir:      storeB,
+		jetstreamPath: jsB,
+	}
+	storeReserveMu.Lock()
+	storeReservations[aliasKey] = aliasRes
+	storeReserveMu.Unlock()
+
+	start := time.Now()
+	_, err := publicationAliasKeys(publishKey, storeA, jsA)
+	if !errors.Is(err, errIdentityProbeTimeout) {
+		t.Fatalf("publicationAliasKeys err = %v, want errIdentityProbeTimeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("publicationAliasKeys took %v, want < 1s", elapsed)
+	}
+
+	storeReserveMu.Lock()
+	watchPublicationAliasesLocked([]string{publishKey}, jsA)
+	storeReserveMu.Unlock()
+
+	start = time.Now()
+	releaseReservation(aliasKey, aliasRes)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("releaseReservation took %v, want < 1s", elapsed)
+	}
+	select {
+	case <-aliasRes.done:
+	default:
+		t.Fatal("releaseReservation did not close aliasRes.done")
+	}
+	storeReserveMu.Lock()
+	_, stillStored := storeReservations[aliasKey]
+	epoch := storePublicationEpochs[publishKey]
+	storeReserveMu.Unlock()
+	if stillStored {
+		t.Fatal("releaseReservation left alias reservation stored")
+	}
+	if epoch == 0 {
+		t.Fatal("releaseReservation timeout did not advance watched key epoch (must fail closed)")
+	}
+}
+
+// Regression (CodeRabbit 6516903756 Major 5062653373): resetting-target
+// identity probes must execute outside storeReserveMu in both
+// reserveStore and Start's publication commit loop so unrelated stores
+// can acquire and release reservations while a resetting store stalls.
+func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	storeR := filepath.Join(tmp, "resetting")
+	storeB := filepath.Join(tmp, "store-b")
+	storeC := filepath.Join(tmp, "store-c")
+	for _, s := range []string{storeR, storeB, storeC} {
+		if err := os.MkdirAll(filepath.Join(s, "jetstream"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kR, iR := storeReservationKey(storeR)
+	rR, releaseR, _, err := reserveStore(kR, iR, time.Second, storeR)
+	if err != nil {
+		t.Fatalf("reserve resetting store: %v", err)
+	}
+	defer releaseR()
+	storeReserveMu.Lock()
+	rR.resetting = true
+	storeReserveMu.Unlock()
+	clearResetIdentity(kR, rR)
+
+	origResetFn := sameReservationTargetFn
+	t.Cleanup(func() {
+		sameReservationTargetFn = origResetFn
+	})
+
+	t.Run("reserveStore", func(t *testing.T) {
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		var enterOnce sync.Once
+		var mu sync.Mutex
+		closed := false
+		var wg sync.WaitGroup
+		sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+			if candidate.storeDir == storeR && storeDir == storeB {
+				mu.Lock()
+				if closed {
+					mu.Unlock()
+					return false, nil
+				}
+				wg.Add(1)
+				mu.Unlock()
+				defer wg.Done()
+				enterOnce.Do(func() { close(entered) })
+				<-unblock
+				return false, nil
+			}
+			return sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		}
+		defer func() {
+			mu.Lock()
+			if !closed {
+				closed = true
+				close(unblock)
+			}
+			mu.Unlock()
+			wg.Wait()
+		}()
+
+		kB, iB := storeReservationKey(storeB)
+		type resOutcome struct {
+			release func()
+			err     error
+		}
+		done := make(chan resOutcome, 1)
+		go func() {
+			_, rel, _, rerr := reserveStore(kB, iB, 5*time.Second, storeB)
+			done <- resOutcome{release: rel, err: rerr}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserveStore resetting probe")
+		}
+
+		kC, iC := storeReservationKey(storeC)
+		_, relC, _, errC := reserveStore(kC, iC, 200*time.Millisecond, storeC)
+		if errC != nil {
+			t.Fatalf("unrelated reserveStore blocked while resetting probe ran: %v", errC)
+		}
+		relC()
+
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(unblock)
+		}
+		mu.Unlock()
+		select {
+		case out := <-done:
+			if out.err != nil {
+				t.Fatalf("reserveStore(storeB): %v", out.err)
+			}
+			out.release()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserveStore(storeB)")
+		}
+		wg.Wait()
+	})
+
+	t.Run("StartPublication", func(t *testing.T) {
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		var enterOnce sync.Once
+		var probeCount atomic.Int64
+		var mu sync.Mutex
+		closed := false
+		var wg sync.WaitGroup
+		sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+			if candidate.storeDir == storeR && storeDir == storeB {
+				// Call 1: reserveStore, Call 2: beginPublicationWatch,
+				// Call 3: publicationSnapshotValidWithDeadline,
+				// Call 4: Start publication commit-prep reset scan.
+				if probeCount.Add(1) == 4 {
+					mu.Lock()
+					if closed {
+						mu.Unlock()
+						return false, nil
+					}
+					wg.Add(1)
+					mu.Unlock()
+					defer wg.Done()
+					enterOnce.Do(func() { close(entered) })
+					<-unblock
+				}
+				return false, nil
+			}
+			return sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		}
+		defer func() {
+			mu.Lock()
+			if !closed {
+				closed = true
+				close(unblock)
+			}
+			mu.Unlock()
+			wg.Wait()
+		}()
+
+		type startOutcome struct {
+			srv *EmbeddedServer
+			err error
+		}
+		done := make(chan startOutcome, 1)
+		go func() {
+			srv, serr := Start(Config{
+				StoreDir:     storeB,
+				ReadyTimeout: 5 * time.Second,
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+			done <- startOutcome{srv: srv, err: serr}
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for Start publication resetting probe (count=%d)", probeCount.Load())
+		}
+
+		kC, iC := storeReservationKey(storeC)
+		_, relC, _, errC := reserveStore(kC, iC, 200*time.Millisecond, storeC)
+		if errC != nil {
+			t.Fatalf("unrelated reserveStore blocked while Start publication probe ran: %v", errC)
+		}
+		relC()
+
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(unblock)
+		}
+		mu.Unlock()
+		select {
+		case out := <-done:
+			if out.err != nil {
+				t.Fatalf("Start(storeB): %v", out.err)
+			}
+			if err := out.srv.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Start(storeB)")
+		}
+		wg.Wait()
+	})
+}
+
+// Regression: a new resetting reservation inserted into storeReservations
+// while reserveStore is unlocked probing an unrelated resetting store must
+// not be bypassed when reserveStore reacquires storeReserveMu.
+func TestReserveStoreDetectsNewResettingReservationAppearingMidProbe(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	storeUnrelated := filepath.Join(tmp, "unrelated-resetting")
+	storeTarget := filepath.Join(tmp, "target")
+	for _, s := range []string{storeUnrelated, storeTarget} {
+		if err := os.MkdirAll(filepath.Join(s, "jetstream"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kU, iU := storeReservationKey(storeUnrelated)
+	rU, releaseU, _, err := reserveStore(kU, iU, time.Second, storeUnrelated)
+	if err != nil {
+		t.Fatalf("reserve unrelated: %v", err)
+	}
+	defer releaseU()
+	storeReserveMu.Lock()
+	rU.resetting = true
+	storeReserveMu.Unlock()
+	clearResetIdentity(kU, rU)
+
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var enterOnce sync.Once
+	var mu sync.Mutex
+	closed := false
+	var wg sync.WaitGroup
+	origResetFn := sameReservationTargetFn
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		if candidate.storeDir == storeUnrelated && storeDir == storeTarget {
+			mu.Lock()
+			if closed {
+				mu.Unlock()
+				return false, nil
+			}
+			wg.Add(1)
+			mu.Unlock()
+			defer wg.Done()
+			enterOnce.Do(func() { close(entered) })
+			<-unblock
+			return false, nil
+		}
+		return sameReservationTargetE(candidate, storeDir, callLogicalJS)
+	}
+
+	aliasResetKey := filepath.Join(tmp, "target-alias-key") + "\x00."
+	aliasReset := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		resetting:     true,
+		wasReset:      true,
+		root:          filepath.Join(storeTarget, "jetstream"),
+		storeDir:      storeTarget,
+		jetstreamPath: filepath.Join(storeTarget, "jetstream"),
+	}
+	t.Cleanup(func() {
+		mu.Lock()
+		if !closed {
+			closed = true
+			close(unblock)
+		}
+		mu.Unlock()
+		wg.Wait()
+		sameReservationTargetFn = origResetFn
+		releaseReservation(aliasResetKey, aliasReset)
+	})
+
+	kT, iT := storeReservationKey(storeTarget)
+	errCh := make(chan error, 1)
+	go func() {
+		_, rel, _, rerr := reserveStore(kT, iT, 120*time.Millisecond, storeTarget)
+		if rel != nil {
+			rel()
+		}
+		errCh <- rerr
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for unrelated resetting probe")
+	}
+
+	// Insert a brand-new resetting reservation covering storeTarget (with
+	// cleared identity and distinct map key) while reserveStore is unlocked.
+	storeReserveMu.Lock()
+	storeReservations[aliasResetKey] = aliasReset
+	storeReserveMu.Unlock()
+
+	mu.Lock()
+	if !closed {
+		closed = true
+		close(unblock)
+	}
+	mu.Unlock()
+
+	select {
+	case rerr := <-errCh:
+		if !errors.Is(rerr, errStoreBusy) {
+			t.Fatalf("reserveStore bypassed mid-probe resetting reservation: err=%v, want errStoreBusy", rerr)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reserveStore outcome")
+	}
+	wg.Wait()
 }
