@@ -718,12 +718,12 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 			if pair[0] == "" || pair[1] == "" || pair[0] == pair[1] {
 				continue
 			}
-			prefixA, _ := splitExistingPrefix(pair[0])
-			prefixB, _ := splitExistingPrefix(pair[1])
+			prefixA, missingA := splitExistingPrefix(pair[0])
+			prefixB, missingB := splitExistingPrefix(pair[1])
 			if !sameExistingPrefixIdentity(prefixA, prefixB) {
 				continue
 			}
-			if probeSpellingAmbiguous(pair[0], pair[1]) {
+			if probeSpellingAmbiguous(prefixA+missingA, prefixA+missingB) {
 				return true
 			}
 		}
