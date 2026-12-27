@@ -4663,3 +4663,263 @@ func TestReserveStoreReprobesAfterCandidateJetstreamChildRetarget(t *testing.T) 
 		t.Fatalf("candidate probe calls = %d, want re-probe after jetstream child retarget", got)
 	}
 }
+
+// TestLiveTargetProbeDoesNotCoalesceWithNonLive ensures a caller needing
+// live resolutions cannot receive the result of a non-Live leader.
+func TestLiveTargetProbeDoesNotCoalesceWithNonLive(t *testing.T) {
+	// This test changes the package-wide identity probe seam.
+	root := t.TempDir()
+	candidate := &storeReservation{tail: ".", root: root, storeDir: root, jetstreamPath: filepath.Join(root, "jetstream")}
+	callStore := filepath.Join(root, "caller")
+	callJS := filepath.Join(callStore, "jetstream")
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	old := sameReservationTargetFn
+	sameReservationTargetFn = func(*storeReservation, string, string) (bool, error) {
+		entered <- struct{}{}
+		<-release
+		return false, nil
+	}
+	var wg sync.WaitGroup
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+		wg.Wait()
+		sameReservationTargetFn = old
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = sameReservationTargetBounded(candidate, callStore, callJS, time.Now().Add(5*time.Second))
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("non-Live probe did not start")
+	}
+	type outcome struct {
+		store, child string
+		err          error
+	}
+	result := make(chan outcome, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, store, child, err := sameReservationTargetBoundedLive(candidate, callStore, callJS, time.Now().Add(5*time.Second))
+		result <- outcome{store, child, err}
+	}()
+	select {
+	case <-entered:
+	// The live variant started a distinct worker, as required.
+	case <-time.After(time.Second):
+		t.Fatal("Live probe joined the non-Live leader")
+	}
+	// Release both workers here, leaving cleanup responsible for waiting.
+	releaseOnce.Do(func() { close(release) })
+	select {
+	case got := <-result:
+		if got.err != nil || got.store == "" || got.child == "" {
+			t.Fatalf("Live result store=%q child=%q err=%v", got.store, got.child, got.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Live probe did not return")
+	}
+}
+
+// TestHandleDerivedStatIdentitySurvivesRemoval ensures the FileInfo values
+// that reach storeReserveMu-held SameFile comparisons are handle-derived:
+// their identity stays comparable (and distinct from a recreated directory)
+// after the path is removed, with no lazy path lookup. This is the property
+// the Windows locked-SameFile fix relies on (review 6521143448 Major).
+func TestHandleDerivedStatIdentitySurvivesRemoval(t *testing.T) {
+	t.Parallel()
+	base := t.TempDir()
+	dir := filepath.Join(base, "store")
+	if err := os.MkdirAll(filepath.Join(dir, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	js := filepath.Join(dir, "jetstream")
+	info1, err := statDirForIdentity(js)
+	if err != nil {
+		t.Fatalf("statDirForIdentity: %v", err)
+	}
+	// Rename the old directory aside (keeping its inode allocated) and
+	// recreate: the old handle-derived identity must still match itself
+	// in memory and must not match the new directory.
+	retired := filepath.Join(base, "retired")
+	t.Cleanup(func() { _ = os.RemoveAll(retired) })
+	if err := os.Rename(dir, retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(js, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(info1, info1) {
+		t.Fatal("handle-derived info no longer self-comparable after rename")
+	}
+	info2, err := statDirForIdentity(js)
+	if err != nil {
+		t.Fatalf("statDirForIdentity recreated: %v", err)
+	}
+	if os.SameFile(info1, info2) {
+		t.Fatal("recreated directory kept the retired directory's identity")
+	}
+	// storeReservationKey must hand out handle-derived info too.
+	if _, keyInfo := storeReservationKey(dir); keyInfo != nil && !os.SameFile(keyInfo, keyInfo) {
+		t.Fatal("storeReservationKey info is not self-comparable")
+	}
+}
+
+// TestWasResetCandidatesProvenUnrelatedFilter covers the publication-commit
+// filter (review 6521143448 Minor): a changed wasReset candidate on a
+// different store is proven unrelated by bounded alias resolution, while a
+// same-target candidate or a failing probe fails closed.
+func TestWasResetCandidatesProvenUnrelatedFilter(t *testing.T) {
+	// Not parallel: mutates process-wide probe seam.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	aliasStore := filepath.Join(tmp, "alias")
+	aliasJS := filepath.Join(aliasStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS, aliasJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	pubInfo, err := statDirForIdentity(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkSnap := func(store, js string, info os.FileInfo, wasReset bool) reservationSnapshot {
+		return reservationSnapshot{
+			key:           js + "\x00.",
+			tail:          ".",
+			wasReset:      wasReset,
+			identity:      identityOf(info),
+			root:          js,
+			storeDir:      store,
+			jetstreamPath: js,
+			hasInfo:       info != nil,
+			info:          info,
+		}
+	}
+	deadline := time.Now().Add(identityProbeTimeout)
+	// Distinct live store: proven unrelated.
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wasResetCandidatesProvenUnrelated([]reservationSnapshot{mkSnap(otherStore, otherJS, otherInfo, true)}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("distinct wasReset candidate not proven unrelated")
+	}
+	// Same logical target string: never unrelated.
+	if wasResetCandidatesProvenUnrelated([]reservationSnapshot{mkSnap(pubStore, pubJS, pubInfo, true)}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("same-target candidate proven unrelated")
+	}
+	// Empty list is vacuously unrelated.
+	if !wasResetCandidatesProvenUnrelated(nil, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("empty candidate list not vacuously unrelated")
+	}
+	// Inconclusive resolution fails closed: a probe error is not proof of
+	// independence. Pass nil publishInfo so resolution must run the live
+	// probe (the in-memory distinctness fast path needs publishInfo), and
+	// use a candidate whose live path is missing: for two fully-existing
+	// distinct directories the pair is conclusively implausible and a
+	// probe error is correctly non-blocking there, but a missing target
+	// keeps the comparison inconclusive so the injected failure must
+	// fail closed.
+	origLive := sameLiveFilesystemTargetFn
+	var calls atomic.Int32
+	sameLiveFilesystemTargetFn = func(a, b string) (bool, error) {
+		calls.Add(1)
+		return false, fmt.Errorf("injected identity failure")
+	}
+	t.Cleanup(func() { sameLiveFilesystemTargetFn = origLive })
+	missingStore := filepath.Join(tmp, "missing")
+	missingJS := filepath.Join(missingStore, "jetstream")
+	if wasResetCandidatesProvenUnrelated([]reservationSnapshot{mkSnap(missingStore, missingJS, nil, true)}, publishKey, ".", pubStore, pubJS, nil, deadline) {
+		t.Fatal("candidate with failing identity probe proven unrelated (must fail closed)")
+	}
+	if calls.Load() == 0 {
+		t.Fatal("injected identity failure was not exercised")
+	}
+}
+
+// TestIdentityHandleGateBlocksAndDrains exercises the Windows
+// identity-handle gate mechanics (review 6521143448 architecture finding):
+// an exclusive lease drains readers and blocks new ones until released;
+// a reader lease times out while the writer holds the gate. Off Windows
+// the gate is a no-op, so only the lease shapes are exercised.
+func TestIdentityHandleGateBlocksAndDrains(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		// No-op off Windows: leases must still round-trip.
+		release, ok := identityHandleGateEnter()
+		if !ok || release == nil {
+			t.Fatal("non-Windows gate enter failed")
+		}
+		release()
+		releaseW, ok := identityHandleGateAcquireExclusive(time.Second)
+		if !ok || releaseW == nil {
+			t.Fatal("non-Windows gate exclusive failed")
+		}
+		releaseW()
+		return
+	}
+	releaseReader, ok := identityHandleGateEnter()
+	if !ok {
+		t.Fatal("reader enter failed")
+	}
+	// Exclusive acquisition must time out (bounded) while a reader holds.
+	if _, ok := identityHandleGateAcquireExclusive(50 * time.Millisecond); ok {
+		t.Fatal("exclusive lease granted while reader held the gate")
+	}
+	releaseReader()
+	releaseWriter, ok := identityHandleGateAcquireExclusive(2 * time.Second)
+	if !ok {
+		t.Fatal("exclusive lease not granted after reader drained")
+	}
+	// New readers must not enter while the writer holds (bounded wait).
+	start := time.Now()
+	if _, ok := identityHandleGateEnter(); ok {
+		t.Fatal("reader entered while writer held the gate")
+	}
+	if elapsed := time.Since(start); elapsed < 500*time.Millisecond {
+		t.Fatalf("reader gave up too early after %v, want bounded wait", elapsed)
+	}
+	releaseWriter()
+	releaseReader2, ok := identityHandleGateEnter()
+	if !ok {
+		t.Fatal("reader enter failed after writer released")
+	}
+	releaseReader2()
+}
+
+// TestGatedStatFailsClosedWhileGateHeld verifies the gated live-identity
+// stat returns errIdentityProbeBusy (fail-closed) while a reset holds the
+// gate exclusively on Windows, and succeeds otherwise.
+func TestGatedStatFailsClosedWhileGateHeld(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	info, err := statDirForIdentityGated(dir)
+	if err != nil || info == nil {
+		t.Fatalf("gated stat = (%v, %v), want directory info", info, err)
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	releaseWriter, ok := identityHandleGateAcquireExclusive(2 * time.Second)
+	if !ok {
+		t.Fatal("exclusive lease not granted")
+	}
+	defer releaseWriter()
+	// Shrink the reader wait so the test stays fast; restore after.
+	oldTimeout := identityProbeTimeout
+	identityProbeTimeout = 100 * time.Millisecond
+	defer func() { identityProbeTimeout = oldTimeout }()
+	if _, err := statDirForIdentityGated(dir); !errors.Is(err, errIdentityProbeBusy) {
+		t.Fatalf("gated stat under writer err = %v, want errIdentityProbeBusy", err)
+	}
+}
