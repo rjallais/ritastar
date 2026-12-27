@@ -442,8 +442,6 @@ var (
 
 type watchedInfoState struct {
 	info        os.FileInfo
-	identity    identityKey
-	infoLoaded  bool
 	valid       bool
 	preWatchers int
 }
@@ -547,7 +545,7 @@ func identityProbePaths(key string) []string {
 	seen := make(map[string]struct{}, len(parts))
 	var paths []string
 	for _, part := range parts {
-		if part == "" || part == "live" || part == "target" || part == "target-live" {
+		if part == "" || part == "live" || part == "target" {
 			continue
 		}
 		if _, dup := seen[part]; dup {
@@ -783,12 +781,7 @@ func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLog
 // closed rather than cache a negative result.
 func sameReservationTargetBoundedLive(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, string, string, error) {
 	fn := sameReservationTargetFn
-	// Distinct coalescing kind from sameReservationTargetBounded: the
-	// Live variant also captures live alias resolutions inside the probe,
-	// so sharing the "target" key would let a Live follower join a
-	// non-Live leader and receive empty resolutions (cached as mismatches
-	// that force re-probes, or busy failures on revalidation).
-	key := identityProbeKey("target-live",
+	key := identityProbeKey("target",
 		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
 	paths := dedupeProbePaths([]string{
@@ -1197,18 +1190,7 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 			if tailsMatch(released.tail, watchedTail) {
 				if released.info != nil && !released.wasReset && released.tail == "." && watchedTail == "." {
 					if wi := storePublicationWatcherInfo[watchedKey]; wi != nil && wi.preWatchers == 0 && wi.valid && wi.info != nil {
-						// Both infos are preloaded before this locked
-						// comparison (watch registration and reservation
-						// publish), so SameFile cannot trigger a lazy
-						// Windows lookup under storeReserveMu. Prefer the
-						// in-memory identity when both sides carry one.
-						sameInfo := false
-						if released.identity != (identityKey{}) && wi.identity != (identityKey{}) {
-							sameInfo = released.identity == wi.identity
-						} else if released.infoLoaded && wi.infoLoaded {
-							sameInfo = os.SameFile(released.info, wi.info)
-						}
-						if sameInfo {
+						if os.SameFile(released.info, wi.info) {
 							direct = append(direct, watchedKey)
 						}
 						continue
@@ -1266,7 +1248,6 @@ type reservationSnapshot struct {
 	wasReset      bool
 	hasInfo       bool
 	info          os.FileInfo
-	infoLoaded    bool
 	identity      identityKey
 	root          string
 	storeDir      string
@@ -1295,42 +1276,6 @@ type publicationSeenState struct {
 	jetstreamPath string
 	hasInfo       bool
 	info          os.FileInfo
-	infoLoaded    bool
-}
-
-// preloadFileIdentity forces any lazy identity loading in info (on
-// Windows an os.Stat result loads its volume/file index on first
-// os.SameFile) to happen now, outside storeReserveMu, so later locked
-// os.SameFile comparisons are pure in-memory checks that cannot stall
-// holding the process-wide mutex. It is a no-op for handle-derived
-// FileInfo and on platforms without lazy loading.
-func preloadFileIdentity(info os.FileInfo) {
-	if info != nil {
-		_ = os.SameFile(info, info)
-	}
-}
-
-// wasResetCandidateProvenUnrelated reports whether the reservation
-// snapshot snap — a wasReset candidate whose recorded state changed or
-// went missing between publication snapshot validation and the commit
-// lock — denotes a different store than publishJS. It reuses the
-// publication alias resolution (identity fast path plus bounded live
-// probes) outside storeReserveMu: a conclusive non-match proves the
-// candidate's completed reset cannot alias this store, so publication
-// need not retry over it. A match or any resolution error fails closed
-// (not proven unrelated). Different path strings or differing cached
-// identities alone never establish independence here.
-func wasResetCandidateProvenUnrelated(snap reservationSnapshot, publishKey, publishTail, storeDir, publishJS string, publishInfo os.FileInfo, deadline time.Time) bool {
-	keys, err := resolvePublicationAliasKeys([]reservationSnapshot{snap}, publishKey, publishTail, storeDir, publishJS, publishInfo, deadline)
-	if err != nil {
-		return false
-	}
-	for _, key := range keys {
-		if key == snap.key {
-			return false
-		}
-	}
-	return true
 }
 
 // publicationSeenStateMatches reports whether candidate, still stored
@@ -1346,16 +1291,8 @@ func publicationSeenStateMatches(seen publicationSeenState, candKey string, cand
 		seen.jetstreamPath != candidate.jetstreamPath || seen.hasInfo != (candidate.info != nil) {
 		return false
 	}
-	// Eagerly captured identities compare in memory above; a non-empty
-	// identity already distinguishes a recreated directory. Fall back
-	// to SameFile only when both infos were preloaded outside the lock
-	// (see preloadFileIdentity), so this locked comparison cannot
-	// trigger a lazy Windows path lookup.
-	if seen.identity == (identityKey{}) && candidate.identity == (identityKey{}) &&
-		seen.info != nil && candidate.info != nil && seen.infoLoaded && candidate.infoLoaded {
-		if !os.SameFile(seen.info, candidate.info) {
-			return false
-		}
+	if seen.info != nil && candidate.info != nil && !os.SameFile(seen.info, candidate.info) {
+		return false
 	}
 	return true
 }
@@ -1406,7 +1343,6 @@ func snapshotAliasCandidatesLocked() []reservationSnapshot {
 			wasReset:      candidate.wasReset,
 			hasInfo:       candidate.info != nil,
 			info:          candidate.info,
-			infoLoaded:    candidate.infoLoaded,
 			identity:      candidate.identity,
 			root:          candidate.root,
 			storeDir:      candidate.storeDir,
@@ -1540,9 +1476,6 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	watchInfo := os.FileInfo(nil)
 	if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 		watchInfo = freshInfo
-		// Preload the lazy Windows identity outside the lock so the
-		// locked watch registration compares in memory only.
-		preloadFileIdentity(watchInfo)
 	}
 	for attempt := 0; attempt < 4; attempt++ {
 		if !time.Now().Before(deadline) {
@@ -1587,9 +1520,6 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		watchInfo = nil
 		if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 			watchInfo = freshInfo
-			// Preload the lazy Windows identity outside the lock so the
-			// locked watch registration compares in memory only.
-			preloadFileIdentity(watchInfo)
 		}
 	}
 	storeReserveMu.Lock()
@@ -1657,13 +1587,6 @@ func watchPublicationAliasesLocked(keys []string, publishJS string) (map[string]
 // Callers must hold storeReserveMu; pair with
 // unwatchPublicationAliasesLocked.
 func watchPublicationAliasesWithInfoLocked(keys []string, publishJS string, publishInfo os.FileInfo) (map[string]uint64, map[string]uint64) {
-	// Callers hold storeReserveMu here, so force any lazy Windows identity
-	// loading in publishInfo now: later locked SameFile comparisons
-	// against it (and the st.info stored below) stay in memory. The load
-	// itself is bounded by the OS lookup the comparison would have
-	// triggered; callers that preloaded outside the lock (see
-	// preloadFileIdentity) pay nothing.
-	preloadFileIdentity(publishInfo)
 	revs := make(map[string]uint64, len(keys))
 	epochs := make(map[string]uint64, len(keys))
 	if storePublicationAliases == nil {
@@ -1699,26 +1622,13 @@ func watchPublicationAliasesWithInfoLocked(keys []string, publishJS string, publ
 		if prevWatchers == st.preWatchers {
 			if publishInfo != nil {
 				st.info = publishInfo
-				st.identity = identityOf(publishInfo)
-				st.infoLoaded = true
 				st.valid = true
 			} else {
 				st.info = nil
-				st.identity = identityKey{}
-				st.infoLoaded = false
 				st.valid = false
 			}
 		} else if st.valid {
-			// publishInfo was preloaded by the caller before taking
-			// storeReserveMu, and st.info was loaded at registration,
-			// so this comparison stays in memory. Prefer identities.
-			sameInfo := false
-			if st.identity != (identityKey{}) {
-				sameInfo = publishInfo != nil && identityOf(publishInfo) == st.identity
-			} else if publishInfo != nil && st.infoLoaded {
-				sameInfo = os.SameFile(st.info, publishInfo)
-			}
-			if !sameInfo {
+			if publishInfo == nil || !os.SameFile(st.info, publishInfo) {
 				st.valid = false
 			}
 		}
@@ -1859,16 +1769,12 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 	seen := make(map[*storeReservation]publicationSeenState, len(candidates))
 	for _, c := range candidates {
 		if !c.resetting && c.res != nil {
-			// Preload lazy Windows identities outside the lock so the
-			// commit-lock revalidation compares in memory only.
-			preloadFileIdentity(c.info)
 			seen[c.res] = publicationSeenState{
 				key:           c.key,
 				tail:          c.tail,
 				resetting:     c.resetting,
 				wasReset:      c.wasReset,
 				identity:      c.identity,
-				infoLoaded:    c.infoLoaded || c.info != nil,
 				root:          c.root,
 				storeDir:      c.storeDir,
 				jetstreamPath: c.jetstreamPath,
@@ -1934,12 +1840,7 @@ type storeReservation struct {
 	done      chan struct{}
 	closeOnce sync.Once
 	info      os.FileInfo
-	// infoLoaded records that info's lazy identity (Windows file ID)
-	// was already loaded outside storeReserveMu, so locked os.SameFile
-	// comparisons against it stay in memory. Set at every site that
-	// assigns info from a fresh stat (see preloadFileIdentity).
-	infoLoaded bool
-	tail       string
+	tail      string
 	// identity is the backing identity (device+inode) the reservation was
 	// acquired for. A recreated directory keeps the reservation's key but
 	// gains a new identity, so a later start on the new inode is not
@@ -1975,7 +1876,6 @@ type storeReservation struct {
 func storeReservationKey(storeDir string) (string, os.FileInfo) {
 	clean := filepath.Clean(storeDir)
 	if info, err := os.Stat(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
-		preloadFileIdentity(info)
 		return filepath.Join(clean, "jetstream") + "\x00.", info
 	}
 	for dir := clean; ; dir = filepath.Dir(dir) {
@@ -1984,7 +1884,6 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 			if relErr != nil {
 				return clean, nil
 			}
-			preloadFileIdentity(info)
 			return filepath.Clean(dir) + "\x00" + child, info
 		}
 		parent := filepath.Dir(dir)
@@ -2075,23 +1974,10 @@ func tailsMatch(a, b string) bool {
 }
 
 func sameBackingIdentity(a, b os.FileInfo, tailA, tailB string) bool {
-	return sameBackingIdentityLoaded(a, b, true, true, tailA, tailB)
-}
-
-// sameBackingIdentityLoaded is sameBackingIdentity with explicit
-// preloaded flags: a locked comparison (under storeReserveMu) may run
-// os.SameFile only when both infos had their lazy Windows identity
-// loaded outside the lock (see preloadFileIdentity); otherwise it
-// reports no match here and the caller falls back to the exact-key /
-// probe paths that fail closed or re-probe outside the lock.
-func sameBackingIdentityLoaded(a, b os.FileInfo, aLoaded, bLoaded bool, tailA, tailB string) bool {
 	if a == nil || b == nil {
 		return false
 	}
 	if !tailsMatch(tailA, tailB) {
-		return false
-	}
-	if !aLoaded || !bLoaded {
 		return false
 	}
 	return os.SameFile(a, b)
@@ -2888,29 +2774,9 @@ func clearResetIdentity(key string, res *storeReservation) {
 		}
 		existing.wasReset = true
 		existing.info = nil
-		existing.infoLoaded = false
 		existing.identity = identityKey{}
 	}
 	storeReserveMu.Unlock()
-}
-
-// storeDirPaths returns the paths an identity probe touching storeDir
-// may hold open: the store directory itself and its JetStream child.
-func storeDirPaths(storeDir string) []string {
-	return dedupeProbePaths([]string{storeDir, filepath.Join(storeDir, "jetstream")})
-}
-
-// identityProbesInFlightForPaths reports whether any leader identity
-// probe involving one of paths is still in flight.
-func identityProbesInFlightForPaths(paths []string) bool {
-	identityProbeInflightMu.Lock()
-	defer identityProbeInflightMu.Unlock()
-	for _, path := range paths {
-		if identityProbePathInflight[path] > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 // mkdirStoreDir creates storeDir with private permissions. After a
@@ -2937,24 +2803,6 @@ func mkdirStoreDir(storeDir string, afterReset bool) error {
 			return nil
 		}
 	}
-	// A probe goroutine can stall inside its filesystem call holding a
-	// delete-shared handle on the removed directory; the waiter times
-	// out at identityProbeTimeout while the worker keeps the handle, so
-	// the directory stays delete-pending past the retries above. Wait
-	// (bounded) for in-flight probes touching this store's paths to
-	// drain, then retry creation once more: the stalled worker either
-	// finishes (releasing the handle) or is abandoned only after the
-	// drain bound, keeping startup finite.
-	drainDeadline := time.Now().Add(identityProbeTimeout)
-	for time.Now().Before(drainDeadline) {
-		if !identityProbesInFlightForPaths(storeDirPaths(storeDir)) {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if err = os.MkdirAll(storeDir, 0o700); err == nil {
-		return nil
-	}
 	return err
 }
 
@@ -2975,12 +2823,6 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		path = dir[:idx]
 	}
 	deadline := time.Now().Add(timeout)
-	// infoLoaded tracks whether info's lazy identity was loaded outside
-	// storeReserveMu (see preloadFileIdentity); it gates every locked
-	// os.SameFile against info below. info starts preloaded by callers
-	// (storeReservationKey / Start stats) and is re-preloaded after the
-	// freshRoot stat and after every post-wait refresh.
-	infoLoaded := info != nil
 	waited := false
 	probed := false
 	retried := false
@@ -3053,11 +2895,6 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		preStatAliasCapture := captureAdmissionAliasMutationLocked(logicalJS)
 		storeReserveMu.Unlock()
 		freshRoot, freshRootErr := os.Stat(root)
-		freshRootLoaded := freshRoot != nil
-		// Preload lazy Windows identities outside the lock so the locked
-		// admission scans below compare in memory only.
-		preloadFileIdentity(info)
-		preloadFileIdentity(freshRoot)
 		if storeReserveStatProbe != nil {
 			storeReserveStatProbe()
 		}
@@ -3120,7 +2957,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			case wantKnown && candidate.identity == want:
 				current, busy = candidate, true
 				break
-			case info != nil && candidate.info != nil && infoLoaded && candidate.infoLoaded && os.SameFile(info, candidate.info):
+			case info != nil && candidate.info != nil && os.SameFile(info, candidate.info):
 				current, busy = candidate, true
 				break
 			case !wantKnown || !candidateKnown:
@@ -3135,7 +2972,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		}
 		if !busy {
 			for _, candidate := range storeReservations {
-				if candidate.resetting && sameBackingIdentityLoaded(info, candidate.info, infoLoaded, candidate.infoLoaded, tail, candidate.tail) {
+				if candidate.resetting && sameBackingIdentity(info, candidate.info, tail, candidate.tail) {
 					current, busy = candidate, true
 					break
 				}
@@ -3146,24 +2983,23 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// replaced (e.g. a completed reset published a new inode). Use the
 		// fresh root stat taken before locking so no I/O runs under the lock.
 		if freshRootErr == nil {
-			staleMatch := busy && current != nil && !current.resetting && info != nil && !(freshRootLoaded && infoLoaded && os.SameFile(freshRoot, info))
+			staleMatch := busy && current != nil && !current.resetting && info != nil && !os.SameFile(freshRoot, info)
 			if !busy || staleMatch {
 				info = freshRoot
-				infoLoaded = freshRootLoaded
 				want = identityOf(freshRoot)
 				current, busy = (*storeReservation)(nil), false
 				for _, candidate := range storeReservations {
 					if !tailsMatch(candidate.tail, tail) {
 						continue
 					}
-					if (want != (identityKey{}) && candidate.identity == want) || (candidate.info != nil && freshRootLoaded && candidate.infoLoaded && os.SameFile(freshRoot, candidate.info)) {
+					if (want != (identityKey{}) && candidate.identity == want) || (candidate.info != nil && os.SameFile(freshRoot, candidate.info)) {
 						current, busy = candidate, true
 						break
 					}
 				}
 				if !busy {
 					for _, candidate := range storeReservations {
-						if candidate.resetting && sameBackingIdentityLoaded(freshRoot, candidate.info, freshRootLoaded, candidate.infoLoaded, tail, candidate.tail) {
+						if candidate.resetting && sameBackingIdentity(freshRoot, candidate.info, tail, candidate.tail) {
 							current, busy = candidate, true
 							break
 						}
@@ -3213,7 +3049,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					}
 				}
 				if !busy {
-					reservation := &storeReservation{done: make(chan struct{}), info: info, infoLoaded: infoLoaded, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
+					reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 					storeReservations[mapKey] = reservation
 					bumpReservationsRevLocked(mapKey)
 					storeReserveMu.Unlock()
@@ -3307,16 +3143,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			// changes the key (ancestor child -> new child) and its inode.
 			if info != nil {
 				if fresh, err := os.Stat(path); err == nil {
-					preloadFileIdentity(fresh)
 					info = fresh
-					infoLoaded = true
 				}
 			}
 			if freshKey, freshInfo, err := currentReservationKey(storeDir); err == nil && freshKey != "" {
-				preloadFileIdentity(freshInfo)
 				dir = freshKey
 				info = freshInfo
-				infoLoaded = freshInfo != nil
 				root, tail, _ = strings.Cut(dir, "\x00")
 				path = root
 			}
@@ -3616,9 +3448,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// instead of opening under a stale reservation.
 		if resolvedDir != storeDir {
 			if info, statErr := os.Stat(filepath.Join(resolvedDir, "jetstream")); statErr == nil {
-				// Preload the lazy Windows identity outside the lock; the
-				// assignment below claims it loaded (infoLoaded).
-				preloadFileIdentity(info)
 				newKey, newInfo := storeReservationKey(resolvedDir)
 				if newKey != reservationKey {
 					if releaseStore != nil {
@@ -3659,7 +3488,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					storeReserveMu.Lock()
 					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 						existing.info = info
-						existing.infoLoaded = true
 						existing.identity = identityOf(info)
 						existing.storeDir = resolvedDir
 						existing.jetstreamPath = resolvedJS
@@ -3678,10 +3506,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// still running) contends with this owner instead of bypassing it.
 		if reservation != nil {
 			newKey, newInfo := storeReservationKey(storeDir)
-			// newInfoLoaded tracks whether newInfo's lazy identity was
-			// loaded outside storeReserveMu; it is refreshed with every
-			// freshJSInfo stat in the publication loop below.
-			newInfoLoaded := newInfo != nil
 			if newInfo != nil {
 				// Resolve the logical JetStream path and re-stat the
 				// JetStream child before taking the mutex: both walk the
@@ -3826,9 +3650,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// fresh watch (filesystem resolution stays outside
 					// storeReserveMu, as here).
 					freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
-					// Preload the lazy Windows identity outside the lock so
-					// the locked commit comparisons stay in memory.
-					preloadFileIdentity(freshJSInfo)
 					if freshJSErr == nil {
 						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
 							if attempt == 3 {
@@ -3846,7 +3667,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						break
 					}
 					newInfo = freshJSInfo
-					newInfoLoaded = freshJSInfo != nil
 					newID := identityOf(newInfo)
 					watchedSet := make(map[string]struct{}, len(aliasKeys))
 					for _, ak := range aliasKeys {
@@ -3888,17 +3708,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						continue
 					}
-					// Locked commit scan: collect candidates whose
-					// state changed since validation, plus any
-					// same-backing-identity conflict, without
-					// deciding the retry yet. A changed wasReset
-					// candidate is filtered below (unlocked) by
-					// proven alias independence: only a candidate
-					// that could alias publishJS forces a retry, so
-					// proven-unrelated ClearData resets cannot
-					// exhaust the publication retries into
-					// errStoreBusy.
-					var changedWasReset []reservationSnapshot
 					for candKey, candidate := range storeReservations {
 						if candidate == existing || candidate == nil {
 							continue
@@ -3920,21 +3729,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						} else if candidate.wasReset {
 							seenState, ok := seenCandidates[candidate]
 							if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
-								changedWasReset = append(changedWasReset, reservationSnapshot{
-									res:           candidate,
-									key:           candKey,
-									tail:          candidate.tail,
-									resetting:     candidate.resetting,
-									wasReset:      candidate.wasReset,
-									hasInfo:       candidate.info != nil,
-									info:          candidate.info,
-									infoLoaded:    candidate.infoLoaded,
-									identity:      candidate.identity,
-									root:          candidate.root,
-									storeDir:      candidate.storeDir,
-									jetstreamPath: candidate.jetstreamPath,
-								})
-								continue
+								needsRetry = true
+								break
 							}
 						} else if _, wasProbedReset := probedReset[candidate]; wasProbedReset {
 							needsRetry = true
@@ -3949,30 +3745,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						if !tailsMatch(candidate.tail, publishTail) {
 							continue
 						}
-						if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && newInfoLoaded && candidate.infoLoaded && os.SameFile(newInfo, candidate.info)) {
+						if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							break
 						}
 					}
-					storeReserveMu.Unlock()
-					// Filter changed wasReset candidates outside
-					// the lock: a candidate proven unrelated to
-					// publishJS cannot alias this store, so its
-					// completed reset needs no retry. Any candidate
-					// that might alias (match or resolution error)
-					// forces the retry as before; the next attempt
-					// revalidates candidate state from a fresh
-					// snapshot. The subsequent commit lock
-					// revalidates state again as before.
-					if !needsRetry && moveErr == nil {
-						for _, snap := range changedWasReset {
-							if !wasResetCandidateProvenUnrelated(snap, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline)) {
-								needsRetry = true
-								break
-							}
-						}
-					}
 					if needsRetry {
+						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							break
@@ -3981,111 +3760,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							break
 						}
 						continue
-					}
-					// Re-acquire for the publish below.
-					storeReserveMu.Lock()
-					if moveErr == nil {
-						// A candidate may have started (or changed
-						// state) during the unlocked filter window.
-						// Revalidate revisions/epochs and our own
-						// reservation before publishing the stale
-						// snapshot; anything moved forces a retry.
-						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
-							storeReserveMu.Unlock()
-							if attempt == 3 {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
-							}
-							if !reregisterWatch() {
-								break
-							}
-							continue
-						}
-						if cur, ok := storeReservations[reservationKey]; !ok || cur != existing {
-							storeReserveMu.Unlock()
-							if attempt == 3 {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
-							}
-							if !reregisterWatch() {
-								break
-							}
-							continue
-						}
-						// Re-run the changed-candidate scan: a
-						// candidate that changed state during the
-						// filter window must not slip past just
-						// because its earlier snapshot was proven
-						// unrelated. Candidates collected above
-						// are rechecked by identity+state against
-						// their snapshots; anything else new or
-						// changed retries.
-						stale := false
-						for candKey, candidate := range storeReservations {
-							if candidate == existing || candidate == nil {
-								continue
-							}
-							if candidate.resetting {
-								curState := targetProbeState{
-									tail:          candidate.tail,
-									resetting:     true,
-									root:          candidate.root,
-									storeDir:      candidate.storeDir,
-									jetstreamPath: candidate.jetstreamPath,
-									hasInfo:       candidate.info != nil,
-									callLogicalJS: publishJS,
-								}
-								if prev, ok := probedReset[candidate]; !ok || prev != curState {
-									stale = true
-									break
-								}
-							} else if candidate.wasReset {
-								seenState, ok := seenCandidates[candidate]
-								if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
-									// Allow only the exact
-									// snapshots proven
-									// unrelated above.
-									proven := false
-									for _, snap := range changedWasReset {
-										if snap.res == candidate && snap.key == candKey && snap.tail == candidate.tail && snap.identity == candidate.identity && snap.root == candidate.root && snap.storeDir == candidate.storeDir && snap.jetstreamPath == candidate.jetstreamPath && snap.hasInfo == (candidate.info != nil) {
-											proven = true
-											break
-										}
-									}
-									if !proven {
-										stale = true
-										break
-									}
-								}
-							} else if _, wasProbedReset := probedReset[candidate]; wasProbedReset {
-								stale = true
-								break
-							}
-							if candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
-								if _, watched := watchedSet[candKey]; !watched {
-									stale = true
-									break
-								}
-							}
-							if !tailsMatch(candidate.tail, publishTail) {
-								continue
-							}
-							if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && newInfoLoaded && candidate.infoLoaded && os.SameFile(newInfo, candidate.info)) {
-								stale = true
-								break
-							}
-						}
-						if stale {
-							storeReserveMu.Unlock()
-							if attempt == 3 {
-								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								break
-							}
-							if !reregisterWatch() {
-								break
-							}
-							continue
-						}
 					}
 					if moveErr == nil && newKey != reservationKey {
 						targetKey := newKey
@@ -4135,7 +3809,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							bumpAliasMutationRevForTargetLocked(publishJS)
 						}
 						existing.info = newInfo
-						existing.infoLoaded = newInfoLoaded
 						existing.identity = newID
 						existing.storeDir = storeDir
 						existing.jetstreamPath = publishJS
