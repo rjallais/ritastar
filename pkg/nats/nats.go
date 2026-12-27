@@ -368,13 +368,17 @@ var (
 	// the revision entry it is retained while watchers remain on the
 	// key and retired by the last watcher.
 	storePublicationEpochs = map[string]uint64{}
-	// storePublicationAliasesJS records, per watched key, the logical
-	// JetStream path the publisher snapshotted, so a late-alias release
-	// can be matched to in-flight watches for the same store without
-	// filesystem probes under the lock (see
-	// collectLateAliasReleaseLocked). Entries are removed with the alias
-	// set when the last watcher finishes.
-	storePublicationAliasesJS = map[string]string{}
+	// storePublicationAliasesJS records, per watched key, the set of
+	// logical JetStream paths publishers snapshotted for that key, so a
+	// late-alias release can be matched to in-flight watches for the same
+	// store without filesystem probes under the lock (see
+	// collectLateAliasReleaseLocked). A key can carry several watchers
+	// with different targets; every target stays recorded until its last
+	// watcher on the key finishes, so retirement checks never drop a
+	// still-watched target (see retireAliasMutationRevIfUnusedLocked).
+	// Entries are removed with the alias set when the last watcher
+	// finishes.
+	storePublicationAliasesJS = map[string]map[string]int{}
 	// storePublicationWatcherInfo records, per watched key, a common
 	// FileInfo for all active watchers on that key when every watcher
 	// supplied the same live directory identity. It lets
@@ -952,8 +956,8 @@ func retireAliasMutationRevIfUnusedLocked(target string) {
 	if target == "" || storeAliasMutationAdmissionHolds[target] > 0 {
 		return
 	}
-	for otherKey, otherTarget := range storePublicationAliasesJS {
-		if otherTarget == target && storePublicationWatchers[otherKey] > 0 {
+	for otherKey, otherTargets := range storePublicationAliasesJS {
+		if otherTargets[target] > 0 && storePublicationWatchers[otherKey] > 0 {
 			return
 		}
 	}
@@ -1163,20 +1167,34 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 	if released == nil || released.jetstreamPath == "" {
 		return nil, nil, false
 	}
-	for watchedKey, jsPath := range storePublicationAliasesJS {
+	// A watched key whose watchers recorded no logical path has no
+	// entry in storePublicationAliasesJS at all (see
+	// recordWatchedTargetLocked), so check watched keys directly
+	// rather than only keys present in that map.
+	for watchedKey := range storePublicationWatchers {
+		if watchedKey == key || storePublicationWatchers[watchedKey] == 0 {
+			continue
+		}
+		if len(storePublicationAliasesJS[watchedKey]) == 0 {
+			// The watcher records no logical path, so this pair can
+			// neither match nor be proven unrelated.
+			unresolved = true
+		}
+	}
+	for watchedKey, jsPaths := range storePublicationAliasesJS {
 		if watchedKey == key {
 			continue
 		}
 		if storePublicationWatchers[watchedKey] == 0 {
 			continue
 		}
-		if jsPath == "" {
+		if len(jsPaths) == 0 {
 			// The watcher records no logical path, so this pair can
 			// neither match nor be proven unrelated.
 			unresolved = true
 			continue
 		}
-		if jsPath == released.jetstreamPath {
+		if jsPaths[released.jetstreamPath] > 0 {
 			direct = append(direct, watchedKey)
 			continue
 		}
@@ -1187,25 +1205,26 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 			unresolved = true
 			continue
 		}
-		if !released.resetting && jsPath != "" {
-			_, watchedTail, _ := strings.Cut(watchedKey, "\x00")
-			if tailsMatch(released.tail, watchedTail) {
-				if released.info != nil && !released.wasReset && released.tail == "." && watchedTail == "." {
-					if wi := storePublicationWatcherInfo[watchedKey]; wi != nil && wi.preWatchers == 0 && wi.valid && wi.info != nil {
-						if os.SameFile(released.info, wi.info) {
-							direct = append(direct, watchedKey)
-						}
-						continue
-					}
+		_, watchedTail, _ := strings.Cut(watchedKey, "\x00")
+		if !tailsMatch(released.tail, watchedTail) {
+			continue
+		}
+		if released.info != nil && !released.wasReset && released.tail == "." && watchedTail == "." {
+			if wi := storePublicationWatcherInfo[watchedKey]; wi != nil && wi.preWatchers == 0 && wi.valid && wi.info != nil {
+				if os.SameFile(released.info, wi.info) {
+					direct = append(direct, watchedKey)
 				}
-				probes = append(probes, lateAliasProbe{
-					watchedKey:   watchedKey,
-					jsPath:       jsPath,
-					releasedJS:   released.jetstreamPath,
-					releasedTail: released.tail,
-					watchedTail:  watchedTail,
-				})
+				continue
 			}
+		}
+		for jsPath := range jsPaths {
+			probes = append(probes, lateAliasProbe{
+				watchedKey:   watchedKey,
+				jsPath:       jsPath,
+				releasedJS:   released.jetstreamPath,
+				releasedTail: released.tail,
+				watchedTail:  watchedTail,
+			})
 		}
 	}
 	return direct, probes, unresolved
@@ -1390,7 +1409,7 @@ func wasResetCandidatesProvenUnrelated(snaps []reservationSnapshot, publishKey, 
 			// Both targets must currently exist as directories: a
 			// missing or inaccessible path proves nothing.
 			for _, path := range paths {
-				info, statErr := statDirForIdentity(path)
+				info, statErr := statDirForIdentityGated(path)
 				if statErr != nil {
 					return false, statErr
 				}
@@ -1599,7 +1618,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	// Handle-derived (see statDirForIdentity): watchInfo is retained in
 	// storePublicationWatcherInfo and compared under storeReserveMu,
 	// where a lazy Windows os.Stat result would do filesystem I/O.
-	freshInfo, freshErr = statDirForIdentity(filepath.Join(storeDir, "jetstream"))
+	freshInfo, freshErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
 	watchInfo := os.FileInfo(nil)
 	if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 		watchInfo = freshInfo
@@ -1643,7 +1662,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
 		preAliasCapture = captureAliasMutationLocked(publishJS)
 		storeReserveMu.Unlock()
-		freshInfo, freshErr = statDirForIdentity(filepath.Join(storeDir, "jetstream"))
+		freshInfo, freshErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
 		watchInfo = nil
 		if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 			watchInfo = freshInfo
@@ -1665,7 +1684,7 @@ func watchPublicationPreWatchLocked(key, publishJS string) (map[string]uint64, m
 		storePublicationAliases = map[string]map[string]struct{}{}
 	}
 	if storePublicationAliasesJS == nil {
-		storePublicationAliasesJS = map[string]string{}
+		storePublicationAliasesJS = map[string]map[string]int{}
 	}
 	if storePublicationEpochs == nil {
 		storePublicationEpochs = map[string]uint64{}
@@ -1680,7 +1699,7 @@ func watchPublicationPreWatchLocked(key, publishJS string) (map[string]uint64, m
 		storePublicationAliases[key] = set
 	}
 	set[key] = struct{}{}
-	storePublicationAliasesJS[key] = publishJS
+	recordWatchedTargetLocked(key, publishJS)
 	epoch := storePublicationEpochs[key]
 	st := storePublicationWatcherInfo[key]
 	if st == nil {
@@ -1720,7 +1739,7 @@ func watchPublicationAliasesWithInfoLocked(keys []string, publishJS string, publ
 		storePublicationAliases = map[string]map[string]struct{}{}
 	}
 	if storePublicationAliasesJS == nil {
-		storePublicationAliasesJS = map[string]string{}
+		storePublicationAliasesJS = map[string]map[string]int{}
 	}
 	if storePublicationEpochs == nil {
 		storePublicationEpochs = map[string]uint64{}
@@ -1739,7 +1758,7 @@ func watchPublicationAliasesWithInfoLocked(keys []string, publishJS string, publ
 		for _, alias := range keys {
 			set[alias] = struct{}{}
 		}
-		storePublicationAliasesJS[key] = publishJS
+		recordWatchedTargetLocked(key, publishJS)
 		epochs[key] = storePublicationEpochs[key]
 		st := storePublicationWatcherInfo[key]
 		if st == nil {
@@ -1763,6 +1782,40 @@ func watchPublicationAliasesWithInfoLocked(keys []string, publishJS string, publ
 	return revs, epochs
 }
 
+// recordWatchedTargetLocked adds one watcher's logical JetStream
+// target to the per-key target set (see
+// storePublicationAliasesJS). Callers must hold storeReserveMu.
+func recordWatchedTargetLocked(key, publishJS string) {
+	if publishJS == "" {
+		// A watcher with no logical path records no target: the
+		// key's set stays absent/empty, which the late-alias
+		// collector treats as unresolved for every release.
+		return
+	}
+	if storePublicationAliasesJS == nil {
+		storePublicationAliasesJS = map[string]map[string]int{}
+	}
+	targets := storePublicationAliasesJS[key]
+	if targets == nil {
+		targets = map[string]int{}
+		storePublicationAliasesJS[key] = targets
+	}
+	targets[publishJS]++
+}
+
+// unrecordWatchedTargetsLocked drops every target recorded for key
+// and returns them, for retirement checks at the last watcher.
+// Callers must hold storeReserveMu.
+func unrecordWatchedTargetsLocked(key string) []string {
+	targets := storePublicationAliasesJS[key]
+	out := make([]string, 0, len(targets))
+	for target := range targets {
+		out = append(out, target)
+	}
+	delete(storePublicationAliasesJS, key)
+	return out
+}
+
 // unwatchPublicationAliasesLocked ends the watches registered by
 // watchPublicationAliasesLocked. Callers must hold storeReserveMu.
 func unwatchPublicationAliasesLocked(keys []string) {
@@ -1775,7 +1828,7 @@ func unwatchPublicationAliasesLocked(keys []string) {
 			// read a stale target revision as its baseline after an
 			// unwatched cycle. Only retire when no other watched key
 			// records the same target.
-			if target := storePublicationAliasesJS[key]; target != "" {
+			for _, target := range unrecordWatchedTargetsLocked(key) {
 				// Retire the scoped revision when no watcher remains
 				// on the target and no admission hold pins it (see
 				// retireAliasMutationRevIfUnusedLocked). This key's
@@ -1784,7 +1837,6 @@ func unwatchPublicationAliasesLocked(keys []string) {
 				retireAliasMutationRevIfUnusedLocked(target)
 			}
 			delete(storePublicationAliases, key)
-			delete(storePublicationAliasesJS, key)
 			delete(storePublicationEpochs, key)
 			delete(storePublicationWatcherInfo, key)
 		}
@@ -2008,7 +2060,7 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 	// handle stat fails but os.Stat still proves a directory, keep the
 	// same key with nil info (the existing unresolvable-identity
 	// fallback) instead of returning a lazy FileInfo.
-	if info, err := statDirForIdentity(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
+	if info, err := statDirForIdentityGated(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
 		return filepath.Join(clean, "jetstream") + "\x00.", info
 	} else if err == nil || !errors.Is(err, os.ErrNotExist) {
 		if plain, perr := os.Stat(filepath.Join(clean, "jetstream")); perr == nil && plain.IsDir() {
@@ -2016,7 +2068,7 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 		}
 	}
 	for dir := clean; ; dir = filepath.Dir(dir) {
-		if info, err := statDirForIdentity(dir); err == nil && info.IsDir() {
+		if info, err := statDirForIdentityGated(dir); err == nil && info.IsDir() {
 			child, relErr := filepath.Rel(dir, clean)
 			if relErr != nil {
 				return clean, nil
@@ -2362,25 +2414,73 @@ func statDirForIdentityMode(path string, gated bool) (os.FileInfo, error) {
 // against a ClearData reset's remove-and-recreate window. A
 // delete-shared handle keeps a removed directory delete-pending until
 // it closes, so a new identity lookup starting mid-reset could keep
-// the path unrecreatable past the bounded MkdirAll retries. Live
-// identity comparisons therefore take a shared (reader) lease for the
-// duration of each handle, and the reset path takes the exclusive
-// (writer) lease across RemoveAll+MkdirAll: the writer waits for
-// in-flight readers to close their handles and blocks new readers
-// until recreation finishes. Off Windows the gate is a no-op (Unix
-// has no delete-pending semantics). Lease acquisition never blocks
-// past identityProbeTimeout; the reset fails closed (busy) instead
-// of removing the store while identity handles remain in flight.
+// the path unrecreatable past the bounded MkdirAll retries. Identity
+// lookups therefore take a shared (reader) lease scoped to the
+// directory they open, and the reset path takes an exclusive
+// (writer) lease for its store directory across RemoveAll+MkdirAll:
+// the writer waits for in-flight readers on that directory (or a
+// descendant) to close their handles and blocks new readers on it
+// until recreation finishes. Readers on unrelated directories
+// neither block nor are blocked by the writer, so one store's reset
+// never depends on another store's stalled lookup. Off Windows the
+// gate is a no-op (Unix has no delete-pending semantics). Lease
+// acquisition never blocks past identityProbeTimeout; the reset
+// fails closed (busy) instead of removing the store while identity
+// handles remain in flight on its directory.
 type identityHandleGateT struct {
-	mu      sync.Mutex
-	readers int
-	writer  bool
+	mu sync.Mutex
+	// readers counts in-flight shared leases per cleaned directory
+	// path. Writer waits and reader blocking test overlap against
+	// this map, so leases must be taken with the exact path the
+	// caller is about to open.
+	readers map[string]int
+	// writerPath is the cleaned store directory whose reset holds
+	// the exclusive lease, or "" when no reset is in flight.
+	writerPath string
 	// changed is closed and replaced on every gate state change, so
 	// waiters can sleep on it without a missed wakeup.
 	changed chan struct{}
 }
 
-var identityHandleGate = &identityHandleGateT{changed: make(chan struct{})}
+var identityHandleGate = &identityHandleGateT{
+	readers: map[string]int{},
+	changed: make(chan struct{}),
+}
+
+// identityGatePath normalizes a directory path for gate scoping.
+// Gate paths are only ever compared with gate paths, so lexical
+// cleaning (no symlink resolution, which would itself need I/O)
+// is sufficient: a reader on a bind-mount spelling of the reset
+// directory does not overlap lexically and is covered by the
+// reset's bounded recreation retries instead.
+func identityGatePath(path string) string {
+	return filepath.Clean(path)
+}
+
+// identityGatePathsOverlap reports whether cleaned gate paths a and
+// b are equal or one is an ancestor of the other.
+func identityGatePathsOverlap(a, b string) bool {
+	if a == b {
+		return true
+	}
+	rel, err := filepath.Rel(a, b)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	rel, err = filepath.Rel(b, a)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// hasOverlappingReaderLocked reports whether any in-flight reader
+// lease overlaps target. Callers must hold g.mu.
+func (g *identityHandleGateT) hasOverlappingReaderLocked(target string) bool {
+	for path, n := range g.readers {
+		if n > 0 && identityGatePathsOverlap(path, target) {
+			return true
+		}
+	}
+	return false
+}
 
 // broadcastLocked wakes every gate waiter. Callers must hold g.mu.
 func (g *identityHandleGateT) broadcastLocked() {
@@ -2388,17 +2488,19 @@ func (g *identityHandleGateT) broadcastLocked() {
 	g.changed = make(chan struct{})
 }
 
-// identityHandleGateEnter takes a shared lease unless a reset holds
-// the gate exclusively. It returns ok=false when the gate is held
-// exclusively or the bounded wait expires.
-func identityHandleGateEnter() (func(), bool) {
+// identityHandleGateEnterFor takes a shared lease for path unless a
+// reset holds the gate exclusively for an overlapping directory. It
+// returns ok=false when an overlapping reset is in flight and the
+// bounded wait expires.
+func identityHandleGateEnterFor(path string) (func(), bool) {
 	if runtime.GOOS != "windows" {
 		return func() {}, true
 	}
+	clean := identityGatePath(path)
 	deadline := time.Now().Add(identityProbeTimeout)
 	g := identityHandleGate
 	g.mu.Lock()
-	for g.writer {
+	for g.writerPath != "" && identityGatePathsOverlap(clean, g.writerPath) {
 		wait := time.Until(deadline)
 		if wait <= 0 {
 			g.mu.Unlock()
@@ -2415,62 +2517,85 @@ func identityHandleGateEnter() (func(), bool) {
 		}
 		g.mu.Lock()
 	}
-	g.readers++
+	if g.readers == nil {
+		g.readers = map[string]int{}
+	}
+	g.readers[clean]++
 	g.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			g.mu.Lock()
-			g.readers--
-			if g.readers == 0 {
-				g.broadcastLocked()
+			g.readers[clean]--
+			if g.readers[clean] <= 0 {
+				delete(g.readers, clean)
 			}
-			g.mu.Unlock()
-		})
-	}, true
-}
-
-// identityHandleGateAcquireExclusive waits until no identity handles
-// are in flight and blocks new ones until the returned release runs.
-// It returns ok=false when in-flight readers do not drain within
-// timeout.
-func identityHandleGateAcquireExclusive(timeout time.Duration) (func(), bool) {
-	if runtime.GOOS != "windows" {
-		return func() {}, true
-	}
-	deadline := time.Now().Add(timeout)
-	g := identityHandleGate
-	g.mu.Lock()
-	for g.readers > 0 || g.writer {
-		wait := time.Until(deadline)
-		if wait <= 0 {
-			g.mu.Unlock()
-			return nil, false
-		}
-		changed := g.changed
-		g.mu.Unlock()
-		timer := time.NewTimer(wait)
-		select {
-		case <-changed:
-			timer.Stop()
-		case <-timer.C:
-			return nil, false
-		}
-		g.mu.Lock()
-	}
-	g.writer = true
-	g.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			g.mu.Lock()
-			g.writer = false
 			g.broadcastLocked()
 			g.mu.Unlock()
 		})
 	}, true
 }
 
+// identityHandleGateEnter takes a shared lease. It is retained for
+// callers without a single directory path; it scopes the lease to
+// the filesystem root so it overlaps every reset directory and
+// therefore waits out any in-flight reset.
+func identityHandleGateEnter() (func(), bool) {
+	return identityHandleGateEnterFor(filepath.VolumeName(filepath.Clean(os.TempDir())) + string(filepath.Separator))
+}
+
+// identityHandleGateAcquireExclusiveFor waits until no identity
+// handles are in flight on storeDir (or a descendant) and blocks
+// new overlapping readers until the returned release runs. It
+// returns ok=false when overlapping readers do not drain within
+// timeout. Readers on unrelated directories do not delay it.
+func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duration) (func(), bool) {
+	if runtime.GOOS != "windows" {
+		return func() {}, true
+	}
+	clean := identityGatePath(storeDir)
+	deadline := time.Now().Add(timeout)
+	g := identityHandleGate
+	g.mu.Lock()
+	for g.writerPath != "" || g.hasOverlappingReaderLocked(clean) {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			g.mu.Unlock()
+			return nil, false
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+			return nil, false
+		}
+		g.mu.Lock()
+	}
+	g.writerPath = clean
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			if g.writerPath == clean {
+				g.writerPath = ""
+			}
+			g.broadcastLocked()
+			g.mu.Unlock()
+		})
+	}, true
+}
+
+// identityHandleGateAcquireExclusive waits for all identity
+// handles process-wide. It is retained for tests and callers
+// without a store directory; production resets use
+// identityHandleGateAcquireExclusiveFor.
+func identityHandleGateAcquireExclusive(timeout time.Duration) (func(), bool) {
+	return identityHandleGateAcquireExclusiveFor(filepath.VolumeName(filepath.Clean(os.TempDir()))+string(filepath.Separator), timeout)
+}
 func sameLiveFilesystemTarget(pathA, pathB string) bool {
 	same, _ := sameLiveFilesystemTargetE(pathA, pathB)
 	return same
@@ -3194,7 +3319,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// existing ancestor can be a file only on a corrupt store path)
 		// falls back to os.Stat's outcome so freshRootErr keeps its
 		// previous meaning.
-		freshRoot, freshRootErr := statDirForIdentity(root)
+		freshRoot, freshRootErr := statDirForIdentityGated(root)
 		if freshRootErr != nil && !errors.Is(freshRootErr, os.ErrNotExist) {
 			if plain, perr := os.Stat(root); perr == nil && !plain.IsDir() {
 				freshRoot, freshRootErr = plain, nil
@@ -3449,7 +3574,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if info != nil {
 				// Handle-derived (see statDirForIdentity): this info is
 				// compared under storeReserveMu on the next iteration.
-				if fresh, err := statDirForIdentity(path); err == nil {
+				if fresh, err := statDirForIdentityGated(path); err == nil {
 					info = fresh
 				}
 			}
@@ -3688,7 +3813,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			// held across both calls below and released right after
 			// recreation; mkdirStoreDir keeps its bounded retries as a
 			// backstop for non-identity handles.
-			gateRelease, gateOK := identityHandleGateAcquireExclusive(identityProbeTimeout)
+			var gateOK bool
+			gateRelease, gateOK = identityHandleGateAcquireExclusive(identityProbeTimeout)
 			if !gateOK {
 				return nil, fmt.Errorf("%w: %s", errStoreBusy, storeDir)
 			}
@@ -3780,7 +3906,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if resolvedDir != storeDir {
 			// Handle-derived (see statDirForIdentity): this info is
 			// assigned to the reservation under storeReserveMu below.
-			if info, statErr := statDirForIdentity(filepath.Join(resolvedDir, "jetstream")); statErr == nil {
+			if info, statErr := statDirForIdentityGated(filepath.Join(resolvedDir, "jetstream")); statErr == nil {
 				newKey, newInfo := storeReservationKey(resolvedDir)
 				if newKey != reservationKey {
 					if releaseStore != nil {
@@ -3986,7 +4112,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// compared under storeReserveMu in the commit scan
 					// and stored on the reservation, so it must never be
 					// a lazy Windows os.Stat result.
-					freshJSInfo, freshJSErr = statDirForIdentity(filepath.Join(storeDir, "jetstream"))
+					freshJSInfo, freshJSErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
 					if freshJSErr == nil {
 						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
 							if attempt == 3 {
@@ -4136,14 +4262,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							}
 						}
 						if proven {
-							// No candidate may have appeared or changed
-							// during the unlocked proof: re-run the
-							// wasReset seen-state check over the whole
-							// map. A candidate that is neither snapshotted
-							// above nor matching its seen state forces a
-							// fresh snapshot instead of publishing over it.
+							// Repeat the complete conflict check after the
+							// unlocked proof (review 6522499400 Major
+							// 5067356919): the first pass ran before the
+							// unlock, so a reservation admitted during the
+							// proof window is invisible to it. Candidates
+							// snapshotted for the proof are exempt from the
+							// wasReset seen-state check (they were proven
+							// unrelated and revalidated unchanged above);
+							// every other candidate must still pass the
+							// resetting, late-alias, and backing-identity
+							// checks exactly as in the first pass. Any doubt
+							// forces a fresh snapshot instead of publishing
+							// over it.
 							for candKey, candidate := range storeReservations {
-								if candidate == existing || candidate == nil || candidate.resetting || !candidate.wasReset {
+								if candidate == existing || candidate == nil {
 									continue
 								}
 								snapshotted := false
@@ -4153,11 +4286,46 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 										break
 									}
 								}
-								if snapshotted {
+								if candidate.resetting {
+									if snapshotted {
+										proven = false
+										break
+									}
+									curState := targetProbeState{
+										tail:          candidate.tail,
+										resetting:     true,
+										root:          candidate.root,
+										storeDir:      candidate.storeDir,
+										jetstreamPath: candidate.jetstreamPath,
+										hasInfo:       candidate.info != nil,
+										callLogicalJS: publishJS,
+									}
+									if prev, ok := probedReset[candidate]; !ok || prev != curState {
+										proven = false
+										break
+									}
+								} else if candidate.wasReset {
+									if !snapshotted {
+										seenState, ok := seenCandidates[candidate]
+										if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
+											proven = false
+											break
+										}
+									}
+								} else if _, wasProbedReset := probedReset[candidate]; wasProbedReset {
+									proven = false
+									break
+								}
+								if candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
+									if _, watched := watchedSet[candKey]; !watched {
+										proven = false
+										break
+									}
+								}
+								if !tailsMatch(candidate.tail, publishTail) {
 									continue
 								}
-								seenState, ok := seenCandidates[candidate]
-								if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 									proven = false
 									break
 								}
@@ -4176,11 +4344,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						// Proven unrelated and unchanged: fall through to
 						// the publish below with the lock still held. The
-						// identity conflict scan already ran in the first
-						// pass; candidates proven unrelated cannot match
-						// newInfo (alias resolution compares live identity
-						// for same-tail candidates), and every other
-						// candidate was unchanged since validation.
+						// complete conflict check was repeated above
+						// after the unlocked proof; candidates proven
+						// unrelated cannot match newInfo (alias resolution
+						// compares live identity for same-tail candidates),
+						// and every other candidate passed the repeated
+						// resetting, late-alias, and backing-identity
+						// checks under this lock hold.
 					}
 					if moveErr == nil && newKey != reservationKey {
 						targetKey := newKey

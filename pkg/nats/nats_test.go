@@ -4901,7 +4901,9 @@ func TestIdentityHandleGateBlocksAndDrains(t *testing.T) {
 // stat returns errIdentityProbeBusy (fail-closed) while a reset holds the
 // gate exclusively on Windows, and succeeds otherwise.
 func TestGatedStatFailsClosedWhileGateHeld(t *testing.T) {
-	t.Parallel()
+	// Not parallel: mutates process-wide identityProbeTimeout and
+	// holds the process-wide identity gate (review 6522499400 Major
+	// 5067356909).
 	dir := t.TempDir()
 	info, err := statDirForIdentityGated(dir)
 	if err != nil || info == nil {
@@ -4921,5 +4923,77 @@ func TestGatedStatFailsClosedWhileGateHeld(t *testing.T) {
 	defer func() { identityProbeTimeout = oldTimeout }()
 	if _, err := statDirForIdentityGated(dir); !errors.Is(err, errIdentityProbeBusy) {
 		t.Fatalf("gated stat under writer err = %v, want errIdentityProbeBusy", err)
+	}
+}
+
+// TestIdentityGateUnrelatedReaderDoesNotBlockReset (review
+// 6522499400 architecture Minor): a stalled gated reader on an
+// unrelated directory must not delay an exclusive reset lease for a
+// different store directory. Windows-only mechanics; off Windows the
+// gate is a no-op and only lease shapes round-trip.
+func TestIdentityGateUnrelatedReaderDoesNotBlockReset(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		release, ok := identityHandleGateEnterFor(t.TempDir())
+		if !ok || release == nil {
+			t.Fatal("non-Windows gate enter failed")
+		}
+		release()
+		return
+	}
+	unrelated := t.TempDir()
+	storeDir := t.TempDir()
+	// Reader on an unrelated directory.
+	releaseReader, ok := identityHandleGateEnterFor(unrelated)
+	if !ok {
+		t.Fatal("unrelated reader enter failed")
+	}
+	defer releaseReader()
+	// Exclusive lease for a different directory must still grant
+	// promptly despite the unrelated reader.
+	releaseWriter, ok := identityHandleGateAcquireExclusiveFor(storeDir, 2*time.Second)
+	if !ok {
+		t.Fatal("exclusive lease blocked by unrelated-directory reader")
+	}
+	// Overlapping reader must wait while the writer holds.
+	if _, ok := identityHandleGateEnterFor(storeDir); ok {
+		releaseWriter()
+		t.Fatal("overlapping reader entered while writer held the gate")
+	}
+	releaseWriter()
+	// After release the overlapping reader proceeds.
+	release2, ok := identityHandleGateEnterFor(storeDir)
+	if !ok {
+		t.Fatal("reader enter failed after writer released")
+	}
+	release2()
+}
+
+// TestWatchedTargetsTrackedPerKey (review 6522499400 additional
+// comment): two watchers on one key with different logical targets
+// must both stay recorded; unwatching retires every target so no
+// scoped revision entry leaks for the overwritten target.
+func TestWatchedTargetsTrackedPerKey(t *testing.T) {
+	storeReserveMu.Lock()
+	defer storeReserveMu.Unlock()
+	key := filepath.Join(t.TempDir(), "jetstream") + "\x00."
+	targetA := filepath.Join(t.TempDir(), "a", "jetstream")
+	targetB := filepath.Join(t.TempDir(), "b", "jetstream")
+	watchPublicationAliasesLocked([]string{key}, targetA)
+	watchPublicationAliasesLocked([]string{key}, targetB)
+	if got := storePublicationAliasesJS[key]; len(got) != 2 || got[targetA] == 0 || got[targetB] == 0 {
+		t.Fatalf("watched targets = %v, want both %q and %q recorded", got, targetA, targetB)
+	}
+	storeAliasMutationRevByTarget[targetA] = 7
+	storeAliasMutationRevByTarget[targetB] = 9
+	unwatchPublicationAliasesLocked([]string{key})
+	unwatchPublicationAliasesLocked([]string{key})
+	if _, ok := storePublicationAliasesJS[key]; ok {
+		t.Fatal("watched targets entry retained after last watcher")
+	}
+	if _, ok := storeAliasMutationRevByTarget[targetA]; ok {
+		t.Fatal("scoped rev for overwritten target retained after last watcher")
+	}
+	if _, ok := storeAliasMutationRevByTarget[targetB]; ok {
+		t.Fatal("scoped rev for last target retained after last watcher")
 	}
 }
