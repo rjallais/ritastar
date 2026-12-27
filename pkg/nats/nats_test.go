@@ -4480,3 +4480,186 @@ func TestReserveStoreRetriesWhenLogicalJSChangesAcrossStat(t *testing.T) {
 		t.Fatalf("stat probe calls = %d, want >= 2 (admission retried after logical path changed)", got)
 	}
 }
+
+// Regression (CodeRabbit 6520792848 Major 5065861042): a candidate that
+// was non-resetting at publication validation and then starts and
+// completes a reset before the commit lock publishes a new identity
+// under a different key/target, so neither the watched revisions nor
+// the identity loop can see it. The commit must revalidate the state
+// recorded at validation and retry when it differs, while an unchanged
+// candidate still matches so unrelated stores do not retry.
+func TestPublicationSeenCandidateStateRevalidatedAtCommit(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store-a")
+	storeB := filepath.Join(tmp, "store-b")
+	storeC := filepath.Join(tmp, "store-c")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	jsC := filepath.Join(storeC, "jetstream")
+	for _, js := range []string{jsA, jsB, jsC} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := jsA + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeA)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	aliasKeys, err := publicationAliasKeys(publishKey, storeA, jsA)
+	if err != nil {
+		t.Fatalf("publicationAliasKeys: %v", err)
+	}
+	storeReserveMu.Lock()
+	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jsA)
+	capturedAliasRev := captureAliasMutationLocked(jsA)
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+	mkCand := func(store, js string) (*storeReservation, string) {
+		info, serr := os.Stat(js)
+		if serr != nil {
+			t.Fatal(serr)
+		}
+		cand := &storeReservation{
+			done:          make(chan struct{}),
+			tail:          ".",
+			root:          js,
+			storeDir:      store,
+			jetstreamPath: js,
+			info:          info,
+			identity:      identityOf(info),
+		}
+		return cand, js + "\x00."
+	}
+	resB, keyB := mkCand(storeB, jsB)
+	resC, keyC := mkCand(storeC, jsC)
+	storeReserveMu.Lock()
+	storeReservations[keyB] = resB
+	storeReservations[keyC] = resC
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		delete(storeReservations, keyB)
+		delete(storeReservations, keyC)
+		storeReserveMu.Unlock()
+	}()
+	valid, seen := publicationSnapshotValidWithDeadline(publishKey, storeA, jsA, aliasKeys, captured, capturedEpochs, capturedAliasRev, nil, time.Now().Add(identityProbeTimeout))
+	if !valid {
+		t.Fatal("snapshot invalid with only unrelated candidates present")
+	}
+	seenB, ok := seen[resB]
+	if !ok {
+		t.Fatal("non-resetting candidate B missing from seen states")
+	}
+	storeReserveMu.Lock()
+	if !publicationSeenStateMatches(seenB, keyB, resB) {
+		storeReserveMu.Unlock()
+		t.Fatal("unchanged candidate B did not match its recorded state")
+	}
+	storeReserveMu.Unlock()
+	// Simulate B starting and completing a reset between validation and
+	// the commit lock: it publishes a replacement identity K.
+	jsK := filepath.Join(tmp, "k", "jetstream")
+	if err := os.MkdirAll(jsK, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoK, err := os.Stat(jsK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeReserveMu.Lock()
+	resB.wasReset = true
+	resB.info = infoK
+	resB.identity = identityOf(infoK)
+	resB.jetstreamPath = jsK
+	matchesB := publicationSeenStateMatches(seenB, keyB, resB)
+	seenC := seen[resC]
+	matchesC := publicationSeenStateMatches(seenC, keyC, resC)
+	storeReserveMu.Unlock()
+	if matchesB {
+		t.Fatal("candidate B state changed across its reset publish but still matched recorded state")
+	}
+	if !matchesC {
+		t.Fatal("unchanged candidate C stopped matching recorded state")
+	}
+}
+
+// Regression (CodeRabbit 6520792848 Minor): liveAliasPaths must resolve
+// the candidate's jetstream child, not only its existing prefix, so a
+// retarget of only "<storeDir>/jetstream" changes the revalidated live
+// path and a resetting candidate's cached negative probe is re-run.
+func TestReserveStoreReprobesAfterCandidateJetstreamChildRetarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink fixture needs unprivileged symlinks")
+	}
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	realA := filepath.Join(tmp, "real-a")
+	if err := os.MkdirAll(filepath.Join(realA, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	callerStore := filepath.Join(tmp, "caller")
+	if err := os.MkdirAll(filepath.Join(callerStore, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(tmp, "wrapper")
+	if err := os.MkdirAll(wrapper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(realA, "jetstream"), filepath.Join(wrapper, "jetstream")); err != nil {
+		t.Fatal(err)
+	}
+	candKey := filepath.Join(tmp, "cand-root") + "\x00missing"
+	cand := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          "missing",
+		resetting:     true,
+		wasReset:      true,
+		root:          filepath.Join(tmp, "cand-root"),
+		storeDir:      wrapper,
+		jetstreamPath: filepath.Join(realA, "jetstream"),
+	}
+	dir, info := storeReservationKey(callerStore)
+	if info == nil {
+		t.Fatal("caller info is nil")
+	}
+	storeReserveMu.Lock()
+	storeReservations[candKey] = cand
+	storeReserveMu.Unlock()
+	t.Cleanup(func() {
+		storeReserveMu.Lock()
+		delete(storeReservations, candKey)
+		storeReserveMu.Unlock()
+	})
+	var probeCalls atomic.Int64
+	origFn := sameReservationTargetFn
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		n := probeCalls.Add(1)
+		same, serr := sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		if n == 1 {
+			_ = os.Remove(filepath.Join(wrapper, "jetstream"))
+			_ = os.Symlink(filepath.Join(callerStore, "jetstream"), filepath.Join(wrapper, "jetstream"))
+		}
+		return same, serr
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origFn })
+	res, release, _, err := reserveStore(dir, info, 400*time.Millisecond, callerStore)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore after jetstream child retarget err = %v (res=%v), want errStoreBusy", err, res != nil)
+	}
+	if got := probeCalls.Load(); got < 2 {
+		t.Fatalf("candidate probe calls = %d, want re-probe after jetstream child retarget", got)
+	}
+}

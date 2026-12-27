@@ -1254,6 +1254,49 @@ type reservationSnapshot struct {
 	jetstreamPath string
 }
 
+// publicationSeenState records one non-resetting candidate's comparable
+// state as seen during publication snapshot validation, so the commit
+// lock can tell whether the candidate changed (started and completed a
+// reset, publishing a new identity) between validation and commit. The
+// revision checks cannot see that change when the candidate's key was
+// never watched and its target differs from the publisher's, and the
+// identity loop compares the publisher's fresh stat against the
+// candidate's replacement identity, so without this record a candidate
+// that was merely present at validation would let a stale snapshot
+// publish over its replacement. Info is retained for the SameFile check
+// in publicationSeenStateMatches; every other field compares directly.
+type publicationSeenState struct {
+	key           string
+	tail          string
+	resetting     bool
+	wasReset      bool
+	identity      identityKey
+	root          string
+	storeDir      string
+	jetstreamPath string
+	hasInfo       bool
+	info          os.FileInfo
+}
+
+// publicationSeenStateMatches reports whether candidate, still stored
+// under candKey, matches the state recorded for it during publication
+// snapshot validation. Callers must hold storeReserveMu.
+func publicationSeenStateMatches(seen publicationSeenState, candKey string, candidate *storeReservation) bool {
+	if candidate == nil {
+		return false
+	}
+	if seen.key != candKey || seen.tail != candidate.tail || seen.resetting != candidate.resetting ||
+		seen.wasReset != candidate.wasReset || seen.identity != candidate.identity ||
+		seen.root != candidate.root || seen.storeDir != candidate.storeDir ||
+		seen.jetstreamPath != candidate.jetstreamPath || seen.hasInfo != (candidate.info != nil) {
+		return false
+	}
+	if seen.info != nil && candidate.info != nil && !os.SameFile(seen.info, candidate.info) {
+		return false
+	}
+	return true
+}
+
 // sameStoredTargetProbeState reports whether two probe states agree on
 // every stored field. The live-resolution fields are excluded: they are
 // captured outside storeReserveMu just before a negative probe runs and
@@ -1680,7 +1723,7 @@ func publicationSnapshotValid(publishKey, storeDir, publishJS string, aliasKeys 
 	return valid
 }
 
-func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasCapture aliasMutationCapture, publishInfo os.FileInfo, deadline time.Time) (bool, map[*storeReservation]struct{}) {
+func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasCapture aliasMutationCapture, publishInfo os.FileInfo, deadline time.Time) (bool, map[*storeReservation]publicationSeenState) {
 	_, publishTail, _ := strings.Cut(publishKey, "\x00")
 	storeReserveMu.Lock()
 	if !publicationRevisionsUnchangedLocked(publishRevs) {
@@ -1723,10 +1766,21 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 			return false, nil
 		}
 	}
-	seen := make(map[*storeReservation]struct{}, len(candidates))
+	seen := make(map[*storeReservation]publicationSeenState, len(candidates))
 	for _, c := range candidates {
 		if !c.resetting && c.res != nil {
-			seen[c.res] = struct{}{}
+			seen[c.res] = publicationSeenState{
+				key:           c.key,
+				tail:          c.tail,
+				resetting:     c.resetting,
+				wasReset:      c.wasReset,
+				identity:      c.identity,
+				root:          c.root,
+				storeDir:      c.storeDir,
+				jetstreamPath: c.jetstreamPath,
+				hasInfo:       c.hasInfo,
+				info:          c.info,
+			}
 		}
 	}
 	return true, seen
@@ -1886,7 +1940,8 @@ func liveAliasPaths(storeDir string) (resolvedStoreDir, resolvedJSPath string) {
 	}
 	prefix, missing := splitExistingPrefix(storeDir)
 	resolvedStoreDir = prefix + missing
-	resolvedJSPath = filepath.Join(resolvedStoreDir, "jetstream")
+	jsPrefix, jsMissing := splitExistingPrefix(filepath.Join(resolvedStoreDir, "jetstream"))
+	resolvedJSPath = jsPrefix + jsMissing
 	return resolvedStoreDir, resolvedJSPath
 }
 
@@ -3672,7 +3727,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								break
 							}
 						} else if candidate.wasReset {
-							if _, ok := seenCandidates[candidate]; !ok {
+							seenState, ok := seenCandidates[candidate]
+							if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
 								needsRetry = true
 								break
 							}
