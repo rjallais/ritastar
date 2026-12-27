@@ -2105,6 +2105,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	capturedAliasRev := storeAliasMutationRev
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2118,7 +2119,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve unrelated: %v", err)
 	}
-	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if !valid {
 		releaseOther()
 		t.Fatal("unrelated late reservation invalidated publication snapshot")
@@ -2141,7 +2142,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	bumpReservationsRevLocked(aliasKey)
 	unchanged := publicationRevisionsUnchangedLocked(captured)
 	storeReserveMu.Unlock()
-	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if !unchanged {
 		t.Fatal("late alias publication unexpectedly bumped a watched revision")
 	}
@@ -2261,6 +2262,7 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	capturedAliasRev := storeAliasMutationRev
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2279,7 +2281,7 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Unlock()
 	releaseOther()
-	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if !valid {
 		t.Fatal("unrelated alias release invalidated publication snapshot")
 	}
@@ -2301,7 +2303,7 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	storeReserveMu.Lock()
 	unchanged := publicationRevisionsUnchangedLocked(captured)
 	storeReserveMu.Unlock()
-	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	valid = publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if !unchanged {
 		t.Fatal("late alias unexpectedly bumped a watched revision")
 	}
@@ -2397,6 +2399,7 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	capturedA, capturedEpochsA := watchPublicationAliasesLocked(aliasKeysA, jetstreamDir)
+	capturedAliasRevA := storeAliasMutationRev
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2432,7 +2435,7 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	storeReserveMu.Lock()
 	unwatchPublicationAliasesLocked(keysB)
 	storeReserveMu.Unlock()
-	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeysA, capturedA, capturedEpochsA)
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeysA, capturedA, capturedEpochsA, capturedAliasRevA)
 	if valid {
 		t.Fatal("other snapshot's alias membership suppressed epoch advance; stale snapshot validated")
 	}
@@ -2480,6 +2483,7 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	capturedAliasRev := storeAliasMutationRev
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2502,7 +2506,7 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	releaseAlias := func() {
 		releaseReservation(aliasKey, aliasRes)
 	}
-	validLive := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	validLive := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if validLive {
 		t.Fatal("live bind-mount alias reservation left stale snapshot valid")
 	}
@@ -2517,7 +2521,7 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseAlias()
-	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs)
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
 	if valid {
 		t.Fatal("bind-mount alias reset+release left stale snapshot valid")
 	}
@@ -2670,7 +2674,7 @@ func TestPublicationAliasResolutionSkipsCrossStoreProbeWhenCachedIdentityDiffers
 	})
 
 	deadline := time.Now().Add(time.Second)
-	aliasKeys, publishJS, revs, epochs, freshInfo, freshErr, err := beginPublicationWatch(kA, storeA, deadline)
+	aliasKeys, publishJS, revs, epochs, aliasRev, freshInfo, freshErr, err := beginPublicationWatch(kA, storeA, deadline)
 	if err != nil {
 		t.Fatalf("beginPublicationWatch: %v (freshErr=%v)", err, freshErr)
 	}
@@ -2679,7 +2683,7 @@ func TestPublicationAliasResolutionSkipsCrossStoreProbeWhenCachedIdentityDiffers
 		unwatchPublicationAliasesLocked(aliasKeys)
 		storeReserveMu.Unlock()
 	}()
-	if valid, _ := publicationSnapshotValidWithDeadline(kA, storeA, publishJS, aliasKeys, revs, epochs, freshInfo, deadline); !valid {
+	if valid, _ := publicationSnapshotValidWithDeadline(kA, storeA, publishJS, aliasKeys, revs, epochs, aliasRev, freshInfo, deadline); !valid {
 		t.Fatal("publicationSnapshotValidWithDeadline returned false for distinct initialized stores")
 	}
 	releaseB()
@@ -3723,4 +3727,147 @@ func TestReserveStoreRevisionRetryEnforcesDeadline(t *testing.T) {
 	if res == nil {
 		t.Fatal("zero-timeout reserve returned a nil reservation")
 	}
+}
+
+// Regression (CodeRabbit 6518726306 Minor 5064076708): a resetting
+// late alias released under a differently spelled jetstreamPath
+// matches no epoch (string mismatch, resetting excluded from live
+// probes), but its release advances the process-wide alias-mutation
+// counter. A snapshot captured before that release must therefore
+// validate as stale purely through the captured alias revision.
+func TestPublicationResettingLateAliasReleaseInvalidatesViaAliasRev(t *testing.T) {
+	// Not parallel: asserts process-wide publication watcher state.
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "store")
+	jetstreamDir := filepath.Join(storeDir, "jetstream")
+	if err := os.MkdirAll(jetstreamDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jetstreamDir + "\x00."
+	aliasStore := filepath.Join(tmp, "alias-store")
+	aliasJS := filepath.Join(aliasStore, "jetstream")
+	aliasKey := aliasJS + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	aliasKeys, err := publicationAliasKeys(publishKey, storeDir, jetstreamDir)
+	if err != nil {
+		t.Fatalf("publicationAliasKeys: %v", err)
+	}
+	storeReserveMu.Lock()
+	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
+	capturedAliasRev := storeAliasMutationRev
+	storeReserveMu.Unlock()
+	defer func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		storeReserveMu.Unlock()
+	}()
+	// Late alias still resetting at release, with a differently
+	// spelled jetstreamPath: no direct match, no probe, no epoch.
+	aliasRes := &storeReservation{done: make(chan struct{}), tail: ".", root: aliasJS, storeDir: aliasStore, jetstreamPath: aliasJS, resetting: true}
+	storeReserveMu.Lock()
+	storeReservations[aliasKey] = aliasRes
+	storeReserveMu.Unlock()
+	releaseReservation(aliasKey, aliasRes)
+	storeReserveMu.Lock()
+	aliasRevMoved := !publicationAliasRevUnchangedLocked(capturedAliasRev)
+	epochsUnchanged := publicationEpochsUnchangedLocked(capturedEpochs)
+	storeReserveMu.Unlock()
+	if epochsUnchanged == false {
+		t.Fatal("setup: resetting late-alias release unexpectedly advanced a watched epoch")
+	}
+	if !aliasRevMoved {
+		t.Fatal("setup: resetting late-alias release did not advance alias mutation counter")
+	}
+	valid := publicationSnapshotValid(publishKey, storeDir, jetstreamDir, aliasKeys, captured, capturedEpochs, capturedAliasRev)
+	if valid {
+		t.Fatal("resetting late-alias release left stale publication snapshot valid via aliasRev")
+	}
+}
+
+// Regression (CodeRabbit 6518726306 Minor 5064076706): one stalled
+// path must not consume every global probe slot through distinct
+// partners. Outstanding leader probes involving the same path are
+// bounded per path; a further distinct probe touching the capped
+// path fails busy before taking a global slot, while an unrelated
+// pair still runs.
+func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
+	// Not parallel: mutates process-wide probe state.
+	entered := make(chan struct{}, 1)
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	closeUnblock := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var wg sync.WaitGroup
+	fn := func() (bool, error) {
+		wg.Add(1)
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return true, nil
+	}
+	t.Cleanup(func() {
+		closeUnblock()
+		wg.Wait()
+		identityProbeInflightMu.Lock()
+		if len(identityProbePathInflight) != 0 {
+			t.Errorf("per-path probe holds leaked: %v", identityProbePathInflight)
+		}
+		identityProbeInflightMu.Unlock()
+	})
+	stalled := "/stalled-path"
+	deadline := time.Now().Add(10 * time.Second)
+	// Fill the per-path cap with distinct partners, all stalled.
+	for i := 0; i < identityProbeMaxPerPath; i++ {
+		partner := fmt.Sprintf("/partner-%d", i)
+		go func() {
+			_, _ = runBoundedIdentityProbe(identityProbeKey("live", stalled, partner), deadline, fn)
+		}()
+	}
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled leader probe never entered fn")
+	}
+	// Poll until the per-path cap is reached deterministically.
+	pollDeadline := time.Now().Add(2 * time.Second)
+	for {
+		identityProbeInflightMu.Lock()
+		n := identityProbePathInflight[stalled]
+		identityProbeInflightMu.Unlock()
+		if n >= identityProbeMaxPerPath {
+			break
+		}
+		if time.Now().After(pollDeadline) {
+			t.Fatalf("per-path count = %d, want cap %d", n, identityProbeMaxPerPath)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// A further distinct partner touching the stalled path is
+	// refused busy without running fn.
+	var extraCalls atomic.Int64
+	_, err := runBoundedIdentityProbe(identityProbeKey("live", stalled, "/partner-extra"), time.Now().Add(2*time.Second), func() (bool, error) {
+		extraCalls.Add(1)
+		return true, nil
+	})
+	if !errors.Is(err, errIdentityProbeBusy) {
+		t.Fatalf("capped-path probe err = %v, want errIdentityProbeBusy", err)
+	}
+	if got := extraCalls.Load(); got != 0 {
+		t.Fatalf("capped-path probe ran fn %d times, want 0", got)
+	}
+	// An unrelated pair is unaffected by the cap.
+	same, err := runBoundedIdentityProbe(identityProbeKey("live", "/unrelated-a", "/unrelated-b"), time.Now().Add(2*time.Second), func() (bool, error) {
+		return true, nil
+	})
+	if err != nil || !same {
+		t.Fatalf("unrelated probe = (%v, %v), want (true, nil)", same, err)
+	}
+	closeUnblock()
+	wg.Wait()
 }
