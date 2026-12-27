@@ -4273,3 +4273,201 @@ func TestReserveStoreReprobesAfterCandidateSymlinkRetarget(t *testing.T) {
 		t.Fatalf("candidate probe calls = %d, want re-probe after retarget", got)
 	}
 }
+
+func TestUnresolvedWatcherAdvancesUntiedRevDespiteDirectMatch(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "a")
+	storeB := filepath.Join(tmp, "b")
+	storeC := filepath.Join(tmp, "c")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	jsC := filepath.Join(storeC, "jetstream")
+	for _, js := range []string{jsA, jsB, jsC} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	matchedKey := jsA + "\x00."
+	unresolvedKey := jsC + "\x00."
+	relKey := jsB + "\x00."
+	cleanup := func() {
+		storeReserveMu.Lock()
+		for _, k := range []string{matchedKey, unresolvedKey} {
+			if storePublicationWatchers[k] > 0 {
+				unwatchPublicationAliasesLocked([]string{k})
+			}
+		}
+		delete(storeReservations, relKey)
+		storeReserveMu.Unlock()
+	}
+	t.Cleanup(cleanup)
+	storeReserveMu.Lock()
+	watchPublicationAliasesLocked([]string{matchedKey}, jsB)
+	watchPublicationAliasesLocked([]string{unresolvedKey}, "")
+	rel := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		root:          jsB,
+		storeDir:      storeB,
+		jetstreamPath: jsB,
+		wasReset:      true,
+		resetting:     true,
+	}
+	storeReservations[relKey] = rel
+	beforeUntied := storeAliasMutationRevUntied
+	beforeScoped := aliasMutationRevForTargetLocked(jsB)
+	storeReserveMu.Unlock()
+	releaseReservation(relKey, rel)
+	storeReserveMu.Lock()
+	afterUntied := storeAliasMutationRevUntied
+	afterScoped := aliasMutationRevForTargetLocked(jsB)
+	epoch := storePublicationEpochs[matchedKey]
+	storeReserveMu.Unlock()
+	if epoch == 0 {
+		t.Fatal("directly matched watcher did not advance its epoch")
+	}
+	if afterUntied != beforeUntied+1 {
+		t.Fatalf("untied rev = %d -> %d, want +1 when an unresolved watcher coexists with a direct match", beforeUntied, afterUntied)
+	}
+	if afterScoped != beforeScoped+1 {
+		t.Fatalf("scoped rev for released target = %d -> %d, want +1", beforeScoped, afterScoped)
+	}
+}
+
+func TestReserveStoreReleasedCandidateSkipsLiveRevalidation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink fixture needs unprivileged symlinks")
+	}
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	realA := filepath.Join(tmp, "real-a")
+	if err := os.MkdirAll(filepath.Join(realA, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(realA, link); err != nil {
+		t.Fatal(err)
+	}
+	callerStore := filepath.Join(tmp, "caller")
+	if err := os.MkdirAll(filepath.Join(callerStore, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	candKey := filepath.Join(tmp, "cand-root") + "\x00missing"
+	cand := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          "missing",
+		root:          filepath.Join(tmp, "cand-root"),
+		storeDir:      link,
+		jetstreamPath: filepath.Join(realA, "jetstream"),
+	}
+	candInfo, err := os.Stat(filepath.Join(realA, "jetstream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand.info = candInfo
+	cand.identity = identityOf(candInfo)
+	dir, info := storeReservationKey(callerStore)
+	if info == nil {
+		t.Fatal("caller info is nil")
+	}
+	storeReserveMu.Lock()
+	storeReservations[candKey] = cand
+	storeReserveMu.Unlock()
+	t.Cleanup(func() {
+		storeReserveMu.Lock()
+		delete(storeReservations, candKey)
+		storeReserveMu.Unlock()
+	})
+	var probeCalls atomic.Int64
+	origFn := sameReservationTargetFn
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		n := probeCalls.Add(1)
+		same, serr := sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		if n == 1 {
+			// Release the candidate after its negative probe: the next
+			// iteration must discard it without a live-path walk.
+			storeReserveMu.Lock()
+			delete(storeReservations, candKey)
+			storeReserveMu.Unlock()
+			close(cand.done)
+		}
+		return same, serr
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origFn })
+	origLive := liveAliasPathsFn
+	var liveCalls atomic.Int64
+	liveAliasPathsFn = func(storeDir string) (string, string) {
+		liveCalls.Add(1)
+		return origLive(storeDir)
+	}
+	t.Cleanup(func() { liveAliasPathsFn = origLive })
+	res, release, _, err := reserveStore(dir, info, 400*time.Millisecond, callerStore)
+	if release != nil {
+		release()
+	}
+	if err != nil {
+		t.Fatalf("reserveStore after candidate release err = %v, want admission", err)
+	}
+	if res == nil {
+		t.Fatal("reserveStore returned nil reservation")
+	}
+	if got := probeCalls.Load(); got != 1 {
+		t.Fatalf("candidate probe calls = %d, want exactly 1 (no re-probe after release)", got)
+	}
+	if got := liveCalls.Load(); got != 1 {
+		t.Fatalf("liveAliasPaths calls = %d, want exactly 1 (initial capture only; released candidate skipped)", got)
+	}
+}
+
+func TestReserveStoreRetriesWhenLogicalJSChangesAcrossStat(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	j1 := filepath.Join(tmp, "j1")
+	j2 := filepath.Join(tmp, "j2")
+	for _, j := range []string{j1, j2} {
+		if err := os.MkdirAll(j, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(j1, link); err != nil {
+		t.Fatal(err)
+	}
+	dir, info := storeReservationKey(link)
+	if info == nil {
+		t.Fatal("info is nil")
+	}
+	var statCalls atomic.Int64
+	origStatProbe := storeReserveStatProbe
+	storeReserveStatProbe = func() {
+		if statCalls.Add(1) == 1 {
+			_ = os.Remove(link)
+			_ = os.Symlink(j2, link)
+		}
+	}
+	t.Cleanup(func() { storeReserveStatProbe = origStatProbe })
+	res, release, _, err := reserveStore(dir, info, 400*time.Millisecond, link)
+	if release != nil {
+		release()
+	}
+	if err != nil {
+		t.Fatalf("reserveStore err = %v, want admission after retry with fresh logical path", err)
+	}
+	if res == nil {
+		t.Fatal("reserveStore returned nil reservation")
+	}
+	wantJS := logicalJetstreamPath(link)
+	if res.jetstreamPath != wantJS {
+		t.Fatalf("granted jetstreamPath = %q, want fresh %q (stale pre-stat value must not be stored)", res.jetstreamPath, wantJS)
+	}
+	if got := statCalls.Load(); got < 2 {
+		t.Fatalf("stat probe calls = %d, want >= 2 (admission retried after logical path changed)", got)
+	}
+}

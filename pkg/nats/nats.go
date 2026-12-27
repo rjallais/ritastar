@@ -500,6 +500,11 @@ func probeDeadlineFor(deadline time.Time) time.Time {
 type identityProbeResult struct {
 	same bool
 	err  error
+	// liveStoreDir/liveJSPath carry the live alias resolutions a
+	// reserveStore candidate probe captured before its comparison ran
+	// (see liveAliasPathsBounded); empty for every other probe kind.
+	liveStoreDir string
+	liveJSPath   string
 }
 
 // identityProbeCall is one in-flight probe shared by every caller that
@@ -625,9 +630,25 @@ func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, er
 // coalescing key do not consume per-path budget. The key still governs
 // single-flight coalescing.
 func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time, fn func() (bool, error)) (bool, error) {
+	same, _, err := runBoundedIdentityProbeResult(key, paths, deadline, func() (identityProbeResult, error) {
+		same, err := fn()
+		return identityProbeResult{same: same}, err
+	})
+	return same, err
+}
+
+// runBoundedIdentityProbeResult is runBoundedIdentityProbePaths for
+// probes whose caller also needs auxiliary values captured inside the
+// bounded execution (the live alias resolutions recorded before a
+// reserveStore candidate comparison). The full identityProbeResult
+// rides the shared call, so coalesced followers observe the leader's
+// capture; on timeout or budget exhaustion the returned result is zero
+// with err set, so callers fail closed instead of treating a missing
+// capture as a confirmed result.
+func runBoundedIdentityProbeResult(key string, paths []string, deadline time.Time, fn func() (identityProbeResult, error)) (bool, identityProbeResult, error) {
 	wait := time.Until(deadline)
 	if wait <= 0 {
-		return false, errIdentityProbeTimeout
+		return false, identityProbeResult{}, errIdentityProbeTimeout
 	}
 	// Join an in-flight probe of the same target if one exists.
 	identityProbeInflightMu.Lock()
@@ -640,9 +661,9 @@ func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time
 		defer timer.Stop()
 		select {
 		case <-call.done:
-			return call.res.same, call.res.err
+			return call.res.same, call.res, call.res.err
 		case <-timer.C:
-			return false, errIdentityProbeTimeout
+			return false, identityProbeResult{}, errIdentityProbeTimeout
 		}
 	}
 	probePaths := paths
@@ -654,7 +675,7 @@ func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time
 		identityProbeInflightMu.Unlock()
 		call.res = identityProbeResult{err: errIdentityProbeBusy}
 		close(call.done)
-		return false, errIdentityProbeBusy
+		return false, identityProbeResult{}, errIdentityProbeBusy
 	}
 	call.pathHeld = true
 	identityProbeInflight[key] = call
@@ -676,7 +697,7 @@ func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time
 		// a confirmed nonmatch that authorizes reservation admission.
 		call.res = identityProbeResult{err: errIdentityProbeBusy}
 		close(call.done)
-		return false, errIdentityProbeBusy
+		return false, identityProbeResult{}, errIdentityProbeBusy
 	}
 	go func() {
 		defer func() {
@@ -689,14 +710,15 @@ func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time
 			identityProbeInflightMu.Unlock()
 			close(call.done)
 		}()
-		same, err := fn()
-		call.res = identityProbeResult{same: same, err: err}
+		res, err := fn()
+		res.err = err
+		call.res = res
 	}()
 	select {
 	case <-call.done:
-		return call.res.same, call.res.err
+		return call.res.same, call.res, call.res.err
 	case <-timer.C:
-		return false, errIdentityProbeTimeout
+		return false, identityProbeResult{}, errIdentityProbeTimeout
 	}
 }
 
@@ -746,6 +768,60 @@ func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLog
 	return runBoundedIdentityProbePaths(key, paths, deadline, func() (bool, error) {
 		return fn(candidate, storeDir, callLogicalJS)
 	})
+}
+
+// sameReservationTargetBoundedLive is sameReservationTargetBounded with
+// the candidate's live alias resolutions captured inside the same
+// bounded execution, immediately before the comparison runs. The
+// returned resolutions therefore share the probe's deadline and
+// coalescing: a stalled EvalSymlinks walk times out (or exhausts the
+// probe budget) instead of blocking the caller past its deadline, and
+// followers coalesced onto the leader's call observe the leader's
+// capture. On error the resolutions are empty and the caller must fail
+// closed rather than cache a negative result.
+func sameReservationTargetBoundedLive(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, string, string, error) {
+	fn := sameReservationTargetFn
+	key := identityProbeKey("target",
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
+		strconv.FormatBool(candidate.resetting))
+	paths := dedupeProbePaths([]string{
+		candidate.root,
+		candidate.storeDir,
+		candidate.jetstreamPath,
+		storeDir,
+		callLogicalJS,
+		storeJetstreamPath(candidate.storeDir),
+		storeJetstreamPath(storeDir),
+		resetTargetPath(candidate),
+	})
+	same, res, err := runBoundedIdentityProbeResult(key, paths, deadline, func() (identityProbeResult, error) {
+		liveStoreDir, liveJSPath := liveAliasPathsFn(candidate.storeDir)
+		same, ferr := fn(candidate, storeDir, callLogicalJS)
+		return identityProbeResult{same: same, liveStoreDir: liveStoreDir, liveJSPath: liveJSPath}, ferr
+	})
+	if err != nil {
+		return false, "", "", err
+	}
+	return same, res.liveStoreDir, res.liveJSPath, nil
+}
+
+// liveAliasPathsBounded resolves storeDir's live alias paths inside a
+// deadline-bounded, coalesced probe execution, so a stalled symlink
+// walk cannot wait past deadline. A timeout or probe-budget exhaustion
+// returns errIdentityProbeTimeout/errIdentityProbeBusy with empty
+// resolutions; callers fail closed (busy) on either.
+func liveAliasPathsBounded(storeDir string, deadline time.Time) (string, string, error) {
+	if storeDir == "" {
+		return "", "", nil
+	}
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("livepaths", storeDir, ""), dedupeProbePaths([]string{storeDir, filepath.Join(storeDir, "jetstream")}), deadline, func() (identityProbeResult, error) {
+		liveStoreDir, liveJSPath := liveAliasPathsFn(storeDir)
+		return identityProbeResult{liveStoreDir: liveStoreDir, liveJSPath: liveJSPath}, nil
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return res.liveStoreDir, res.liveJSPath, nil
 }
 
 // identityLookupProbe, when non-nil, runs inside
@@ -1011,30 +1087,28 @@ func commitReservationReleaseLocked(key string, matched []string, unresolved boo
 	}
 	if released != nil && (released.resetting || released.wasReset) {
 		// Scope the bump to the released reservation's logical target.
-		// When no in-flight watcher matched and the target remains
-		// unresolved (no live probe could run, a watched key records
-		// no logical path, or a probe timed out or errored), pass an
-		// empty target so the untied counter advances and every
-		// snapshot conservatively invalidates, preserving the prior
-		// resetting-late-alias protection. When a watcher matched, or
-		// completed probes prove every watched store differs, only
-		// the released target's scoped revision advances (a matched
+		// When any watched pair remains unresolved (no live probe could
+		// run, or a watched key records no logical path), also advance
+		// the untied counter so every snapshot conservatively
+		// invalidates, independently of any direct matches: a match
+		// for one watcher does not resolve a differently spelled
+		// watcher whose publisher may still commit its pre-reset
+		// identity after the resetting reservation disappears. When
+		// nothing is unresolved — a watcher matched, or completed
+		// probes prove every watched store differs — only the
+		// released target's scoped revision advances (a matched
 		// snapshot also sees its epoch), so unrelated snapshots are
 		// not invalidated by this store's churn.
 		target := released.jetstreamPath
-		if len(matched) == 0 && unresolved {
-			// The reset target could not be tied to a watcher and
-			// could not be proven unrelated either: advance the
-			// untied counter so every snapshot conservatively
-			// invalidates (see collectLateAliasReleaseLocked).
-			target = ""
+		if unresolved {
+			bumpAliasMutationRevForTargetLocked("")
 		}
 		bumpAliasMutationRevForTargetLocked(target)
 		if target != "" {
 			// The bumped entry is needed only while a watcher
 			// records this target or an admission hold pins it;
-			// a proven-unrelated release (matched empty,
-			// unresolved false) can leave an entry no watcher
+			// a proven-unrelated release (unresolved false) can
+			// leave an entry no watcher
 			// will ever retire, so drop it here when unused.
 			retireAliasMutationRevIfUnusedLocked(target)
 		}
@@ -1800,6 +1874,12 @@ func splitExistingPrefix(path string) (prefix, missing string) {
 // result even though every stored reservation field stays equal.
 // Must not run with storeReserveMu held: the walk performs filesystem
 // lookups that can stall.
+// liveAliasPathsFn is the test seam for liveAliasPaths, mirroring
+// sameLiveFilesystemTargetFn/sameReservationTargetFn: production code
+// calls the variable so tests can count or stall resolutions, and the
+// bounded wrappers look it up before spawning the probe goroutine.
+var liveAliasPathsFn = liveAliasPaths
+
 func liveAliasPaths(storeDir string) (resolvedStoreDir, resolvedJSPath string) {
 	if storeDir == "" {
 		return "", ""
@@ -2716,12 +2796,41 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// stored fields denote without changing any of them. Entries
 		// whose live paths moved are dropped so the candidate is
 		// probed again below; unchanged entries keep their negative
-		// result without repeated filesystem probes. The walk runs
-		// outside storeReserveMu, before the lock is taken.
-		for res, st := range probedTargets {
-			liveStoreDir, liveJSPath := liveAliasPaths(st.storeDir)
-			if liveStoreDir != st.liveStoreDir || liveJSPath != st.liveJSPath {
-				delete(probedTargets, res)
+		// result without repeated filesystem probes. Candidates whose
+		// reservations already released are discarded first, before any
+		// filesystem walk, and each remaining walk runs inside a
+		// deadline-bounded probe so a stalled lookup fails closed
+		// (busy) instead of waiting past the admission deadline. The
+		// walk runs outside storeReserveMu, before the lock is taken.
+		if len(probedTargets) > 0 {
+			storeReserveMu.Lock()
+			for res := range probedTargets {
+				live := false
+				for _, existing := range storeReservations {
+					if existing == res {
+						live = true
+						break
+					}
+				}
+				if !live {
+					delete(probedTargets, res)
+				}
+			}
+			storeReserveMu.Unlock()
+			if len(probedTargets) > 0 {
+				revalDeadline := probeDeadlineFor(deadline)
+				if !waited && !probed && !retried && !deadline.After(time.Now()) {
+					revalDeadline = time.Now().Add(identityProbeTimeout)
+				}
+				for res, st := range probedTargets {
+					liveStoreDir, liveJSPath, lerr := liveAliasPathsBounded(st.storeDir, revalDeadline)
+					if lerr != nil {
+						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+					}
+					if liveStoreDir != st.liveStoreDir || liveJSPath != st.liveJSPath {
+						delete(probedTargets, res)
+					}
+				}
 			}
 		}
 		root, tail, _ := strings.Cut(dir, "\x00")
@@ -2733,6 +2842,22 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		freshRoot, freshRootErr := os.Stat(root)
 		if storeReserveStatProbe != nil {
 			storeReserveStatProbe()
+		}
+		// Recompute the logical JetStream path after the stat: a child
+		// symlink retarget between resolving logicalJS and capturing
+		// the admission revision would be included in the capture (so
+		// the revision check below passes) while the grant still stores
+		// the old logicalJS, letting another start match the stale
+		// string until publication refreshes it. Retry admission with
+		// the fresh path instead, releasing the capture hold as on the
+		// other retry paths. The recomputation runs outside
+		// storeReserveMu.
+		if currentLogicalJS := logicalJetstreamPath(storeDir); currentLogicalJS != logicalJS {
+			storeReserveMu.Lock()
+			releaseAliasMutationAdmissionHoldLocked(logicalJS)
+			storeReserveMu.Unlock()
+			retried = true
+			continue
 		}
 		storeReserveMu.Lock()
 		admissionStale := reservationsRevForKey(dir) != preStatRev || !admissionAliasMutationUnchangedLocked(preStatAliasCapture, logicalJS)
@@ -2887,10 +3012,11 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			}
 			var matched *storeReservation
 			for _, item := range toProbe {
-				liveStoreDir, liveJSPath := liveAliasPaths(item.state.storeDir)
-				item.state.liveStoreDir = liveStoreDir
-				item.state.liveJSPath = liveJSPath
-				same, targetErr := sameReservationTargetBounded(&storeReservation{
+				// The candidate's live resolutions are captured inside
+				// the same bounded execution as the comparison, so a
+				// stalled walk shares the probe deadline instead of
+				// waiting unbounded before it.
+				same, liveStoreDir, liveJSPath, targetErr := sameReservationTargetBoundedLive(&storeReservation{
 					tail:          item.state.tail,
 					resetting:     item.state.resetting,
 					root:          item.state.root,
@@ -2904,6 +3030,8 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					// probe error from Start.
 					return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 				}
+				item.state.liveStoreDir = liveStoreDir
+				item.state.liveJSPath = liveJSPath
 				if same {
 					matched = item.res
 					break
