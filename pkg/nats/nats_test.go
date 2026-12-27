@@ -4663,3 +4663,289 @@ func TestReserveStoreReprobesAfterCandidateJetstreamChildRetarget(t *testing.T) 
 		t.Fatalf("candidate probe calls = %d, want re-probe after jetstream child retarget", got)
 	}
 }
+
+// Regression (CodeRabbit 6521143448 Minor 5066155621): the Live
+// reservation-target probe must not coalesce onto a non-Live probe for
+// the same inputs. The non-Live result carries no live alias
+// resolutions, so a Live follower joining it would cache empty
+// liveStoreDir/liveJSPath and re-probe (or fail busy) on every
+// revalidation. The Live variant runs under its own "target-live"
+// coalescing kind, so it executes its own probe and captures the
+// resolutions.
+func TestLiveTargetProbeDoesNotCoalesceWithNonLive(t *testing.T) {
+	// Not parallel: mutates process-wide probe seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	candStore := filepath.Join(tmp, "cand")
+	callStore := filepath.Join(tmp, "call")
+	if err := os.MkdirAll(candStore, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(callStore, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cand := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		root:          candStore,
+		storeDir:      candStore,
+		jetstreamPath: filepath.Join(candStore, "jetstream"),
+	}
+	callJS := filepath.Join(callStore, "jetstream")
+
+	var calls atomic.Int64
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var enterOnce sync.Once
+	origFn := sameReservationTargetFn
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		calls.Add(1)
+		enterOnce.Do(func() { close(entered) })
+		<-unblock
+		return false, nil
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origFn })
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, lerr := sameReservationTargetBounded(cand, callStore, callJS, time.Now().Add(5*time.Second))
+		leaderDone <- lerr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("non-Live leader probe never entered fn")
+	}
+
+	// The Live call for identical inputs must run its own probe (with
+	// live resolutions captured inside it) rather than joining the
+	// stalled non-Live leader: it returns once the stub unblocks,
+	// carrying non-empty live paths.
+	type liveOutcome struct {
+		same         bool
+		liveStoreDir string
+		liveJSPath   string
+		err          error
+	}
+	liveDone := make(chan liveOutcome, 1)
+	go func() {
+		same, liveStoreDir, liveJSPath, lerr := sameReservationTargetBoundedLive(cand, callStore, callJS, time.Now().Add(5*time.Second))
+		liveDone <- liveOutcome{same: same, liveStoreDir: liveStoreDir, liveJSPath: liveJSPath, err: lerr}
+	}()
+	// Give the Live call a chance to (incorrectly) coalesce; then
+	// unblock both probes. Correct behavior: a second fn invocation
+	// for the Live leader, and non-empty live resolutions.
+	time.Sleep(150 * time.Millisecond)
+	close(unblock)
+	select {
+	case out := <-liveDone:
+		if out.err != nil {
+			t.Fatalf("Live probe err = %v, want nil", out.err)
+		}
+		if out.liveStoreDir == "" || out.liveJSPath == "" {
+			t.Fatalf("Live probe resolutions = (%q, %q), want non-empty (coalesced onto non-Live leader?)", out.liveStoreDir, out.liveJSPath)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Live probe never returned")
+	}
+	select {
+	case lerr := <-leaderDone:
+		if lerr != nil {
+			t.Fatalf("non-Live leader err = %v, want nil", lerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("non-Live leader probe never returned")
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("fn invocations = %d, want 2 (separate target / target-live probes)", got)
+	}
+}
+
+// Regression (CodeRabbit 6521143448 Major 5066155626): locked
+// os.SameFile comparisons must be gated on infos preloaded outside
+// storeReserveMu. An unpreloaded candidate info must not match via
+// SameFile under the lock (on Windows that would trigger a lazy
+// path lookup while holding the mutex); a preloaded one matches in
+// memory. Identity-carrying candidates still match by identity.
+func TestLockedSameFileGatedOnPreloadedInfo(t *testing.T) {
+	// Not parallel: asserts process-wide reservation state.
+	tmp := t.TempDir()
+	js := filepath.Join(tmp, "store", "jetstream")
+	if err := os.MkdirAll(js, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(js)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Unpreloaded: no SameFile match under the lock.
+	if sameBackingIdentityLoaded(info, info, false, false, ".", ".") {
+		t.Fatal("unpreloaded infos matched under lock gate")
+	}
+	if sameBackingIdentityLoaded(info, info, true, false, ".", ".") {
+		t.Fatal("half-preloaded infos matched under lock gate")
+	}
+	// Preloaded: SameFile is an in-memory check and matches.
+	if !sameBackingIdentityLoaded(info, info, true, true, ".", ".") {
+		t.Fatal("preloaded identical infos did not match")
+	}
+	// The ungated helper (unlocked callers) still matches.
+	if !sameBackingIdentity(info, info, ".", ".") {
+		t.Fatal("sameBackingIdentity(identical) = false, want true")
+	}
+
+	// publicationSeenStateMatches: with empty identities (the Windows
+	// shape), an unpreloaded candidate info must not be SameFile-
+	// compared under the lock; preloading both sides restores the
+	// in-memory comparison. A differing directory never matches.
+	otherJS := filepath.Join(tmp, "other", "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, err := os.Stat(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkRes := func(info os.FileInfo, loaded bool) *storeReservation {
+		return &storeReservation{
+			done:          make(chan struct{}),
+			tail:          ".",
+			root:          js,
+			storeDir:      filepath.Dir(js),
+			jetstreamPath: js,
+			info:          info,
+			infoLoaded:    loaded,
+		}
+	}
+	key := js + "\x00."
+	seenUnloaded := publicationSeenState{key: key, tail: ".", root: js, storeDir: filepath.Dir(js), jetstreamPath: js, hasInfo: true, info: info, infoLoaded: false}
+	// Unpreloaded: the gate skips the locked SameFile entirely, so a
+	// different backing directory is not distinguished here (the
+	// comparison stays in memory; callers preload before the lock).
+	if !publicationSeenStateMatches(seenUnloaded, key, mkRes(otherInfo, false)) {
+		t.Fatal("unpreloaded seen/candidate unexpectedly distinguished without SameFile")
+	}
+	if !publicationSeenStateMatches(seenUnloaded, key, mkRes(info, false)) {
+		t.Fatal("unpreloaded identical seen/candidate stopped matching on fields")
+	}
+	seenLoaded := seenUnloaded
+	seenLoaded.infoLoaded = true
+	if !publicationSeenStateMatches(seenLoaded, key, mkRes(info, true)) {
+		t.Fatal("preloaded identical seen/candidate did not match")
+	}
+	if publicationSeenStateMatches(seenLoaded, key, mkRes(otherInfo, true)) {
+		t.Fatal("preloaded differing seen/candidate matched")
+	}
+}
+
+// Regression (CodeRabbit 6521143448 Minor 5066155632): a wasReset
+// candidate whose state changed between snapshot validation and the
+// publication commit must not force a retry when it is proven
+// unrelated to the publisher's JetStream target — only proven
+// alias overlap (or an inconclusive resolution) retries. Path
+// strings or cached identities alone never establish independence.
+func TestWasResetCandidateProvenUnrelatedFilter(t *testing.T) {
+	// Not parallel: uses process-wide probe seams via resolve helpers.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	if err := os.MkdirAll(pubJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pubInfo, err := os.Stat(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishKey := pubJS + "\x00."
+	mkSnap := func(store, js string, info os.FileInfo, loaded bool) reservationSnapshot {
+		return reservationSnapshot{
+			key:           js + "\x00.",
+			tail:          ".",
+			wasReset:      true,
+			hasInfo:       info != nil,
+			info:          info,
+			infoLoaded:    loaded,
+			identity:      identityOf(info),
+			root:          js,
+			storeDir:      store,
+			jetstreamPath: js,
+		}
+	}
+
+	// Unrelated completed reset: different directory, different
+	// identity — proven unrelated, no retry.
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, err := os.Stat(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelated := mkSnap(otherStore, otherJS, otherInfo, true)
+	if !wasResetCandidateProvenUnrelated(unrelated, publishKey, ".", pubStore, pubJS, pubInfo, time.Now().Add(identityProbeTimeout)) {
+		t.Fatal("unrelated wasReset candidate not proven unrelated")
+	}
+
+	// Same live directory under a different spelling (the candidate's
+	// jetstreamPath names the publisher's directory): alias overlap —
+	// not proven unrelated, so the publication retries as before.
+	aliasStore := filepath.Join(tmp, "alias")
+	aliasSnap := mkSnap(aliasStore, pubJS, pubInfo, true)
+	if wasResetCandidateProvenUnrelated(aliasSnap, publishKey, ".", pubStore, pubJS, pubInfo, time.Now().Add(identityProbeTimeout)) {
+		t.Fatal("same-target wasReset candidate proven unrelated (alias overlap missed)")
+	}
+
+	// Inconclusive resolution fails closed: a probe error is not
+	// proof of independence. Use the same-target snapshot, whose
+	// resolution needs the live probe (its cached identity is empty,
+	// so no identity fast path applies): with the probe failing, the
+	// candidate must not be proven unrelated.
+	origLive := sameLiveFilesystemTargetFn
+	sameLiveFilesystemTargetFn = func(a, b string) (bool, error) {
+		return false, fmt.Errorf("injected identity failure")
+	}
+	t.Cleanup(func() { sameLiveFilesystemTargetFn = origLive })
+	probeSnap := mkSnap(aliasStore, pubJS, nil, false)
+	if wasResetCandidateProvenUnrelated(probeSnap, publishKey, ".", pubStore, pubJS, pubInfo, time.Now().Add(identityProbeTimeout)) {
+		t.Fatal("candidate with failing identity probe proven unrelated (must fail closed)")
+	}
+}
+
+// Regression (CodeRabbit 6521143448 Minor architecture): on Windows a
+// stalled identity-probe worker can hold a delete-shared handle on a
+// removed store directory past its waiter's timeout, leaving the
+// directory delete-pending beyond mkdirStoreDir's retry window. The
+// bounded drain waits for in-flight probes touching the store's
+// paths, then creation proceeds. The drain predicate itself is
+// platform-independent and unit-tested here; the Windows-only
+// MkdirAll retry loop around it is covered by the windows vet/compile
+// pass.
+func TestIdentityProbesInFlightForStorePaths(t *testing.T) {
+	// Not parallel: manipulates process-wide probe accounting.
+	storeDir := filepath.Join(t.TempDir(), "store")
+	paths := storeDirPaths(storeDir)
+	if len(paths) != 2 || paths[0] != storeDir || paths[1] != filepath.Join(storeDir, "jetstream") {
+		t.Fatalf("storeDirPaths = %v, want [storeDir storeDir/jetstream]", paths)
+	}
+	if identityProbesInFlightForPaths(paths) {
+		t.Fatal("no probes in flight, want false")
+	}
+	identityProbeInflightMu.Lock()
+	identityProbePathInflight[filepath.Join(storeDir, "jetstream")]++
+	identityProbeInflightMu.Unlock()
+	defer func() {
+		identityProbeInflightMu.Lock()
+		delete(identityProbePathInflight, filepath.Join(storeDir, "jetstream"))
+		identityProbeInflightMu.Unlock()
+	}()
+	if !identityProbesInFlightForPaths(paths) {
+		t.Fatal("jetstream-child probe in flight not detected")
+	}
+	if identityProbesInFlightForPaths([]string{filepath.Join(t.TempDir(), "elsewhere")}) {
+		t.Fatal("unrelated path reported in flight")
+	}
+}
