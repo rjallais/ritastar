@@ -400,9 +400,10 @@ var (
 	// A publication or resetting release bumps only its own target's
 	// entry, so unrelated stores publishing concurrently cannot exhaust
 	// a publisher's retries. Entries are retained while any snapshot
-	// watches a key whose recorded target matches, and retired by the
-	// last watcher (see unwatchPublicationAliasesLocked), mirroring the
-	// per-key revision retirement. Reserve-store admission captures the
+	// watches a key whose recorded target matches or an admission hold
+	// pins the target, and retired by the last watcher or hold (see
+	// retireAliasMutationRevIfUnusedLocked), mirroring the per-key
+	// revision retirement. Reserve-store admission captures the
 	// entry for its logicalJS target: a reset published through another
 	// spelling of the same store resolves to the same target string and
 	// is caught, while an unrelated store's publication is not.
@@ -419,13 +420,17 @@ var (
 	// hold when it revalidates under the mutex.
 	storeAliasMutationAdmissionHolds = map[string]int{}
 	// storeAliasMutationRevUntied counts resetting releases whose logical
-	// target could not be tied to any watched key (differently spelled
-	// jetstreamPath while still resetting, so no epoch match and no live
-	// probe). Those releases conservatively invalidate every in-flight
+	// target could not be tied to any watched key and could not be proven
+	// unrelated either (differently spelled jetstreamPath while still
+	// resetting, so no epoch match and no live probe; a watched key with
+	// no recorded logical path; or a live probe that timed out or
+	// errored). Those releases conservatively invalidate every in-flight
 	// snapshot, exactly as the former process-wide counter did; releases
-	// tied to a target (by string or proven live identity) advance only
-	// that target's scoped revision (plus epochs) and leave this counter
-	// untouched, so unrelated snapshots survive them.
+	// tied to a target (by string or proven live identity) and releases
+	// whose completed probes prove every watched store differs advance
+	// only the released store's scoped revision (plus epochs for matched
+	// keys) and leave this counter untouched, so unrelated snapshots
+	// survive them.
 	storeAliasMutationRevUntied uint64
 	// storeReserveStatProbe, when non-nil, runs inside reserveStore
 	// after the freshRoot stat and before the mutex is reacquired.
@@ -848,9 +853,33 @@ func releaseAliasMutationAdmissionHoldLocked(target string) {
 	}
 	if storeAliasMutationAdmissionHolds[target] <= 1 {
 		delete(storeAliasMutationAdmissionHolds, target)
+	} else {
+		storeAliasMutationAdmissionHolds[target]--
 		return
 	}
-	storeAliasMutationAdmissionHolds[target]--
+	// The last hold is gone: retire the scoped revision unless a
+	// publication watcher still records this target (see
+	// retireAliasMutationRevIfUnusedLocked).
+	retireAliasMutationRevIfUnusedLocked(target)
+}
+
+// retireAliasMutationRevIfUnusedLocked deletes target's scoped
+// alias-mutation revision entry when no publication watcher records
+// that target and no admission hold pins it. Entries otherwise leak
+// for store paths that are never reused: an admission hold can defer
+// retirement past the last watcher's unwatch, and a resetting release
+// can bump a target string no watcher records (its matched watcher
+// used a different spelling). Callers must hold storeReserveMu.
+func retireAliasMutationRevIfUnusedLocked(target string) {
+	if target == "" || storeAliasMutationAdmissionHolds[target] > 0 {
+		return
+	}
+	for otherKey, otherTarget := range storePublicationAliasesJS {
+		if otherTarget == target && storePublicationWatchers[otherKey] > 0 {
+			return
+		}
+	}
+	delete(storeAliasMutationRevByTarget, target)
 }
 
 func captureAliasMutationLocked(target string) aliasMutationCapture {
@@ -925,8 +954,9 @@ func releaseReservation(key string, res *storeReservation) {
 	storeReserveMu.Lock()
 	var direct []string
 	var probes []lateAliasProbe
+	var unresolved bool
 	if res != nil && storeReservations[key] == res {
-		direct, probes = collectLateAliasReleaseLocked(key)
+		direct, probes, unresolved = collectLateAliasReleaseLocked(key)
 	}
 	storeReserveMu.Unlock()
 	var matched []string
@@ -937,7 +967,7 @@ func releaseReservation(key string, res *storeReservation) {
 	}
 	storeReserveMu.Lock()
 	if res != nil && storeReservations[key] == res {
-		commitReservationReleaseLocked(key, matched)
+		commitReservationReleaseLocked(key, matched, unresolved)
 	}
 	if res != nil {
 		res.closeOnce.Do(func() {
@@ -953,6 +983,9 @@ func releaseReservation(key string, res *storeReservation) {
 // reservation being released. matched holds the watched keys whose
 // in-flight snapshots this release invalidates as a late alias (see
 // collectLateAliasReleaseLocked); each such key's epoch advances. The
+// unresolved reports whether the release target could not be tied to
+// a watcher and could not be proven unrelated either (see
+// collectLateAliasReleaseLocked).
 // key's own revision bumps first so watched snapshots on this key
 // invalidate through the ordinary revision check, then the bumped
 // value is retained while any snapshot still watches the key; the
@@ -965,7 +998,7 @@ func releaseReservation(key string, res *storeReservation) {
 // revision cannot see. The global counter is the only signal that
 // rejects that stale stat; ordinary releases leave it untouched so
 // unrelated churn does not force retries.
-func commitReservationReleaseLocked(key string, matched []string) {
+func commitReservationReleaseLocked(key string, matched []string, unresolved bool) {
 	released := storeReservations[key]
 	for _, watchedKey := range matched {
 		if storePublicationWatchers[watchedKey] == 0 {
@@ -978,19 +1011,33 @@ func commitReservationReleaseLocked(key string, matched []string) {
 	}
 	if released != nil && (released.resetting || released.wasReset) {
 		// Scope the bump to the released reservation's logical target.
-		// When no in-flight watcher matched this release (no epoch
-		// advance), the release cannot be tied to a target: pass an
+		// When no in-flight watcher matched and the target remains
+		// unresolved (no live probe could run, a watched key records
+		// no logical path, or a probe timed out or errored), pass an
 		// empty target so the untied counter advances and every
 		// snapshot conservatively invalidates, preserving the prior
-		// resetting-late-alias protection. When a watcher did match,
-		// only that target's scoped revision advances (the matched
+		// resetting-late-alias protection. When a watcher matched, or
+		// completed probes prove every watched store differs, only
+		// the released target's scoped revision advances (a matched
 		// snapshot also sees its epoch), so unrelated snapshots are
 		// not invalidated by this store's churn.
 		target := released.jetstreamPath
-		if len(matched) == 0 {
+		if len(matched) == 0 && unresolved {
+			// The reset target could not be tied to a watcher and
+			// could not be proven unrelated either: advance the
+			// untied counter so every snapshot conservatively
+			// invalidates (see collectLateAliasReleaseLocked).
 			target = ""
 		}
 		bumpAliasMutationRevForTargetLocked(target)
+		if target != "" {
+			// The bumped entry is needed only while a watcher
+			// records this target or an admission hold pins it;
+			// a proven-unrelated release (matched empty,
+			// unresolved false) can leave an entry no watcher
+			// will ever retire, so drop it here when unused.
+			retireAliasMutationRevIfUnusedLocked(target)
+		}
 	}
 	bumpReservationsRevLocked(key)
 	deleteReservationsRevLocked(key)
@@ -1026,13 +1073,19 @@ type lateAliasProbe struct {
 // registration records the publisher's logical JetStream path per
 // watched key in storePublicationAliasesJS so the match stays scoped
 // to the same store: unrelated releases match nothing.
-func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAliasProbe) {
+// unresolved is true when some watched pair could neither match nor be
+// proven unrelated: a still-resetting release whose target is spelled
+// differently (no live probe may run while the directory is being
+// removed), or a watcher that recorded no logical path. Probe pairs
+// do not set it: a probe error matches fail-closed, so an empty match
+// after probing proves every probed store differs.
+func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAliasProbe, unresolved bool) {
 	if len(storePublicationWatchers) == 0 {
-		return nil, nil
+		return nil, nil, false
 	}
 	released := storeReservations[key]
 	if released == nil || released.jetstreamPath == "" {
-		return nil, nil
+		return nil, nil, false
 	}
 	for watchedKey, jsPath := range storePublicationAliasesJS {
 		if watchedKey == key {
@@ -1041,8 +1094,21 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 		if storePublicationWatchers[watchedKey] == 0 {
 			continue
 		}
-		if jsPath != "" && jsPath == released.jetstreamPath {
+		if jsPath == "" {
+			// The watcher records no logical path, so this pair can
+			// neither match nor be proven unrelated.
+			unresolved = true
+			continue
+		}
+		if jsPath == released.jetstreamPath {
 			direct = append(direct, watchedKey)
+			continue
+		}
+		if released.resetting {
+			// Still resetting: no live probe may run (the directory
+			// is being removed), so a differently spelled pair
+			// remains unresolved rather than proven unrelated.
+			unresolved = true
 			continue
 		}
 		if !released.resetting && jsPath != "" {
@@ -1066,7 +1132,7 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 			}
 		}
 	}
-	return direct, probes
+	return direct, probes, unresolved
 }
 
 // evaluateLateAliasProbes compares each collected pair by live
@@ -1114,6 +1180,17 @@ type reservationSnapshot struct {
 	jetstreamPath string
 }
 
+// sameStoredTargetProbeState reports whether two probe states agree on
+// every stored field. The live-resolution fields are excluded: they are
+// captured outside storeReserveMu just before a negative probe runs and
+// revalidated by the pre-lock sweep in reserveStore, so the under-lock
+// cache comparison must not require them.
+func sameStoredTargetProbeState(a, b targetProbeState) bool {
+	return a.tail == b.tail && a.resetting == b.resetting && a.root == b.root &&
+		a.storeDir == b.storeDir && a.jetstreamPath == b.jetstreamPath &&
+		a.hasInfo == b.hasInfo && a.callLogicalJS == b.callLogicalJS
+}
+
 // targetProbeState captures the inputs to a resetting/tail-mismatch target
 // comparison so probes run outside storeReserveMu can be revalidated in
 // memory when the lock is reacquired.
@@ -1125,6 +1202,12 @@ type targetProbeState struct {
 	jetstreamPath string
 	hasInfo       bool
 	callLogicalJS string
+	// Live resolutions of storeDir captured just before a negative probe
+	// ran (see liveAliasPaths): an external symlink retarget changes them
+	// without changing any stored field above, so a cached negative result
+	// is reused only while they still match.
+	liveStoreDir string
+	liveJSPath   string
 }
 
 // snapshotAliasCandidatesLocked copies the comparison fields of every
@@ -1449,20 +1532,12 @@ func unwatchPublicationAliasesLocked(keys []string) {
 			// unwatched cycle. Only retire when no other watched key
 			// records the same target.
 			if target := storePublicationAliasesJS[key]; target != "" {
-				stillWatched := false
-				for otherKey, otherTarget := range storePublicationAliasesJS {
-					if otherKey != key && otherTarget == target && storePublicationWatchers[otherKey] > 0 {
-						stillWatched = true
-						break
-					}
-				}
-				// An in-flight reserveStore admission snapshot on
-				// this target also pins the entry: retiring it
-				// would reset the revision to zero underneath the
-				// snapshot and let a stale stat validate again.
-				if !stillWatched && storeAliasMutationAdmissionHolds[target] == 0 {
-					delete(storeAliasMutationRevByTarget, target)
-				}
+				// Retire the scoped revision when no watcher remains
+				// on the target and no admission hold pins it (see
+				// retireAliasMutationRevIfUnusedLocked). This key's
+				// watcher count is already zero, so it does not block
+				// its own retirement.
+				retireAliasMutationRevIfUnusedLocked(target)
 			}
 			delete(storePublicationAliases, key)
 			delete(storePublicationAliasesJS, key)
@@ -1717,6 +1792,22 @@ func splitExistingPrefix(path string) (prefix, missing string) {
 		}
 	}
 	return path, ""
+}
+
+// liveAliasPaths resolves storeDir and its JetStream child through the
+// same existing-prefix symlink walk sameStoreDir uses, so an external
+// symlink retarget between admission iterations is visible in the
+// result even though every stored reservation field stays equal.
+// Must not run with storeReserveMu held: the walk performs filesystem
+// lookups that can stall.
+func liveAliasPaths(storeDir string) (resolvedStoreDir, resolvedJSPath string) {
+	if storeDir == "" {
+		return "", ""
+	}
+	prefix, missing := splitExistingPrefix(storeDir)
+	resolvedStoreDir = prefix + missing
+	resolvedJSPath = filepath.Join(resolvedStoreDir, "jetstream")
+	return resolvedStoreDir, resolvedJSPath
 }
 
 // sameStoreDir reports whether a resetting reservation for storedDir covers
@@ -2619,6 +2710,20 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// the stat ran (or before the mutex was acquired), freshRoot may
 		// name a retired inode, so the stat is retried instead of
 		// granting a reservation from the stale snapshot.
+		// Revalidate cached negative probes against live symlink
+		// resolutions before reusing them: an external retarget of a
+		// candidate's storeDir between iterations changes what the
+		// stored fields denote without changing any of them. Entries
+		// whose live paths moved are dropped so the candidate is
+		// probed again below; unchanged entries keep their negative
+		// result without repeated filesystem probes. The walk runs
+		// outside storeReserveMu, before the lock is taken.
+		for res, st := range probedTargets {
+			liveStoreDir, liveJSPath := liveAliasPaths(st.storeDir)
+			if liveStoreDir != st.liveStoreDir || liveJSPath != st.liveJSPath {
+				delete(probedTargets, res)
+			}
+		}
 		root, tail, _ := strings.Cut(dir, "\x00")
 		logicalJS := logicalJetstreamPath(storeDir)
 		storeReserveMu.Lock()
@@ -2742,7 +2847,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					hasInfo:       candidate.info != nil,
 					callLogicalJS: logicalJS,
 				}
-				if prev, ok := probedTargets[candidate]; ok && prev == st {
+				if prev, ok := probedTargets[candidate]; ok && sameStoredTargetProbeState(prev, st) {
 					continue
 				}
 				toProbe = append(toProbe, reserveProbeItem{res: candidate, state: st})
@@ -2782,6 +2887,9 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			}
 			var matched *storeReservation
 			for _, item := range toProbe {
+				liveStoreDir, liveJSPath := liveAliasPaths(item.state.storeDir)
+				item.state.liveStoreDir = liveStoreDir
+				item.state.liveJSPath = liveJSPath
 				same, targetErr := sameReservationTargetBounded(&storeReservation{
 					tail:          item.state.tail,
 					resetting:     item.state.resetting,

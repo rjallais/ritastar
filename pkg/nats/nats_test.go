@@ -3956,3 +3956,320 @@ func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
 	wg.Wait()
 	waitIdentityProbePathsDrained(t, 2*time.Second)
 }
+
+// Regression (CodeRabbit 6519643563 Minor 5064853052): a non-resetting
+// wasReset release whose completed probes prove every watched store
+// differs must not advance the untied alias-mutation counter, or four
+// such releases can exhaust an unrelated publisher's four attempts.
+// The untied counter still advances when the target stays unresolved
+// (still-resetting differently spelled release; watcher with no
+// recorded logical path) and when a probe errors (fail-closed match).
+func TestProvenUnrelatedResetReleaseKeepsUntiedRev(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "a")
+	storeB := filepath.Join(tmp, "b")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	if err := os.MkdirAll(jsA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jsA + "\x00."
+	relKey := jsB + "\x00."
+	cleanup := func() {
+		storeReserveMu.Lock()
+		if storePublicationWatchers[publishKey] > 0 {
+			unwatchPublicationAliasesLocked([]string{publishKey})
+		}
+		delete(storeReservations, relKey)
+		storeReserveMu.Unlock()
+	}
+	t.Cleanup(cleanup)
+	setup := func(wasReset, resetting bool, watchedJS string) (*storeReservation, uint64) {
+		cleanup()
+		storeReserveMu.Lock()
+		defer storeReserveMu.Unlock()
+		watchPublicationAliasesLocked([]string{publishKey}, watchedJS)
+		rel := &storeReservation{
+			done:          make(chan struct{}),
+			tail:          ".",
+			root:          jsB,
+			storeDir:      storeB,
+			jetstreamPath: jsB,
+			wasReset:      wasReset,
+			resetting:     resetting,
+		}
+		storeReservations[relKey] = rel
+		return rel, storeAliasMutationRevUntied
+	}
+	// Proven unrelated: non-resetting wasReset release, watcher on a
+	// different store. The live probe conclusively differs.
+	_, before := setup(true, false, jsA)
+	releaseReservation(relKey, storeReservations[relKey])
+	storeReserveMu.Lock()
+	after := storeAliasMutationRevUntied
+	_, bumped := storeAliasMutationRevByTarget[jsB]
+	storeReserveMu.Unlock()
+	if after != before {
+		t.Fatalf("untied rev advanced %d -> %d after proven-unrelated release", before, after)
+	}
+	if bumped {
+		t.Fatal("scoped rev entry retained for proven-unrelated release with no watcher on its target")
+	}
+	// Still unresolved: still-resetting release spelled differently.
+	// No probe may run, so the untied counter must still advance.
+	_, before = setup(true, true, jsA)
+	releaseReservation(relKey, storeReservations[relKey])
+	storeReserveMu.Lock()
+	after = storeAliasMutationRevUntied
+	storeReserveMu.Unlock()
+	if after != before+1 {
+		t.Fatalf("untied rev = %d -> %d, want +1 for unresolved resetting release", before, after)
+	}
+	// Still unresolved: watcher recorded no logical path.
+	_, before = setup(true, false, "")
+	releaseReservation(relKey, storeReservations[relKey])
+	storeReserveMu.Lock()
+	after = storeAliasMutationRevUntied
+	storeReserveMu.Unlock()
+	if after != before+1 {
+		t.Fatalf("untied rev = %d -> %d, want +1 for watcher without logical path", before, after)
+	}
+	// Tied: watcher records the released store's own path. The epoch
+	// advances and the untied counter stays put.
+	_, before = setup(true, false, jsB)
+	releaseReservation(relKey, storeReservations[relKey])
+	storeReserveMu.Lock()
+	after = storeAliasMutationRevUntied
+	epoch := storePublicationEpochs[publishKey]
+	storeReserveMu.Unlock()
+	if after != before {
+		t.Fatalf("untied rev advanced %d -> %d after tied release", before, after)
+	}
+	if epoch == 0 {
+		t.Fatal("tied release did not advance the watcher epoch")
+	}
+	// Probe error fails closed into a match, never into the untied
+	// counter: a timeout/errored comparison is a match, not proof of
+	// unrelatedness and not an unresolved target either.
+	_, before = setup(true, false, jsA)
+	// A stalled probe times out at the bounded layer and fails
+	// closed into a match (see evaluateLateAliasProbes): the epoch
+	// advances and the untied counter stays put. A plain probe
+	// error on provably distinct existing paths is instead a
+	// conclusive non-match (candidateSharesPlausibleTarget), so
+	// the stall is what exercises the fail-closed path here.
+	origTimeout := identityProbeTimeout
+	identityProbeTimeout = 40 * time.Millisecond
+	unblock := make(chan struct{})
+	var probeWG sync.WaitGroup
+	var probeMu sync.Mutex
+	probeClosed := false
+	origLive := sameLiveFilesystemTargetFn
+	sameLiveFilesystemTargetFn = func(string, string) (bool, error) {
+		probeMu.Lock()
+		if probeClosed {
+			probeMu.Unlock()
+			return false, nil
+		}
+		probeWG.Add(1)
+		probeMu.Unlock()
+		defer probeWG.Done()
+		<-unblock
+		return false, nil
+	}
+	releaseReservation(relKey, storeReservations[relKey])
+	probeMu.Lock()
+	if !probeClosed {
+		probeClosed = true
+		close(unblock)
+	}
+	probeMu.Unlock()
+	probeWG.Wait()
+	sameLiveFilesystemTargetFn = origLive
+	identityProbeTimeout = origTimeout
+	storeReserveMu.Lock()
+	after = storeAliasMutationRevUntied
+	epoch = storePublicationEpochs[publishKey]
+	storeReserveMu.Unlock()
+	if after != before {
+		t.Fatalf("untied rev advanced %d -> %d after probe-error release", before, after)
+	}
+	if epoch == 0 {
+		t.Fatal("probe-error release did not fail closed into a match")
+	}
+}
+
+// Regression (CodeRabbit 6519643563 additional comment): scoped
+// alias-mutation revision entries retire when the last admission hold
+// ends (even if the last watcher already unwatched under the hold) and
+// when a resetting release bumps a target no watcher records. A live
+// watcher or hold must still pin the entry.
+func TestAliasMutationRevRetiresAfterLastHoldAndUnrelatedBump(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "a")
+	storeB := filepath.Join(tmp, "b")
+	jsA := filepath.Join(storeA, "jetstream")
+	jsB := filepath.Join(storeB, "jetstream")
+	if err := os.MkdirAll(jsA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := jsA + "\x00."
+	relKey := jsB + "\x00."
+	target := jsA
+	storeReserveMu.Lock()
+	holdAliasMutationAdmissionLocked(target)
+	bumpAliasMutationRevForTargetLocked(target)
+	watchPublicationAliasesLocked([]string{publishKey}, target)
+	storeReserveMu.Unlock()
+	// Unwatch while the admission hold is active: the entry must stay.
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked([]string{publishKey})
+	if _, ok := storeAliasMutationRevByTarget[target]; !ok {
+		t.Fatal("scoped rev retired while admission hold still pins it")
+	}
+	// Releasing the last hold retires it now.
+	releaseAliasMutationAdmissionHoldLocked(target)
+	if _, ok := storeAliasMutationRevByTarget[target]; ok {
+		t.Fatal("scoped rev retained after last watcher and last hold ended")
+	}
+	storeReserveMu.Unlock()
+	// A live watcher pins the entry past hold release.
+	storeReserveMu.Lock()
+	holdAliasMutationAdmissionLocked(target)
+	bumpAliasMutationRevForTargetLocked(target)
+	watchPublicationAliasesLocked([]string{publishKey}, target)
+	releaseAliasMutationAdmissionHoldLocked(target)
+	if _, ok := storeAliasMutationRevByTarget[target]; !ok {
+		t.Fatal("scoped rev retired while a watcher still records the target")
+	}
+	unwatchPublicationAliasesLocked([]string{publishKey})
+	if _, ok := storeAliasMutationRevByTarget[target]; ok {
+		t.Fatal("scoped rev retained after last watcher unwatched")
+	}
+	storeReserveMu.Unlock()
+	// A resetting release that matched a watcher by a different
+	// spelling bumps the released reservation's own target string;
+	// with no watcher recording it, the entry retires at once.
+	storeReserveMu.Lock()
+	watchPublicationAliasesLocked([]string{publishKey}, jsA)
+	rel := &storeReservation{
+		done:          make(chan struct{}),
+		tail:          ".",
+		root:          jsB,
+		storeDir:      storeB,
+		jetstreamPath: jsB,
+		wasReset:      true,
+		resetting:     true,
+	}
+	storeReservations[relKey] = rel
+	commitReservationReleaseLocked(relKey, []string{publishKey}, false)
+	if _, ok := storeAliasMutationRevByTarget[jsB]; ok {
+		t.Fatal("scoped rev retained for bumped target no watcher records")
+	}
+	if _, ok := storeAliasMutationRevByTarget[jsA]; ok {
+		t.Fatal("unrelated watcher target rev entry created by release bump")
+	}
+	unwatchPublicationAliasesLocked([]string{publishKey})
+	delete(storeReservations, relKey)
+	storeReserveMu.Unlock()
+}
+
+// Regression (CodeRabbit 6519643563 Minor 5064853054): a negative
+// candidate probe cached across admission iterations is keyed on
+// stored fields, so an external symlink retarget of the candidate's
+// storeDir to the caller's store must invalidate it and force a
+// re-probe instead of admitting a second reservation for one store.
+func TestReserveStoreReprobesAfterCandidateSymlinkRetarget(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink retarget fixture needs unprivileged symlinks")
+	}
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	realA := filepath.Join(tmp, "real-a")
+	realB := filepath.Join(tmp, "real-b")
+	if err := os.MkdirAll(filepath.Join(realA, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realB, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link")
+	if err := os.Symlink(realA, link); err != nil {
+		t.Fatal(err)
+	}
+	callerStore := filepath.Join(tmp, "caller")
+	if err := os.MkdirAll(filepath.Join(callerStore, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Tail-mismatched non-resetting candidate: its stored fields never
+	// change; only the symlink behind its storeDir moves.
+	candKey := filepath.Join(tmp, "cand-root") + "\x00missing"
+	cand := &storeReservation{
+		done:     make(chan struct{}),
+		tail:     "missing",
+		root:     filepath.Join(tmp, "cand-root"),
+		storeDir: link,
+		// The candidate's recorded JetStream path denotes its original
+		// real directory, not the symlink spelling: after the retarget the
+		// stored string still names the old store, so only a live
+		// re-probe (sameStoreDir resolves the moved symlink) can detect
+		// the collision. Pinning it under the symlink would make the
+		// logical-path string comparison match by itself.
+		jetstreamPath: filepath.Join(realA, "jetstream"),
+	}
+	candInfo, err := os.Stat(filepath.Join(realA, "jetstream"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cand.info = candInfo
+	cand.identity = identityOf(candInfo)
+	dir, info := storeReservationKey(callerStore)
+	if info == nil {
+		t.Fatal("caller info is nil")
+	}
+	storeReserveMu.Lock()
+	storeReservations[candKey] = cand
+	storeReserveMu.Unlock()
+	t.Cleanup(func() {
+		storeReserveMu.Lock()
+		delete(storeReservations, candKey)
+		storeReserveMu.Unlock()
+	})
+	var probeCalls atomic.Int64
+	origFn := sameReservationTargetFn
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		n := probeCalls.Add(1)
+		same, serr := sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		if n == 1 {
+			// Retarget after the first (negative) probe captured its
+			// live paths and ran: the cached result now denotes the
+			// old directory, so the next admission iteration must
+			// re-probe instead of reusing it.
+			_ = os.Remove(link)
+			_ = os.Symlink(callerStore, link)
+		}
+		return same, serr
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origFn })
+	res, release, _, err := reserveStore(dir, info, 400*time.Millisecond, callerStore)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore after retarget err = %v (res=%v), want errStoreBusy", err, res != nil)
+	}
+	if got := probeCalls.Load(); got < 2 {
+		t.Fatalf("candidate probe calls = %d, want re-probe after retarget", got)
+	}
+}
