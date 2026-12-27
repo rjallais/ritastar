@@ -494,6 +494,9 @@ func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, er
 	identityProbeInflightMu.Lock()
 	if call, ok := identityProbeInflight[key]; ok {
 		identityProbeInflightMu.Unlock()
+		if identityProbeJoinHook != nil {
+			identityProbeJoinHook()
+		}
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
 		select {
@@ -585,6 +588,14 @@ func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLog
 // no between-calls replacement can reach. Always nil in production.
 var identityLookupProbe func(path string)
 
+// identityProbeJoinHook, when non-nil, runs inside
+// runBoundedIdentityProbe at the exact point a caller joins an
+// existing in-flight probe call as a follower. Test-only seam: it
+// lets a test prove the follower actually coalesced onto the
+// leader's call instead of inferring the join from timing. Always
+// nil in production.
+var identityProbeJoinHook func()
+
 // bumpReservationsRevLocked records a reservation-map mutation for
 // key (the full reservation key). Callers must hold storeReserveMu.
 func bumpReservationsRevLocked(key string) {
@@ -672,7 +683,16 @@ func releaseReservation(key string, res *storeReservation) {
 // invalidate through the ordinary revision check, then the bumped
 // value is retained while any snapshot still watches the key; the
 // last watcher retires it in unwatchPublicationRevLocked.
+// A release that ends a reset (resetting or wasReset) also advances
+// the process-wide alias-mutation counter: a failed reset may have
+// removed and recreated the store without ever publishing, so a
+// reserveStore caller that statted the root through another alias
+// key before the release holds a retired identity its own key's
+// revision cannot see. The global counter is the only signal that
+// rejects that stale stat; ordinary releases leave it untouched so
+// unrelated churn does not force retries.
 func commitReservationReleaseLocked(key string, matched []string) {
+	released := storeReservations[key]
 	for _, watchedKey := range matched {
 		if storePublicationWatchers[watchedKey] == 0 {
 			continue
@@ -681,6 +701,9 @@ func commitReservationReleaseLocked(key string, matched []string) {
 			storePublicationEpochs = map[string]uint64{}
 		}
 		storePublicationEpochs[watchedKey]++
+	}
+	if released != nil && (released.resetting || released.wasReset) {
+		bumpAliasMutationRevLocked()
 	}
 	bumpReservationsRevLocked(key)
 	deleteReservationsRevLocked(key)
@@ -2241,13 +2264,14 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 	deadline := time.Now().Add(timeout)
 	waited := false
 	probed := false
+	retried := false
 	type reserveProbeItem struct {
 		res   *storeReservation
 		state targetProbeState
 	}
 	probedTargets := map[*storeReservation]targetProbeState{}
 	for {
-		if (waited || probed) && !time.Now().Before(deadline) {
+		if (waited || probed || retried) && !time.Now().Before(deadline) {
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 		// Resolve the logical JetStream path and stat root before taking
@@ -2274,12 +2298,18 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		if reservationsRevForKey(dir) != preStatRev || storeAliasMutationRev != preStatAliasRev {
 			// The reservation state for this store changed across the
 			// stat: freshRoot may be stale. Retry with a fresh stat
-			// (bounded by the caller's deadline via the loop-top check)
 			// rather than admitting or waiting on the old identity.
+			// Record the retry so the deadline is enforced from the
+			// next iteration on: unrelated alias publications must not
+			// restart admission past its budget forever, and a later
+			// stable iteration must not grant after the deadline.
+			// The initial attempt stays immediate so a zero timeout
+			// still gets one try.
+			retried = true
 			storeReserveMu.Unlock()
 			continue
 		}
-		if (waited || probed) && !time.Now().Before(deadline) {
+		if (waited || probed || retried) && !time.Now().Before(deadline) {
 			storeReserveMu.Unlock()
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}

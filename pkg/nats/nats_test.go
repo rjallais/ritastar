@@ -3308,6 +3308,14 @@ semFill:
 // second caller over a resetting store.
 func TestBoundedIdentityProbeSemaphoreFullPublishesErrorToFollower(t *testing.T) {
 	// Not parallel: mutates process-wide probe state.
+	// Prove the follower joined the leader's call via the join hook:
+	// without it, a follower delayed past the leader's deadline would
+	// become a second leader, time out on the full semaphore itself,
+	// and pass without ever exercising the shared-result branch.
+	var joins atomic.Int64
+	origJoinHook := identityProbeJoinHook
+	identityProbeJoinHook = func() { joins.Add(1) }
+	t.Cleanup(func() { identityProbeJoinHook = origJoinHook })
 	// Fill every semaphore slot directly so the leader deterministically
 	// times out acquiring one.
 	held := 0
@@ -3390,6 +3398,9 @@ semFill2:
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("follower probe never returned")
+	}
+	if got := joins.Load(); got != 1 {
+		t.Fatalf("follower joins = %d, want 1: the shared-result branch was not exercised", got)
 	}
 	identityProbeInflightMu.Lock()
 	_, still := identityProbeInflight[key]
@@ -3529,5 +3540,187 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 	defer releaseA()
 	if resA.identity != identityOf(infoK) {
 		t.Fatalf("reservation identity = %+v, want current directory identity", resA.identity)
+	}
+}
+
+// Regression (CodeRabbit 6518377231 Major 5063813278): a reset that
+// fails before publication recreates the store but never publishes, so
+// its release is the only trace of the replacement. If that release
+// goes through an alias key K2, a reserveStore caller A that statted
+// the root through K1 inside the stat window holds the retired
+// identity X; K1's own revision never moves. Before the fix the
+// release bumped only K2's revision, A passed revalidation, missed
+// holder C (identity K differs from X), and was granted over the live
+// store. The seam pauses A after its stat; B (resetting under K2)
+// recreates the directory and releases without publishing; C then
+// holds the replacement. A must retry with a fresh stat and wait
+// (busy), never grant X.
+func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	jsDir := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keyK1, infoJ := storeReservationKey(store)
+	if _, tailK1, _ := strings.Cut(keyK1, "\x00"); tailK1 != "." {
+		t.Fatalf("tail = %q, want .", tailK1)
+	}
+
+	// B holds an alias-key reservation in a resetting window.
+	keyK2 := filepath.Join(tmp, "alias-spelling") + "\x00."
+	resB, releaseB, _, err := reserveStore(keyK2, infoJ, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserve B (alias key): %v", err)
+	}
+	storeReserveMu.Lock()
+	resB.resetting = true
+	resB.wasReset = true
+	storeReserveMu.Unlock()
+
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	var enterOnce sync.Once
+	var probeMu sync.Mutex
+	probeDone := false
+	origStatProbe := storeReserveStatProbe
+	storeReserveStatProbe = func() {
+		probeMu.Lock()
+		if probeDone {
+			probeMu.Unlock()
+			return
+		}
+		probeDone = true
+		probeMu.Unlock()
+		enterOnce.Do(func() { close(entered) })
+		<-resume
+	}
+	t.Cleanup(func() {
+		storeReserveStatProbe = origStatProbe
+		probeMu.Lock()
+		if !probeDone {
+			probeDone = true
+			close(resume)
+		}
+		probeMu.Unlock()
+	})
+
+	type reserveOutcome struct {
+		release func()
+		key     string
+		err     error
+	}
+	outcome := make(chan reserveOutcome, 1)
+	go func() {
+		_, rel, grantedKey, rerr := reserveStore(keyK1, infoJ, 300*time.Millisecond, store)
+		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
+	}()
+
+	// A has taken its (soon-stale) freshRoot stat of J.
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never reached the post-stat seam")
+	}
+
+	// B's reset fails before publication: retain the retired
+	// directory so its inode cannot be reused, recreate the store,
+	// and release under K2 with no publication bump.
+	retired := filepath.Join(tmp, "retired-store")
+	if err := os.Rename(store, retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoK, err := os.Stat(jsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseB()
+
+	// C now holds the replacement under the alias key K2, so no K1
+	// revision bump can mask the missing alias-counter advance: A's
+	// stale identity X differs from C's K, and only the counter (or
+	// the fresh stat it forces) keeps A from granting over C.
+	resC, releaseC, _, err := reserveStore(keyK2, infoK, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserve C (replacement holder): %v", err)
+	}
+	defer releaseC()
+	_ = resC
+
+	close(resume)
+
+	select {
+	case out := <-outcome:
+		if !errors.Is(out.err, errStoreBusy) {
+			if out.release != nil {
+				out.release()
+			}
+			t.Fatalf("reserveStore across failed-reset release err = %v (grantedKey=%q), want errStoreBusy", out.err, out.key)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never returned")
+	}
+}
+
+// Regression (CodeRabbit 6518126414 Major 5063608455): the
+// revision-mismatch retry in reserveStore restarted admission without
+// recording that a retry occurred, so repeated alias publications
+// landing in the stat window kept the attempt alive past its deadline
+// (and a later stable iteration could even grant after it). The seam
+// bumps the alias counter inside every stat window; with a short
+// timeout the attempt must still return errStoreBusy promptly instead
+// of spinning until a quiet window. The initial attempt stays
+// immediate: a store with no contention is granted on the first pass.
+func TestReserveStoreRevisionRetryEnforcesDeadline(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	jsDir := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+
+	origStatProbe := storeReserveStatProbe
+	storeReserveStatProbe = func() {
+		storeReserveMu.Lock()
+		bumpAliasMutationRevLocked()
+		storeReserveMu.Unlock()
+	}
+	t.Cleanup(func() { storeReserveStatProbe = origStatProbe })
+
+	start := time.Now()
+	_, release, _, err := reserveStore(key, info, 200*time.Millisecond, store)
+	elapsed := time.Since(start)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore under perpetual revision churn err = %v, want errStoreBusy", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("reserveStore under perpetual revision churn took %v, want bounded by its 200ms deadline", elapsed)
+	}
+
+	// The initial immediate attempt is preserved: with no churn a
+	// zero timeout still grants an uncontended store.
+	storeReserveStatProbe = nil
+	res, release2, _, err := reserveStore(key, info, 0, store)
+	if err != nil {
+		t.Fatalf("reserveStore with zero timeout on free store: %v", err)
+	}
+	defer release2()
+	if res == nil {
+		t.Fatal("zero-timeout reserve returned a nil reservation")
 	}
 }
