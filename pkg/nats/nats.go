@@ -2392,7 +2392,7 @@ func statDirForIdentityGated(path string) (os.FileInfo, error) {
 
 func statDirForIdentityMode(path string, gated bool) (os.FileInfo, error) {
 	if gated {
-		release, ok := identityHandleGateEnter()
+		release, ok := identityHandleGateEnterFor(path)
 		if !ok {
 			return nil, errIdentityProbeBusy
 		}
@@ -2734,6 +2734,22 @@ func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
 // resolved it before taking storeReserveMu so the resolution's symlink
 // walk does not run under the process-wide mutex; an empty value resolves
 // it here as before.
+// sameLiveStoreTargetBounded compares two store directories by live
+// filesystem identity inside the bounded probe runner. It is used for
+// settled candidates whose stored identity could not be compared in
+// memory: string-based alias checks (sameStoreDir, jetstreamPath
+// equality) cannot distinguish a recreated directory at the same path
+// from the retired one, so admission must decide by live identity.
+// An inconclusive comparison (unexpected error or timeout) is
+// returned as an error so the caller fails closed (busy).
+func sameLiveStoreTargetBounded(candidateStoreDir, storeDir string, deadline time.Time) (bool, error) {
+	fn := sameLiveFilesystemTargetFn
+	key := identityProbeKey("livestore", candidateStoreDir, storeDir)
+	return runBoundedIdentityProbe(key, deadline, func() (bool, error) {
+		return fn(candidateStoreDir, storeDir)
+	})
+}
+
 func sameReservationTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
 	if candidate.resetting {
 		candStore, _ := cleanStorePath(candidate.storeDir)
@@ -3232,6 +3248,33 @@ func currentReservationKey(storeDir string) (string, os.FileInfo, error) {
 	return k, i, nil
 }
 
+// identityProbeablePaths reports whether both store directories are
+// absolute paths, so a live filesystem comparison is meaningful.
+// Synthetic reservation keys (relative, non-filesystem names used
+// for identity-less reservations) keep the exact-key fallback
+// instead of probing paths that cannot denote a store directory.
+func identityProbeablePaths(a, b string) bool {
+	return filepath.IsAbs(a) && filepath.IsAbs(b)
+}
+
+// identityPositivelyDistinct reports whether the caller's identity
+// and the candidate's stored identity are both known and different,
+// so an exact-key match denotes a recreated directory rather than
+// the candidate's store. FileInfo comparison is handle-derived on
+// both sides (see statDirForIdentity), hence in-memory.
+func identityPositivelyDistinct(want identityKey, info os.FileInfo, candidate *storeReservation) bool {
+	if want == (identityKey{}) || candidate == nil {
+		return false
+	}
+	if candidate.identity != (identityKey{}) {
+		return candidate.identity != want
+	}
+	if info != nil && candidate.info != nil {
+		return !os.SameFile(info, candidate.info)
+	}
+	return false
+}
+
 func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir string) (*storeReservation, func(), string, error) {
 	// dir is the encoded reservation key; path is the filesystem directory
 	// used to re-read the identity after waiting (the encoded key contains
@@ -3377,6 +3420,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// of the identity match. When either side has no usable identity
 		// (info nil or unresolvable platform), fall back to the exact key so
 		// a live reservation cannot be bypassed by a failed Stat.
+		// identityUnproven is per-candidate: only the specific
+		// identity-less settled candidates that could not be compared
+		// in memory are admitted to the live probe below. A scan-wide
+		// flag would also probe positively-distinct settled owners
+		// sharing the tail, letting their bounded probes consume an
+		// unrelated caller's deadline.
+		identityUnproven := map[*storeReservation]bool{}
 		for _, candidate := range storeReservations {
 			if !tailsMatch(candidate.tail, tail) {
 				continue
@@ -3390,12 +3440,26 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			case info != nil && candidate.info != nil && os.SameFile(info, candidate.info):
 				current, busy = candidate, true
 				break
+			case candidate.root == root && !identityPositivelyDistinct(want, info, candidate):
+				// Exact key without a positively different
+				// identity: blocks. A recreated directory
+				// (same key, new inode) is positively distinct
+				// and falls through to admission below.
+				current, busy = candidate, true
+				break
 			case !wantKnown || !candidateKnown:
-				// No usable identity on either side: only the exact key
-				// (this reservation entry) blocks.
-				if candidate.root == root {
-					current, busy = candidate, true
-					break
+				// A settled same-tail owner whose identity cannot be
+				// compared in memory (either side identity-less) may
+				// still denote this store through a differently
+				// spelled path. Do not admit on spelling alone:
+				// fall through to the live-target probe below,
+				// which decides by filesystem identity and fails
+				// closed (busy) when the comparison cannot run.
+				// Synthetic (non-filesystem) keys keep the
+				// exact-key fallback: no live comparison is
+				// meaningful for them.
+				if candidate.identity == (identityKey{}) && candidate.info == nil && identityProbeablePaths(candidate.storeDir, storeDir) {
+					identityUnproven[candidate] = true
 				}
 				continue
 			}
@@ -3418,6 +3482,14 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				info = freshRoot
 				want = identityOf(freshRoot)
 				current, busy = (*storeReservation)(nil), false
+				// Preserve the initial scan's identityUnproven
+				// verdict: the revalidation below recomputes
+				// identity from freshRoot, but a candidate the
+				// initial scan could not compare (e.g. identity-
+				// less stored info) remains unproven unless the
+				// revalidation positively matches it by identity
+				// or exact key. Resetting here would re-admit on
+				// spelling alone.
 				for _, candidate := range storeReservations {
 					if !tailsMatch(candidate.tail, tail) {
 						continue
@@ -3425,6 +3497,16 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					if (want != (identityKey{}) && candidate.identity == want) || (candidate.info != nil && os.SameFile(freshRoot, candidate.info)) {
 						current, busy = candidate, true
 						break
+					}
+					if candidate.root == root && !identityPositivelyDistinct(want, freshRoot, candidate) {
+						current, busy = candidate, true
+						break
+					}
+					if candidate.identity == (identityKey{}) && candidate.info == nil && identityProbeablePaths(candidate.storeDir, storeDir) {
+						// Same-tail owner without comparable identity:
+						// require the live-target probe below instead
+						// of admitting on spelling alone.
+						identityUnproven[candidate] = true
 					}
 				}
 				if !busy {
@@ -3445,7 +3527,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			// lookups never block other callers from reaching their
 			// timeout checks or cleanup.
 			for _, candidate := range storeReservations {
-				if candidate == nil || (!candidate.resetting && candidate.tail == tail) {
+				if candidate == nil || (!candidate.resetting && candidate.tail == tail && !identityUnproven[candidate]) {
 					continue
 				}
 				st := targetProbeState{
@@ -3497,6 +3579,38 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			}
 			var matched *storeReservation
 			for _, item := range toProbe {
+				if !item.state.resetting && tailsMatch(item.state.tail, tail) {
+					// Settled candidate admitted to the probe only
+					// because its stored identity could not be
+					// compared in memory. Decide by live store
+					// identity: string equality would falsely match
+					// a recreated directory at the same path, and
+					// a missed alias would admit a second owner.
+					// Capture the candidate's live resolutions
+					// before probing: without them the top-of-loop
+					// revalidation discards the cached negative
+					// result every iteration and re-probes until
+					// the deadline. Capturing first is fail-safe:
+					// a retarget during the probe leaves the
+					// stored resolutions stale, so revalidation
+					// discards the entry and probes again.
+					liveStoreDir, liveJSPath, lerr := liveAliasPathsBounded(item.state.storeDir, probeDeadline)
+					if lerr != nil {
+						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+					}
+					item.state.liveStoreDir = liveStoreDir
+					item.state.liveJSPath = liveJSPath
+					same, targetErr := sameLiveStoreTargetBounded(item.state.storeDir, storeDir, probeDeadline)
+					if targetErr != nil {
+						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+					}
+					if same {
+						matched = item.res
+						break
+					}
+					probedTargets[item.res] = item.state
+					continue
+				}
 				// The candidate's live resolutions are captured inside
 				// the same bounded execution as the comparison, so a
 				// stalled walk shares the probe deadline instead of
@@ -3814,7 +3928,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			// recreation; mkdirStoreDir keeps its bounded retries as a
 			// backstop for non-identity handles.
 			var gateOK bool
-			gateRelease, gateOK = identityHandleGateAcquireExclusive(identityProbeTimeout)
+			gateRelease, gateOK = identityHandleGateAcquireExclusiveFor(storeDir, identityProbeTimeout)
 			if !gateOK {
 				return nil, fmt.Errorf("%w: %s", errStoreBusy, storeDir)
 			}
