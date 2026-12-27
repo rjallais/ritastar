@@ -3141,11 +3141,63 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	}
 	defer releaseB()
 
-	// Simulate B completing a reset while A is between its pre-lock stat
-	// and mutex acquisition: replace the directory (identity K), publish
-	// K on B's reservation, and bump the key revision exactly as the
-	// publication path does. B keeps its reservation during init.
-	if err := os.RemoveAll(store); err != nil {
+	// B completes its reset *inside* A's stat window (after A's freshRoot
+	// stat of J, before A reacquires the mutex): replace the directory
+	// (identity K), publish K on B's reservation, and bump the key
+	// revision exactly as the publication path does. B keeps its
+	// reservation during init. The replacement must happen inside the
+	// window: a between-calls replacement is already visible to A's
+	// fresh stat, so the identity scan alone would reject it and the
+	// revision revalidation would never be exercised.
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	var enterOnce sync.Once
+	var probeMu sync.Mutex
+	probeDone := false
+	origStatProbe := storeReserveStatProbe
+	storeReserveStatProbe = func() {
+		probeMu.Lock()
+		if probeDone {
+			probeMu.Unlock()
+			return
+		}
+		probeDone = true
+		probeMu.Unlock()
+		enterOnce.Do(func() { close(entered) })
+		<-resume
+	}
+	t.Cleanup(func() {
+		storeReserveStatProbe = origStatProbe
+		probeMu.Lock()
+		if !probeDone {
+			probeDone = true
+			close(resume)
+		}
+		probeMu.Unlock()
+	})
+
+	type reserveOutcome struct {
+		release func()
+		key     string
+		err     error
+	}
+	outcome := make(chan reserveOutcome, 1)
+	go func() {
+		_, rel, grantedKey, rerr := reserveStore(key, infoJ, 150*time.Millisecond, store)
+		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
+	}()
+
+	// Wait until A has taken its (soon-stale) freshRoot stat of J.
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never reached the post-stat seam")
+	}
+
+	// Retain the retired directory under another name so its inode
+	// cannot be reused for the replacement (which would mask the race).
+	retired := filepath.Join(tmp, "retired-store")
+	if err := os.Rename(store, retired); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(jsDir, 0o755); err != nil {
@@ -3155,10 +3207,6 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The replacement may reuse the retired inode number on some
-	// filesystems; the revision bump below is what reserveStore keys its
-	// revalidation on, so the stale-stat retry is still exercised even
-	// when the identities coincide.
 	storeReserveMu.Lock()
 	resB.info = infoK
 	resB.identity = identityOf(infoK)
@@ -3166,16 +3214,22 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	bumpReservationsRevLocked(key)
 	storeReserveMu.Unlock()
 
+	close(resume)
+
 	// A starts with the retired identity J. The stale freshRoot (J) would
 	// miss B's K in both scans and grant an identity-qualified key; the
 	// revalidation must instead retry, re-stat K, and wait for B (busy
 	// within A's short timeout) rather than granting.
-	_, relA, grantedKey, err := reserveStore(key, infoJ, 150*time.Millisecond, store)
-	if !errors.Is(err, errStoreBusy) {
-		if relA != nil {
-			relA()
+	select {
+	case out := <-outcome:
+		if !errors.Is(out.err, errStoreBusy) {
+			if out.release != nil {
+				out.release()
+			}
+			t.Fatalf("reserveStore with stale identity err = %v (grantedKey=%q), want errStoreBusy", out.err, out.key)
 		}
-		t.Fatalf("reserveStore with stale identity err = %v (grantedKey=%q), want errStoreBusy", err, grantedKey)
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never returned")
 	}
 
 	// Once B releases, a fresh reserveStore for the current directory

@@ -686,17 +686,17 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, "el._streamPaused = false; el.dispatchEvent(new Event(&#39;ritastar-stream-reconnect&#39;));") {
 		t.Fatal("initialization visibility listener must resume a paused stream through the current URL")
 	}
-	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; if (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now(); }") {
-		t.Fatal("board patches must record confirmation time without eagerly resetting retry backoff")
+	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now(); }") {
+		t.Fatal("board patches must start the stream-health clock on the first event and record confirmation time without eagerly resetting retry backoff")
 	}
-	if !strings.Contains(recoveryHTML, "host._streamOpenedAt = Date.now(); host._streamSignalOpenedAt = 0; host._streamSawBoard = false; host._streamSawSignal = false;") ||
-		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; if (!host._streamSignalOpenedAt) host._streamSignalOpenedAt = Date.now(); }") {
-		t.Fatal("stream start must record open time and signal patches must mark admission without resetting backoff")
+	if !strings.Contains(recoveryHTML, "host._streamOpenedAt = 0; host._streamSignalOpenedAt = 0; host._streamSawBoard = false; host._streamSawSignal = false;") ||
+		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamSignalOpenedAt) host._streamSignalOpenedAt = Date.now(); }") {
+		t.Fatal("stream start must leave the health clock unset and signal patches must start it on the first event without resetting backoff")
 	}
 	if !strings.Contains(recoveryHTML, "const streamHealthy = (host._streamSawBoard && host._streamConfirmedAt > 0 && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt >= 1000) || (host._streamSawSignal && host._streamSignalOpenedAt > 0 && Date.now() - host._streamSignalOpenedAt > 5000);") ||
 		!strings.Contains(recoveryHTML, "const boardConfirmed = host._streamSawBoard && host._streamConfirmedAt > 0;") ||
 		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
-		t.Fatal("the finished handler must reset retry backoff only after a confirmed board patch on a stream open at least 1000ms, or after a signal-only stream stayed open past 5s")
+		t.Fatal("the finished handler must reset retry backoff only after a confirmed board patch on a stream whose first event arrived at least 1000ms earlier, or after a signal-only stream stayed open past 5s")
 	}
 	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
 		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {

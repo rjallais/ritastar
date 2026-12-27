@@ -407,6 +407,17 @@ var (
 	// spelling of the same store resolves to the same target string and
 	// is caught, while an unrelated store's publication is not.
 	storeAliasMutationRevByTarget = map[string]uint64{}
+	// storeAliasMutationAdmissionHolds counts in-flight reserveStore
+	// admission snapshots per logical JetStream target. Admission
+	// captures a target revision before its unlocked freshRoot stat
+	// without registering a publication watcher, so the per-target
+	// entry must not retire (see unwatchPublicationAliasesLocked)
+	// while an admission snapshot still compares against it: deleting
+	// the entry would reset the revision to zero and let a stale
+	// snapshot read as current again. Each admission snapshot holds
+	// its target for the duration of one stat window and releases the
+	// hold when it revalidates under the mutex.
+	storeAliasMutationAdmissionHolds = map[string]int{}
 	// storeAliasMutationRevUntied counts resetting releases whose logical
 	// target could not be tied to any watched key (differently spelled
 	// jetstreamPath while still resetting, so no epoch match and no live
@@ -802,17 +813,62 @@ func aliasMutationRevForTargetLocked(target string) uint64 {
 
 // aliasMutationCapture captures the scoped alias-mutation state a
 // snapshot watches: the revision for its logical target plus the
-// untied (conservative) counter. Callers must hold storeReserveMu.
+// untied (conservative) counter. Admission snapshots additionally
+// capture the process-wide monotonic counter (globalRev): a reset
+// published through a filesystem alias (bind mount) whose logical
+// path string differs from the admission target advances only that
+// alias's target entry and the global counter, so the scoped entry
+// alone cannot prove the snapshot still current. Callers must hold
+// storeReserveMu.
 type aliasMutationCapture struct {
 	targetRev uint64
 	untiedRev uint64
+	globalRev uint64
+}
+
+// holdAliasMutationAdmissionLocked registers an admission hold on
+// target so its scoped revision cannot retire while the holder's
+// snapshot is in flight. Callers must hold storeReserveMu; pair with
+// releaseAliasMutationAdmissionHoldLocked.
+func holdAliasMutationAdmissionLocked(target string) {
+	if target == "" {
+		return
+	}
+	if storeAliasMutationAdmissionHolds == nil {
+		storeAliasMutationAdmissionHolds = map[string]int{}
+	}
+	storeAliasMutationAdmissionHolds[target]++
+}
+
+// releaseAliasMutationAdmissionHoldLocked ends one admission hold on
+// target. Callers must hold storeReserveMu.
+func releaseAliasMutationAdmissionHoldLocked(target string) {
+	if target == "" {
+		return
+	}
+	if storeAliasMutationAdmissionHolds[target] <= 1 {
+		delete(storeAliasMutationAdmissionHolds, target)
+		return
+	}
+	storeAliasMutationAdmissionHolds[target]--
 }
 
 func captureAliasMutationLocked(target string) aliasMutationCapture {
 	return aliasMutationCapture{
 		targetRev: aliasMutationRevForTargetLocked(target),
 		untiedRev: storeAliasMutationRevUntied,
+		globalRev: storeAliasMutationRev,
 	}
+}
+
+// captureAdmissionAliasMutationLocked captures the alias-mutation
+// state for a reserveStore admission snapshot and holds target's
+// scoped revision against retirement until the snapshot revalidates.
+// Callers must hold storeReserveMu; pair with
+// releaseAliasMutationAdmissionHoldLocked.
+func captureAdmissionAliasMutationLocked(target string) aliasMutationCapture {
+	holdAliasMutationAdmissionLocked(target)
+	return captureAliasMutationLocked(target)
 }
 
 // aliasMutationUnchangedLocked reports whether neither the target's
@@ -820,6 +876,19 @@ func captureAliasMutationLocked(target string) aliasMutationCapture {
 // Callers must hold storeReserveMu.
 func aliasMutationUnchangedLocked(captured aliasMutationCapture, target string) bool {
 	return aliasMutationRevForTargetLocked(target) == captured.targetRev && storeAliasMutationRevUntied == captured.untiedRev
+}
+
+// admissionAliasMutationUnchangedLocked reports whether the scoped,
+// untied, and process-wide alias-mutation counters all still equal
+// the admission snapshot: any publication or resetting release for
+// any store — including one through a filesystem alias whose logical
+// path string differs from this admission's target — invalidates the
+// pre-stat capture and forces a fresh stat. The process-wide counter
+// is monotonic and never retired, so no delete/reinsert cycle can
+// make a stale snapshot read as current. Callers must hold
+// storeReserveMu.
+func admissionAliasMutationUnchangedLocked(captured aliasMutationCapture, target string) bool {
+	return aliasMutationUnchangedLocked(captured, target) && storeAliasMutationRev == captured.globalRev
 }
 
 // deleteReservationsRevLocked retires key's revision entry. Callers must
@@ -1387,7 +1456,11 @@ func unwatchPublicationAliasesLocked(keys []string) {
 						break
 					}
 				}
-				if !stillWatched {
+				// An in-flight reserveStore admission snapshot on
+				// this target also pins the entry: retiring it
+				// would reset the revision to zero underneath the
+				// snapshot and let a stale stat validate again.
+				if !stillWatched && storeAliasMutationAdmissionHolds[target] == 0 {
 					delete(storeAliasMutationRevByTarget, target)
 				}
 			}
@@ -2550,14 +2623,16 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		logicalJS := logicalJetstreamPath(storeDir)
 		storeReserveMu.Lock()
 		preStatRev := reservationsRevForKey(dir)
-		preStatAliasCapture := captureAliasMutationLocked(logicalJS)
+		preStatAliasCapture := captureAdmissionAliasMutationLocked(logicalJS)
 		storeReserveMu.Unlock()
 		freshRoot, freshRootErr := os.Stat(root)
 		if storeReserveStatProbe != nil {
 			storeReserveStatProbe()
 		}
 		storeReserveMu.Lock()
-		if reservationsRevForKey(dir) != preStatRev || !aliasMutationUnchangedLocked(preStatAliasCapture, logicalJS) {
+		admissionStale := reservationsRevForKey(dir) != preStatRev || !admissionAliasMutationUnchangedLocked(preStatAliasCapture, logicalJS)
+		releaseAliasMutationAdmissionHoldLocked(logicalJS)
+		if admissionStale {
 			// The reservation state for this store changed across the
 			// stat: freshRoot may be stale. Retry with a fresh stat
 			// rather than admitting or waiting on the old identity.
