@@ -395,6 +395,27 @@ var (
 	// unrelated-store publications may cause one extra retry, bounded
 	// by the caller's deadline via the loop-top check.
 	storeAliasMutationRev uint64
+	// storeAliasMutationRevByTarget tracks alias-mutation revisions scoped
+	// to a logical JetStream target (the resolved jetstreamPath string).
+	// A publication or resetting release bumps only its own target's
+	// entry, so unrelated stores publishing concurrently cannot exhaust
+	// a publisher's retries. Entries are retained while any snapshot
+	// watches a key whose recorded target matches, and retired by the
+	// last watcher (see unwatchPublicationAliasesLocked), mirroring the
+	// per-key revision retirement. Reserve-store admission captures the
+	// entry for its logicalJS target: a reset published through another
+	// spelling of the same store resolves to the same target string and
+	// is caught, while an unrelated store's publication is not.
+	storeAliasMutationRevByTarget = map[string]uint64{}
+	// storeAliasMutationRevUntied counts resetting releases whose logical
+	// target could not be tied to any watched key (differently spelled
+	// jetstreamPath while still resetting, so no epoch match and no live
+	// probe). Those releases conservatively invalidate every in-flight
+	// snapshot, exactly as the former process-wide counter did; releases
+	// tied to a target (by string or proven live identity) advance only
+	// that target's scoped revision (plus epochs) and leave this counter
+	// untouched, so unrelated snapshots survive them.
+	storeAliasMutationRevUntied uint64
 	// storeReserveStatProbe, when non-nil, runs inside reserveStore
 	// after the freshRoot stat and before the mutex is reacquired.
 	// Test-only seam: it lets a test complete a concurrent reset inside
@@ -493,7 +514,11 @@ func identityProbeKey(kind, a, b string) string {
 // (a/b themselves may contain NUL-joined fields for reservation-target
 // probes); splitting on NUL and de-duplicating keeps bounding
 // conservative: every component counts as a touched path, so a stalled
-// component cannot hide inside a composite key.
+// component cannot hide inside a composite key. Callers that know
+// the actual filesystem paths pass them via
+// runBoundedIdentityProbePaths so metadata fields (reservation tail,
+// reset flag) in a composite key do not consume per-path budget; this
+// key-derived fallback serves callers that only have a key.
 func identityProbePaths(key string) []string {
 	parts := strings.Split(key, "\x00")
 	seen := make(map[string]struct{}, len(parts))
@@ -509,6 +534,27 @@ func identityProbePaths(key string) []string {
 		paths = append(paths, part)
 	}
 	return paths
+}
+
+// dedupeProbePaths returns the distinct non-empty values in paths,
+// preserving order. It prepares explicit per-path accounting inputs:
+// only actual filesystem paths are passed, so metadata such as a
+// reservation tail (".") or reset flag ("true"/"false") never consumes
+// per-path probe budget.
+func dedupeProbePaths(paths []string) []string {
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		out = append(out, path)
+	}
+	return out
 }
 
 // tryAcquireIdentityProbePathsLocked records one leader probe for each
@@ -553,6 +599,16 @@ func releaseIdentityProbePathsLocked(call *identityProbeCall) {
 // keeps its slot until fn returns so outstanding filesystem calls stay
 // bounded by the semaphore.
 func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, error)) (bool, error) {
+	return runBoundedIdentityProbePaths(key, nil, deadline, fn)
+}
+
+// runBoundedIdentityProbePaths is runBoundedIdentityProbe with explicit
+// per-path accounting paths. When paths is nil the accounting paths are
+// derived from key (see identityProbePaths); otherwise exactly the
+// given paths are bounded, so metadata fields embedded in a composite
+// coalescing key do not consume per-path budget. The key still governs
+// single-flight coalescing.
+func runBoundedIdentityProbePaths(key string, paths []string, deadline time.Time, fn func() (bool, error)) (bool, error) {
 	wait := time.Until(deadline)
 	if wait <= 0 {
 		return false, errIdentityProbeTimeout
@@ -573,7 +629,11 @@ func runBoundedIdentityProbe(key string, deadline time.Time, fn func() (bool, er
 			return false, errIdentityProbeTimeout
 		}
 	}
-	call := &identityProbeCall{done: make(chan struct{}), paths: identityProbePaths(key)}
+	probePaths := paths
+	if probePaths == nil {
+		probePaths = identityProbePaths(key)
+	}
+	call := &identityProbeCall{done: make(chan struct{}), paths: probePaths}
 	if !tryAcquireIdentityProbePathsLocked(call.paths) {
 		identityProbeInflightMu.Unlock()
 		call.res = identityProbeResult{err: errIdentityProbeBusy}
@@ -652,7 +712,22 @@ func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLog
 	key := identityProbeKey("target",
 		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
-	return runBoundedIdentityProbe(key, deadline, func() (bool, error) {
+	// Bound only the actual filesystem paths this comparison touches.
+	// The tail and reset flag stay in the coalescing key above but must
+	// not consume per-path budget: four outstanding comparisons would
+	// otherwise exhaust the shared "."/"true"/"false" entries and fail
+	// a fifth with errIdentityProbeBusy despite distinct paths.
+	paths := dedupeProbePaths([]string{
+		candidate.root,
+		candidate.storeDir,
+		candidate.jetstreamPath,
+		storeDir,
+		callLogicalJS,
+		storeJetstreamPath(candidate.storeDir),
+		storeJetstreamPath(storeDir),
+		resetTargetPath(candidate),
+	})
+	return runBoundedIdentityProbePaths(key, paths, deadline, func() (bool, error) {
 		return fn(candidate, storeDir, callLogicalJS)
 	})
 }
@@ -688,9 +763,63 @@ func reservationsRevForKey(key string) uint64 {
 }
 
 // bumpAliasMutationRevLocked records a backing-identity publication
-// for any store. Callers must hold storeReserveMu.
+// for any store. Callers must hold storeReserveMu. The target-scoped
+// overload (bumpAliasMutationRevForTargetLocked) is preferred: the
+// process-wide counter remains as a monotonic fallback signal for
+// mutations that cannot be tied to a target, but scoped bumps let
+// unrelated stores publish without invalidating each other's snapshots.
 func bumpAliasMutationRevLocked() {
 	storeAliasMutationRev++
+}
+
+// bumpAliasMutationRevForTargetLocked records a backing-identity
+// publication for target (a logical JetStream path). It advances both
+// the target-scoped revision and the process-wide counter, so
+// conservative global checks still observe the mutation while scoped
+// watchers only invalidate on their own target. An empty target falls
+// back to the process-wide counter alone. Callers must hold
+// storeReserveMu.
+func bumpAliasMutationRevForTargetLocked(target string) {
+	bumpAliasMutationRevLocked()
+	if target == "" {
+		storeAliasMutationRevUntied++
+		return
+	}
+	if storeAliasMutationRevByTarget == nil {
+		storeAliasMutationRevByTarget = map[string]uint64{}
+	}
+	storeAliasMutationRevByTarget[target]++
+}
+
+// aliasMutationRevForTargetLocked returns the current alias-mutation
+// revision for target. Callers must hold storeReserveMu.
+func aliasMutationRevForTargetLocked(target string) uint64 {
+	if target == "" {
+		return 0
+	}
+	return storeAliasMutationRevByTarget[target]
+}
+
+// aliasMutationCapture captures the scoped alias-mutation state a
+// snapshot watches: the revision for its logical target plus the
+// untied (conservative) counter. Callers must hold storeReserveMu.
+type aliasMutationCapture struct {
+	targetRev uint64
+	untiedRev uint64
+}
+
+func captureAliasMutationLocked(target string) aliasMutationCapture {
+	return aliasMutationCapture{
+		targetRev: aliasMutationRevForTargetLocked(target),
+		untiedRev: storeAliasMutationRevUntied,
+	}
+}
+
+// aliasMutationUnchangedLocked reports whether neither the target's
+// scoped revision nor the untied counter advanced since capture.
+// Callers must hold storeReserveMu.
+func aliasMutationUnchangedLocked(captured aliasMutationCapture, target string) bool {
+	return aliasMutationRevForTargetLocked(target) == captured.targetRev && storeAliasMutationRevUntied == captured.untiedRev
 }
 
 // deleteReservationsRevLocked retires key's revision entry. Callers must
@@ -779,7 +908,20 @@ func commitReservationReleaseLocked(key string, matched []string) {
 		storePublicationEpochs[watchedKey]++
 	}
 	if released != nil && (released.resetting || released.wasReset) {
-		bumpAliasMutationRevLocked()
+		// Scope the bump to the released reservation's logical target.
+		// When no in-flight watcher matched this release (no epoch
+		// advance), the release cannot be tied to a target: pass an
+		// empty target so the untied counter advances and every
+		// snapshot conservatively invalidates, preserving the prior
+		// resetting-late-alias protection. When a watcher did match,
+		// only that target's scoped revision advances (the matched
+		// snapshot also sees its epoch), so unrelated snapshots are
+		// not invalidated by this store's churn.
+		target := released.jetstreamPath
+		if len(matched) == 0 {
+			target = ""
+		}
+		bumpAliasMutationRevForTargetLocked(target)
 	}
 	bumpReservationsRevLocked(key)
 	deleteReservationsRevLocked(key)
@@ -1054,12 +1196,12 @@ func publicationAliasKeys(publishKey, storeDir, publishJS string) ([]string, err
 // storeReserveMu within deadline. On error no watches remain registered;
 // on success the caller owns the watches and must end them with
 // unwatchPublicationAliasesLocked(aliasKeys).
-func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (aliasKeys []string, publishJS string, revs, epochs map[string]uint64, aliasRev uint64, freshInfo os.FileInfo, freshErr error, err error) {
+func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (aliasKeys []string, publishJS string, revs, epochs map[string]uint64, aliasCapture aliasMutationCapture, freshInfo os.FileInfo, freshErr error, err error) {
 	_, publishTail, _ := strings.Cut(publishKey, "\x00")
 	publishJS = logicalJetstreamPath(storeDir)
 	storeReserveMu.Lock()
 	preRevs, preEpochs := watchPublicationPreWatchLocked(publishKey, publishJS)
-	preAliasRev := storeAliasMutationRev
+	preAliasCapture := captureAliasMutationLocked(publishJS)
 	storeReserveMu.Unlock()
 	freshInfo, freshErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 	watchInfo := os.FileInfo(nil)
@@ -1071,7 +1213,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			storeReserveMu.Lock()
 			unwatchPublicationPreWatchLocked(publishKey)
 			storeReserveMu.Unlock()
-			return nil, publishJS, nil, nil, 0, freshInfo, freshErr, errStoreBusy
+			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
 		}
 		storeReserveMu.Lock()
 		candidates := snapshotAliasCandidatesLocked()
@@ -1081,17 +1223,17 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			storeReserveMu.Lock()
 			unwatchPublicationPreWatchLocked(publishKey)
 			storeReserveMu.Unlock()
-			return nil, publishJS, nil, nil, 0, freshInfo, freshErr, resolveErr
+			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, resolveErr
 		}
 		storeReserveMu.Lock()
-		if storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && storeAliasMutationRev == preAliasRev {
+		if storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS) {
 			revs, epochs = watchPublicationAliasesWithInfoLocked(resolved, publishJS, watchInfo)
 			// End the pre-watch: the full registration above now
 			// holds the publish key (watcher count drops back to
 			// the registered set only).
 			unwatchPublicationPreWatchLocked(publishKey)
 			storeReserveMu.Unlock()
-			return resolved, publishJS, revs, epochs, preAliasRev, freshInfo, freshErr, nil
+			return resolved, publishJS, revs, epochs, preAliasCapture, freshInfo, freshErr, nil
 		}
 		storeReserveMu.Unlock()
 		if attempt == 3 {
@@ -1103,7 +1245,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		storeReserveMu.Lock()
 		unwatchPublicationPreWatchLocked(publishKey)
 		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
-		preAliasRev = storeAliasMutationRev
+		preAliasCapture = captureAliasMutationLocked(publishJS)
 		storeReserveMu.Unlock()
 		freshInfo, freshErr = os.Stat(filepath.Join(storeDir, "jetstream"))
 		watchInfo = nil
@@ -1114,7 +1256,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	storeReserveMu.Lock()
 	unwatchPublicationPreWatchLocked(publishKey)
 	storeReserveMu.Unlock()
-	return nil, publishJS, nil, nil, 0, freshInfo, freshErr, errStoreBusy
+	return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
 }
 
 // watchPublicationPreWatchLocked registers a temporary pre-watch before
@@ -1231,6 +1373,24 @@ func unwatchPublicationAliasesLocked(keys []string) {
 	for _, key := range keys {
 		unwatchPublicationRevLocked(key)
 		if storePublicationWatchers[key] == 0 {
+			// Retire the scoped alias-mutation revision for this key's
+			// target when no watcher remains on the key, mirroring
+			// per-key revision retirement: a later snapshot must not
+			// read a stale target revision as its baseline after an
+			// unwatched cycle. Only retire when no other watched key
+			// records the same target.
+			if target := storePublicationAliasesJS[key]; target != "" {
+				stillWatched := false
+				for otherKey, otherTarget := range storePublicationAliasesJS {
+					if otherKey != key && otherTarget == target && storePublicationWatchers[otherKey] > 0 {
+						stillWatched = true
+						break
+					}
+				}
+				if !stillWatched {
+					delete(storeAliasMutationRevByTarget, target)
+				}
+			}
 			delete(storePublicationAliases, key)
 			delete(storePublicationAliasesJS, key)
 			delete(storePublicationEpochs, key)
@@ -1263,15 +1423,18 @@ func publicationEpochsUnchangedLocked(captured map[string]uint64) bool {
 	return true
 }
 
-// publicationAliasRevUnchangedLocked reports whether the process-wide
-// alias-mutation counter still equals the value captured when a
-// publication snapshot began. A resetting late alias that releases
-// without a same-target epoch match (see commitReservationReleaseLocked)
-// advances only this counter, so snapshot validation and the commit
-// re-check must read it alongside the per-key revisions/epochs.
-// Callers must hold storeReserveMu.
-func publicationAliasRevUnchangedLocked(captured uint64) bool {
-	return storeAliasMutationRev == captured
+// publicationAliasRevUnchangedLocked reports whether the alias-mutation
+// state captured when a publication snapshot began is still current for
+// target: neither the target-scoped revision nor the untied
+// (conservative) counter advanced. A resetting late alias that releases
+// without a same-target epoch match advances only the untied counter
+// (see commitReservationReleaseLocked), while a tied release or
+// publication advances only its own target's scoped revision, so
+// unrelated stores no longer invalidate this snapshot. Snapshot
+// validation and the commit re-check must read it alongside the per-key
+// revisions/epochs. Callers must hold storeReserveMu.
+func publicationAliasRevUnchangedLocked(captured aliasMutationCapture, target string) bool {
+	return aliasMutationUnchangedLocked(captured, target)
 }
 
 // publicationSnapshotValid reports whether the publication snapshot
@@ -1290,12 +1453,12 @@ func publicationAliasRevUnchangedLocked(captured uint64) bool {
 // re-derivation's filesystem probes run outside it. A same-target
 // change between the snapshot and the publication commit is caught
 // by the commit's re-check of revisions/epochs under the mutex.
-func publicationSnapshotValid(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasRev uint64) bool {
-	valid, _ := publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS, aliasKeys, publishRevs, publishEpochs, publishAliasRev, nil, time.Now().Add(identityProbeTimeout))
+func publicationSnapshotValid(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasCapture aliasMutationCapture) bool {
+	valid, _ := publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS, aliasKeys, publishRevs, publishEpochs, publishAliasCapture, nil, time.Now().Add(identityProbeTimeout))
 	return valid
 }
 
-func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasRev uint64, publishInfo os.FileInfo, deadline time.Time) (bool, map[*storeReservation]struct{}) {
+func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string, aliasKeys []string, publishRevs, publishEpochs map[string]uint64, publishAliasCapture aliasMutationCapture, publishInfo os.FileInfo, deadline time.Time) (bool, map[*storeReservation]struct{}) {
 	_, publishTail, _ := strings.Cut(publishKey, "\x00")
 	storeReserveMu.Lock()
 	if !publicationRevisionsUnchangedLocked(publishRevs) {
@@ -1315,9 +1478,11 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 	}
 	// A resetting late alias whose release matched no epoch (differently
 	// spelled jetstreamPath, still resetting at release) advances only
-	// the process-wide alias-mutation counter; any advance since the
+	// the untied alias-mutation counter; any advance since the
 	// snapshot began invalidates it, exactly as a matched epoch would.
-	if !publicationAliasRevUnchangedLocked(publishAliasRev) {
+	// Releases and publications tied to a different target advance
+	// only that target's scoped revision and leave this snapshot valid.
+	if !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
 		storeReserveMu.Unlock()
 		return false, nil
 	}
@@ -2382,17 +2547,17 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// name a retired inode, so the stat is retried instead of
 		// granting a reservation from the stale snapshot.
 		root, tail, _ := strings.Cut(dir, "\x00")
+		logicalJS := logicalJetstreamPath(storeDir)
 		storeReserveMu.Lock()
 		preStatRev := reservationsRevForKey(dir)
-		preStatAliasRev := storeAliasMutationRev
+		preStatAliasCapture := captureAliasMutationLocked(logicalJS)
 		storeReserveMu.Unlock()
-		logicalJS := logicalJetstreamPath(storeDir)
 		freshRoot, freshRootErr := os.Stat(root)
 		if storeReserveStatProbe != nil {
 			storeReserveStatProbe()
 		}
 		storeReserveMu.Lock()
-		if reservationsRevForKey(dir) != preStatRev || storeAliasMutationRev != preStatAliasRev {
+		if reservationsRevForKey(dir) != preStatRev || !aliasMutationUnchangedLocked(preStatAliasCapture, logicalJS) {
 			// The reservation state for this store changed across the
 			// stat: freshRoot may be stale. Retry with a fresh stat
 			// rather than admitting or waiting on the old identity.
@@ -3004,7 +3169,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// under a different key, and only that key's revision
 				// changes when it publishes.
 				pubDeadline := time.Now().Add(timeout)
-				aliasKeys, publishJS, publishRevs, publishEpochs, publishAliasRev, freshJSInfo, freshJSErr, aliasErr := beginPublicationWatch(publishKey, storeDir, pubDeadline)
+				aliasKeys, publishJS, publishRevs, publishEpochs, publishAliasCapture, freshJSInfo, freshJSErr, aliasErr := beginPublicationWatch(publishKey, storeDir, pubDeadline)
 				if aliasErr != nil {
 					return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
 				}
@@ -3023,7 +3188,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					storeReserveMu.Unlock()
 					watchActive = false
 					var rerr error
-					aliasKeys, publishJS, publishRevs, publishEpochs, publishAliasRev, freshJSInfo, freshJSErr, rerr = beginPublicationWatch(publishKey, storeDir, pubDeadline)
+					aliasKeys, publishJS, publishRevs, publishEpochs, publishAliasCapture, freshJSInfo, freshJSErr, rerr = beginPublicationWatch(publishKey, storeDir, pubDeadline)
 					if rerr != nil {
 						moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 						return false
@@ -3055,7 +3220,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// re-derives the alias set (probing outside the
 					// mutex) and treats a late alias key as invalidating
 					// the snapshot.
-					valid, seenCandidates := publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS, aliasKeys, publishRevs, publishEpochs, publishAliasRev, freshJSInfo, pubDeadline)
+					valid, seenCandidates := publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS, aliasKeys, publishRevs, publishEpochs, publishAliasCapture, freshJSInfo, pubDeadline)
 					if !valid {
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -3110,8 +3275,27 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						break
 					}
 					// Refresh our own JetStream snapshot outside the
-					// mutex before committing.
+					// mutex before committing. Re-resolve the logical JetStream path
+					// after the stat: an external retarget of storeDir or its
+					// jetstream symlink between watch registration and this stat does
+					// not bump any reservation revision, so without this check the
+					// commit below could pair the old publishJS with the new target's
+					// identity. A changed path restarts the snapshot window with a
+					// fresh watch (filesystem resolution stays outside
+					// storeReserveMu, as here).
 					freshJSInfo, freshJSErr = os.Stat(filepath.Join(storeDir, "jetstream"))
+					if freshJSErr == nil {
+						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
+							if attempt == 3 {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+							if !reregisterWatch() {
+								break
+							}
+							continue
+						}
+					}
 					if freshJSErr != nil {
 						moveErr = fmt.Errorf("stat jetstream store dir %q: %w", filepath.Join(storeDir, "jetstream"), freshJSErr)
 						break
@@ -3129,7 +3313,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// or publication between validation and this lock
 					// hold must retry with a fresh snapshot instead of
 					// publishing the stale one.
-					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasRev) {
+					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -3235,7 +3419,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								deleteReservationsRevLocked(sourceKey)
 							}
 							bumpReservationsRevLocked(publishKey)
-							bumpAliasMutationRevLocked()
+							bumpAliasMutationRevForTargetLocked(publishJS)
 							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 							movedKey := reservationKey
 							prevRelease := releaseStore
@@ -3255,7 +3439,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// publishing its stale snapshot over the refresh.
 						if newID != existing.identity || (cfg.ClearData && explicitStoreDir && existing.resetting) {
 							bumpReservationsRevLocked(publishKey)
-							bumpAliasMutationRevLocked()
+							bumpAliasMutationRevForTargetLocked(publishJS)
 						}
 						existing.info = newInfo
 						existing.identity = newID

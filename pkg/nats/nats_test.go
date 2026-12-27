@@ -1899,6 +1899,11 @@ func TestCandidateSharesPlausibleTargetFullyExistingBindMount(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("bind mount fixture is linux-only")
 	}
+	// Privileged mount test: only run on explicit opt-in so a plain
+	// unit-test run never changes host mount state via sudo.
+	if os.Getenv("RITASTAR_NATS_MOUNT_TEST") == "" {
+		t.Skip("bind mount test requires RITASTAR_NATS_MOUNT_TEST opt-in (uses sudo mount --bind)")
+	}
 	tmp := t.TempDir()
 	src := filepath.Join(tmp, "src")
 	dst := filepath.Join(tmp, "dst")
@@ -1913,7 +1918,11 @@ func TestCandidateSharesPlausibleTargetFullyExistingBindMount(t *testing.T) {
 	if mountErr := exec.Command("sudo", "-n", "mount", "--bind", src, dst).Run(); mountErr != nil {
 		t.Skipf("bind mount unavailable: %v", mountErr)
 	}
-	defer func() { _ = exec.Command("sudo", "-n", "umount", dst).Run() }()
+	defer func() {
+		if err := exec.Command("sudo", "-n", "umount", dst).Run(); err != nil {
+			t.Errorf("cleanup: umount %s: %v", dst, err)
+		}
+	}()
 	got, err := candidateSharesPlausibleTarget(dst, src, ".", ".")
 	if err != nil || !got {
 		t.Fatalf("bind-mounted fully-existing pair = (%v, %v), want (true, nil)", got, err)
@@ -2105,7 +2114,7 @@ func TestPublicationLateAliasReservationInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
-	capturedAliasRev := storeAliasMutationRev
+	capturedAliasRev := captureAliasMutationLocked(jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2262,7 +2271,7 @@ func TestPublicationLateAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
-	capturedAliasRev := storeAliasMutationRev
+	capturedAliasRev := captureAliasMutationLocked(jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2399,7 +2408,7 @@ func TestPublicationLateAliasEpochNotSuppressedByOtherSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	capturedA, capturedEpochsA := watchPublicationAliasesLocked(aliasKeysA, jetstreamDir)
-	capturedAliasRevA := storeAliasMutationRev
+	capturedAliasRevA := captureAliasMutationLocked(jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -2483,7 +2492,7 @@ func TestPublicationBindMountAliasReleaseInvalidatesSnapshot(t *testing.T) {
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
-	capturedAliasRev := storeAliasMutationRev
+	capturedAliasRev := captureAliasMutationLocked(jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -3516,7 +3525,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 	resB.identity = identityOf(infoK)
 	resB.resetting = false
 	bumpReservationsRevLocked(keyK2)
-	bumpAliasMutationRevLocked()
+	bumpAliasMutationRevForTargetLocked(logicalJetstreamPath(store))
 	storeReserveMu.Unlock()
 	_ = rootK1
 
@@ -3698,7 +3707,7 @@ func TestReserveStoreRevisionRetryEnforcesDeadline(t *testing.T) {
 	origStatProbe := storeReserveStatProbe
 	storeReserveStatProbe = func() {
 		storeReserveMu.Lock()
-		bumpAliasMutationRevLocked()
+		bumpAliasMutationRevForTargetLocked(logicalJetstreamPath(store))
 		storeReserveMu.Unlock()
 	}
 	t.Cleanup(func() { storeReserveStatProbe = origStatProbe })
@@ -3758,7 +3767,7 @@ func TestPublicationResettingLateAliasReleaseInvalidatesViaAliasRev(t *testing.T
 	}
 	storeReserveMu.Lock()
 	captured, capturedEpochs := watchPublicationAliasesLocked(aliasKeys, jetstreamDir)
-	capturedAliasRev := storeAliasMutationRev
+	capturedAliasRev := captureAliasMutationLocked(jetstreamDir)
 	storeReserveMu.Unlock()
 	defer func() {
 		storeReserveMu.Lock()
@@ -3773,7 +3782,7 @@ func TestPublicationResettingLateAliasReleaseInvalidatesViaAliasRev(t *testing.T
 	storeReserveMu.Unlock()
 	releaseReservation(aliasKey, aliasRes)
 	storeReserveMu.Lock()
-	aliasRevMoved := !publicationAliasRevUnchangedLocked(capturedAliasRev)
+	aliasRevMoved := !publicationAliasRevUnchangedLocked(capturedAliasRev, jetstreamDir)
 	epochsUnchanged := publicationEpochsUnchangedLocked(capturedEpochs)
 	storeReserveMu.Unlock()
 	if epochsUnchanged == false {
@@ -3794,6 +3803,31 @@ func TestPublicationResettingLateAliasReleaseInvalidatesViaAliasRev(t *testing.T
 // bounded per path; a further distinct probe touching the capped
 // path fails busy before taking a global slot, while an unrelated
 // pair still runs.
+// waitIdentityProbePathsDrained polls until no per-path probe holds
+// remain, bounded by timeout. runBoundedIdentityProbe releases holds in
+// its leader goroutine after fn returns, so waiting for fn completion
+// (e.g. a WaitGroup Done inside fn) is not sufficient: the cleanup
+// check can run between fn returning and the deferred release.
+func waitIdentityProbePathsDrained(t *testing.T, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		identityProbeInflightMu.Lock()
+		n := len(identityProbePathInflight)
+		identityProbeInflightMu.Unlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			identityProbeInflightMu.Lock()
+			t.Errorf("per-path probe holds leaked: %v", identityProbePathInflight)
+			identityProbeInflightMu.Unlock()
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
 	// Not parallel: mutates process-wide probe state.
 	entered := make(chan struct{}, 1)
@@ -3802,8 +3836,6 @@ func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
 	closeUnblock := func() { unblockOnce.Do(func() { close(unblock) }) }
 	var wg sync.WaitGroup
 	fn := func() (bool, error) {
-		wg.Add(1)
-		defer wg.Done()
 		select {
 		case entered <- struct{}{}:
 		default:
@@ -3814,18 +3846,16 @@ func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
 	t.Cleanup(func() {
 		closeUnblock()
 		wg.Wait()
-		identityProbeInflightMu.Lock()
-		if len(identityProbePathInflight) != 0 {
-			t.Errorf("per-path probe holds leaked: %v", identityProbePathInflight)
-		}
-		identityProbeInflightMu.Unlock()
+		waitIdentityProbePathsDrained(t, 2*time.Second)
 	})
 	stalled := "/stalled-path"
 	deadline := time.Now().Add(10 * time.Second)
 	// Fill the per-path cap with distinct partners, all stalled.
 	for i := 0; i < identityProbeMaxPerPath; i++ {
 		partner := fmt.Sprintf("/partner-%d", i)
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			_, _ = runBoundedIdentityProbe(identityProbeKey("live", stalled, partner), deadline, fn)
 		}()
 	}
@@ -3870,4 +3900,5 @@ func TestBoundedIdentityProbeCapsPerPath(t *testing.T) {
 	}
 	closeUnblock()
 	wg.Wait()
+	waitIdentityProbePathsDrained(t, 2*time.Second)
 }
