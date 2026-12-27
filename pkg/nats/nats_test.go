@@ -4997,3 +4997,184 @@ func TestWatchedTargetsTrackedPerKey(t *testing.T) {
 		t.Fatal("scoped rev for last target retained after last watcher")
 	}
 }
+
+// TestCallerNilIdentityProbesKnownCandidate (review 6523227813 Major
+// 5068006428): a caller whose identity lookup failed (info nil) must
+// not be admitted past a settled same-tail candidate with known
+// identity on spelling alone. The candidate is selected for the
+// bounded live-target probe and, because both spellings denote the
+// same directory, the caller contends (busy) instead of being
+// granted a second reservation.
+func TestCallerNilIdentityProbesKnownCandidate(t *testing.T) {
+	// Not parallel: inserts a reservation directly into the
+	// process-wide reservation map.
+	base := t.TempDir()
+	store := filepath.Join(base, "real")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(store, alias); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	_, infoA := storeReservationKey(store)
+	if infoA == nil {
+		t.Skip("platform does not resolve store identity; test needs known-identity info")
+	}
+	// The owner holds a known-identity reservation under the real
+	// spelling. Its storeDir is the real path; the caller arrives
+	// through the alias spelling with nil identity.
+	owner := &storeReservation{
+		done:          make(chan struct{}),
+		info:          infoA,
+		tail:          ".",
+		identity:      identityOf(infoA),
+		root:          filepath.Join(store, "jetstream"),
+		storeDir:      store,
+		jetstreamPath: filepath.Join(store, "jetstream"),
+	}
+	ownerKey := filepath.Join(store, "jetstream") + "\x00."
+	storeReserveMu.Lock()
+	storeReservations[ownerKey] = owner
+	storeReserveMu.Unlock()
+	releaseOwner := func() { releaseReservation(ownerKey, owner) }
+	defer releaseOwner()
+
+	keyB, _ := storeReservationKey(alias)
+	if keyB == ownerKey {
+		t.Fatalf("expected distinct key spellings for alias, got same key %q", keyB)
+	}
+	if _, _, _, err := reserveStore(keyB, nil, 200*time.Millisecond, alias); !errors.Is(err, errStoreBusy) {
+		t.Fatalf("caller-nil-identity reserve err = %v, want errStoreBusy (live probe must match the alias owner)", err)
+	}
+	// A genuinely different store with nil caller identity must
+	// still be admitted: the live probe reports distinct targets.
+	other := filepath.Join(base, "other")
+	if err := os.MkdirAll(filepath.Join(other, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keyC, _ := storeReservationKey(other)
+	if _, release, _, err := reserveStore(keyC, nil, time.Second, other); err != nil {
+		t.Fatalf("unrelated nil-identity reserve: %v", err)
+	} else {
+		defer release()
+	}
+}
+
+// TestSameLiveStoreTargetBoundedExcludesProbeKindFromAccounting
+// (review 6523227813 Major 5068006424): four stalled livestore
+// comparisons on distinct paths must not exhaust the shared
+// per-path entry for a fifth healthy pair. The probe kind is
+// excluded from accounting (identityProbePaths) and the caller
+// passes only the two filesystem paths.
+func TestSameLiveStoreTargetBoundedExcludesProbeKindFromAccounting(t *testing.T) {
+	// Not parallel: swaps the process-wide live-target hook and
+	// occupies identity-probe slots.
+	base := t.TempDir()
+	mkPair := func(name string) (string, string) {
+		a := filepath.Join(base, name+"-a")
+		b := filepath.Join(base, name+"-b")
+		for _, p := range []string{a, b} {
+			if err := os.MkdirAll(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return a, b
+	}
+	origFn := sameLiveFilesystemTargetFn
+	release := make(chan struct{})
+	entered := make(chan struct{}, identityProbeMaxPerPath)
+	sameLiveFilesystemTargetFn = func(pathA, pathB string) (bool, error) {
+		if strings.HasPrefix(filepath.Base(pathA), "stall") {
+			entered <- struct{}{}
+			<-release
+			return false, nil
+		}
+		return sameLiveFilesystemTargetE(pathA, pathB)
+	}
+	t.Cleanup(func() {
+		close(release)
+		sameLiveFilesystemTargetFn = origFn
+	})
+	for i := 0; i < identityProbeMaxPerPath; i++ {
+		a, b := mkPair(fmt.Sprintf("stall%d", i))
+		go func() {
+			_, _ = sameLiveStoreTargetBounded(a, b, time.Now().Add(10*time.Second))
+		}()
+	}
+	for i := 0; i < identityProbeMaxPerPath; i++ {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("stalled comparison %d did not enter the probe", i)
+		}
+	}
+	// The healthy pair must complete despite the four stalled
+	// comparisons occupying distinct paths (and 4 of 16 global
+	// slots). Before the fix every livestore comparison charged
+	// the shared "livestore" accounting entry, so the fifth
+	// returned errIdentityProbeBusy immediately.
+	ha, hb := mkPair("healthy")
+	same, err := sameLiveStoreTargetBounded(ha, hb, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("healthy comparison err = %v, want nil (probe-kind accounting leaked)", err)
+	}
+	if same {
+		t.Fatal("healthy distinct pair reported same target")
+	}
+	// Control: an aliased pair still reports same.
+	alias := filepath.Join(base, "healthy-alias")
+	if err := os.Symlink(ha, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	same, err = sameLiveStoreTargetBounded(alias, ha, time.Now().Add(5*time.Second))
+	if err != nil {
+		t.Fatalf("alias comparison err = %v, want nil", err)
+	}
+	if !same {
+		t.Fatal("alias pair not reported same target")
+	}
+}
+
+// TestIdentityGateDisjointWritersConcurrent (review 6523227813
+// architecture Minor): Windows ClearData resets on independent
+// stores must not share a single writer lease. A second reset on a
+// disjoint directory acquires its exclusive lease while the first
+// writer still holds; overlapping writers/readers still contend.
+func TestIdentityGateDisjointWritersConcurrent(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		release, ok := identityHandleGateAcquireExclusiveFor(t.TempDir(), time.Second)
+		if !ok || release == nil {
+			t.Fatal("non-Windows gate exclusive failed")
+		}
+		release()
+		return
+	}
+	storeA := t.TempDir()
+	storeB := t.TempDir()
+	releaseA, ok := identityHandleGateAcquireExclusiveFor(storeA, 2*time.Second)
+	if !ok {
+		t.Fatal("writer A lease not granted")
+	}
+	defer releaseA()
+	// Disjoint writer B must grant promptly despite A holding.
+	releaseB, ok := identityHandleGateAcquireExclusiveFor(storeB, 500*time.Millisecond)
+	if !ok {
+		t.Fatal("disjoint writer B blocked by writer A (single shared writer lease)")
+	}
+	// Overlapping writer (same directory) must still wait/time out.
+	if _, ok := identityHandleGateAcquireExclusiveFor(storeA, 100*time.Millisecond); ok {
+		releaseB()
+		t.Fatal("overlapping writer granted while writer A held the lease")
+	}
+	releaseB()
+	// After B releases, a disjoint reader still enters while A holds.
+	releaseReader, ok := identityHandleGateEnterFor(storeB)
+	if !ok {
+		t.Fatal("disjoint reader blocked by writer A")
+	}
+	releaseReader()
+}

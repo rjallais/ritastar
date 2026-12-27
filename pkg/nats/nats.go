@@ -549,7 +549,7 @@ func identityProbePaths(key string) []string {
 	seen := make(map[string]struct{}, len(parts))
 	var paths []string
 	for _, part := range parts {
-		if part == "" || part == "live" || part == "target" || part == "target-live" {
+		if part == "" || part == "live" || part == "livestore" || part == "target" || part == "target-live" {
 			continue
 		}
 		if _, dup := seen[part]; dup {
@@ -2434,9 +2434,13 @@ type identityHandleGateT struct {
 	// this map, so leases must be taken with the exact path the
 	// caller is about to open.
 	readers map[string]int
-	// writerPath is the cleaned store directory whose reset holds
-	// the exclusive lease, or "" when no reset is in flight.
-	writerPath string
+	// writers is the set of cleaned store directories whose reset
+	// holds the exclusive lease. Resets on disjoint stores hold
+	// leases concurrently: only overlapping readers/writers contend,
+	// so one store's long reset cannot make another store's reset
+	// fail busy before deletion (review 6523227813 architecture
+	// Minor).
+	writers map[string]struct{}
 	// changed is closed and replaced on every gate state change, so
 	// waiters can sleep on it without a missed wakeup.
 	changed chan struct{}
@@ -2444,6 +2448,7 @@ type identityHandleGateT struct {
 
 var identityHandleGate = &identityHandleGateT{
 	readers: map[string]int{},
+	writers: map[string]struct{}{},
 	changed: make(chan struct{}),
 }
 
@@ -2482,6 +2487,17 @@ func (g *identityHandleGateT) hasOverlappingReaderLocked(target string) bool {
 	return false
 }
 
+// hasOverlappingWriterLocked reports whether any in-flight writer
+// lease overlaps target. Callers must hold g.mu.
+func (g *identityHandleGateT) hasOverlappingWriterLocked(target string) bool {
+	for path := range g.writers {
+		if identityGatePathsOverlap(path, target) {
+			return true
+		}
+	}
+	return false
+}
+
 // broadcastLocked wakes every gate waiter. Callers must hold g.mu.
 func (g *identityHandleGateT) broadcastLocked() {
 	close(g.changed)
@@ -2500,7 +2516,7 @@ func identityHandleGateEnterFor(path string) (func(), bool) {
 	deadline := time.Now().Add(identityProbeTimeout)
 	g := identityHandleGate
 	g.mu.Lock()
-	for g.writerPath != "" && identityGatePathsOverlap(clean, g.writerPath) {
+	for g.hasOverlappingWriterLocked(clean) {
 		wait := time.Until(deadline)
 		if wait <= 0 {
 			g.mu.Unlock()
@@ -2557,7 +2573,10 @@ func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duratio
 	deadline := time.Now().Add(timeout)
 	g := identityHandleGate
 	g.mu.Lock()
-	for g.writerPath != "" || g.hasOverlappingReaderLocked(clean) {
+	if g.writers == nil {
+		g.writers = map[string]struct{}{}
+	}
+	for g.hasOverlappingWriterLocked(clean) || g.hasOverlappingReaderLocked(clean) {
 		wait := time.Until(deadline)
 		if wait <= 0 {
 			g.mu.Unlock()
@@ -2574,15 +2593,13 @@ func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duratio
 		}
 		g.mu.Lock()
 	}
-	g.writerPath = clean
+	g.writers[clean] = struct{}{}
 	g.mu.Unlock()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			g.mu.Lock()
-			if g.writerPath == clean {
-				g.writerPath = ""
-			}
+			delete(g.writers, clean)
 			g.broadcastLocked()
 			g.mu.Unlock()
 		})
@@ -2745,7 +2762,13 @@ func sameReservationTarget(candidate *storeReservation, storeDir string) bool {
 func sameLiveStoreTargetBounded(candidateStoreDir, storeDir string, deadline time.Time) (bool, error) {
 	fn := sameLiveFilesystemTargetFn
 	key := identityProbeKey("livestore", candidateStoreDir, storeDir)
-	return runBoundedIdentityProbe(key, deadline, func() (bool, error) {
+	// Pass only the two filesystem paths: the key-derived fallback
+	// would charge the "livestore" kind component to every
+	// comparison, so four stalled comparisons on distinct paths
+	// would exhaust the shared entry and refuse a fifth healthy
+	// pair despite free global slots (see identityProbePaths).
+	paths := dedupeProbePaths([]string{candidateStoreDir, storeDir})
+	return runBoundedIdentityProbePaths(key, paths, deadline, func() (bool, error) {
 		return fn(candidateStoreDir, storeDir)
 	})
 }
@@ -3458,7 +3481,14 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				// Synthetic (non-filesystem) keys keep the
 				// exact-key fallback: no live comparison is
 				// meaningful for them.
-				if candidate.identity == (identityKey{}) && candidate.info == nil && identityProbeablePaths(candidate.storeDir, storeDir) {
+				// The caller side matters too: a caller whose
+				// identity lookup failed (info nil, want zero)
+				// cannot be compared in memory against a
+				// known-identity candidate either, so admission
+				// must not rest on spelling alone (review
+				// 6523227813 Major 5068006428). Positively
+				// distinct pairs never reach here.
+				if (info == nil || !wantKnown || (candidate.identity == (identityKey{}) && candidate.info == nil)) && identityProbeablePaths(candidate.storeDir, storeDir) {
 					identityUnproven[candidate] = true
 				}
 				continue
@@ -3502,7 +3532,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 						current, busy = candidate, true
 						break
 					}
-					if candidate.identity == (identityKey{}) && candidate.info == nil && identityProbeablePaths(candidate.storeDir, storeDir) {
+					// Same caller-side rule as the initial scan:
+					// freshRoot may still carry no identity
+					// (statDirForIdentityGated failed), in which
+					// case a known-identity candidate is unproven
+					// too. info here is freshRoot (see above).
+					if (freshRoot == nil || want == (identityKey{}) || (candidate.identity == (identityKey{}) && candidate.info == nil)) && identityProbeablePaths(candidate.storeDir, storeDir) {
 						// Same-tail owner without comparable identity:
 						// require the live-target probe below instead
 						// of admitting on spelling alone.
