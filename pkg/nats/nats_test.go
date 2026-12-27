@@ -4206,6 +4206,9 @@ func TestReserveStoreReprobesAfterCandidateSymlinkRetarget(t *testing.T) {
 	}
 	link := filepath.Join(tmp, "link")
 	if err := os.Symlink(realA, link); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	callerStore := filepath.Join(tmp, "caller")
@@ -4350,6 +4353,9 @@ func TestReserveStoreReleasedCandidateSkipsLiveRevalidation(t *testing.T) {
 	}
 	link := filepath.Join(tmp, "link")
 	if err := os.Symlink(realA, link); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	callerStore := filepath.Join(tmp, "caller")
@@ -4438,6 +4444,9 @@ func TestReserveStoreRetriesWhenLogicalJSChangesAcrossStat(t *testing.T) {
 	}
 	link := filepath.Join(tmp, "link")
 	if err := os.Symlink(j1, link); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	dir, info := storeReservationKey(link)
