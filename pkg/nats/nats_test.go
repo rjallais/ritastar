@@ -5178,3 +5178,328 @@ func TestIdentityGateDisjointWritersConcurrent(t *testing.T) {
 	}
 	releaseReader()
 }
+
+// Regression (CodeRabbit 6523594301 Major 5068333653): when per-path
+// probe capacity is temporarily full, additional probes must wait
+// within their deadline without spawning extra concurrent leaders, and
+// fail closed with errIdentityProbeBusy only if the deadline expires.
+func TestIdentityProbePerPathCapWaitsWithinDeadline(t *testing.T) {
+	// Not parallel: occupies per-path probe slots and mutates reservation maps.
+	t.Run("DirectWaitAndExpire", func(t *testing.T) {
+		shared := "/per-path-wait-shared"
+		release := make([]chan struct{}, identityProbeMaxPerPath)
+		for i := range release {
+			release[i] = make(chan struct{})
+		}
+		var mu sync.Mutex
+		active := 0
+		peak := 0
+		var wg sync.WaitGroup
+		entered := make(chan int, identityProbeMaxPerPath)
+
+		makeLeader := func(idx int) func() (bool, error) {
+			return func() (bool, error) {
+				mu.Lock()
+				active++
+				if active > peak {
+					peak = active
+				}
+				mu.Unlock()
+				entered <- idx
+				<-release[idx]
+				mu.Lock()
+				active--
+				mu.Unlock()
+				return false, nil
+			}
+		}
+
+		t.Cleanup(func() {
+			for _, ch := range release {
+				select {
+				case <-ch:
+				default:
+					close(ch)
+				}
+			}
+			wg.Wait()
+			waitIdentityProbePathsDrained(t, 2*time.Second)
+		})
+
+		for i := 0; i < identityProbeMaxPerPath; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, _ = runBoundedIdentityProbe(identityProbeKey("live", shared, fmt.Sprintf("/p-%d", idx)), time.Now().Add(10*time.Second), makeLeader(idx))
+			}()
+		}
+		for i := 0; i < identityProbeMaxPerPath; i++ {
+			select {
+			case <-entered:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("leader %d never entered probe", i)
+			}
+		}
+
+		// While all 4 stay full past a short deadline, the 5th fails
+		// closed with errIdentityProbeBusy without running fn.
+		var refusedCalls atomic.Int64
+		_, err := runBoundedIdentityProbe(identityProbeKey("live", shared, "/p-short"), time.Now().Add(80*time.Millisecond), func() (bool, error) {
+			refusedCalls.Add(1)
+			return true, nil
+		})
+		if !errors.Is(err, errIdentityProbeBusy) {
+			t.Fatalf("expired per-path wait err = %v, want errIdentityProbeBusy", err)
+		}
+		if got := refusedCalls.Load(); got != 0 {
+			t.Fatalf("expired probe invoked fn %d times, want 0", got)
+		}
+
+		// Releasing one leader within a generous deadline lets the 5th
+		// proceed without exceeding identityProbeMaxPerPath.
+		go func() {
+			time.Sleep(30 * time.Millisecond)
+			close(release[0])
+		}()
+		var fifthCalls atomic.Int64
+		same, err := runBoundedIdentityProbe(identityProbeKey("live", shared, "/p-wait"), time.Now().Add(2*time.Second), func() (bool, error) {
+			mu.Lock()
+			active++
+			if active > peak {
+				peak = active
+			}
+			mu.Unlock()
+			defer func() {
+				mu.Lock()
+				active--
+				mu.Unlock()
+			}()
+			fifthCalls.Add(1)
+			return true, nil
+		})
+		if err != nil || !same {
+			t.Fatalf("waited probe = (%v, %v), want (true, nil)", same, err)
+		}
+		if got := fifthCalls.Load(); got != 1 {
+			t.Fatalf("waited probe ran fn %d times, want 1", got)
+		}
+		mu.Lock()
+		gotPeak := peak
+		mu.Unlock()
+		if gotPeak > identityProbeMaxPerPath {
+			t.Fatalf("peak concurrent leaders = %d, want <= %d", gotPeak, identityProbeMaxPerPath)
+		}
+		for i := 1; i < identityProbeMaxPerPath; i++ {
+			close(release[i])
+		}
+		wg.Wait()
+		waitIdentityProbePathsDrained(t, 2*time.Second)
+	})
+
+	t.Run("ConcurrentReserveStoreHealthyAdmissions", func(t *testing.T) {
+		tmp := t.TempDir()
+		resetStore := filepath.Join(tmp, "resetting")
+		if err := os.MkdirAll(filepath.Join(resetStore, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		kR, iR := storeReservationKey(resetStore)
+		rR, releaseR, _, err := reserveStore(kR, iR, time.Second, resetStore)
+		if err != nil {
+			t.Fatalf("reserve resetting store: %v", err)
+		}
+		defer releaseR()
+		storeReserveMu.Lock()
+		rR.resetting = true
+		storeReserveMu.Unlock()
+		clearResetIdentity(kR, rR)
+
+		const nStores = 6
+		stores := make([]string, nStores)
+		for i := 0; i < nStores; i++ {
+			s := filepath.Join(tmp, fmt.Sprintf("healthy-%d", i))
+			if err := os.MkdirAll(filepath.Join(s, "jetstream"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			stores[i] = s
+		}
+
+		for round := 0; round < 5; round++ {
+			errs := make([]error, nStores)
+			var wg sync.WaitGroup
+			for i := 0; i < nStores; i++ {
+				idx := i
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					k, info := storeReservationKey(stores[idx])
+					_, rel, _, rerr := reserveStore(k, info, 5*time.Second, stores[idx])
+					if rel != nil {
+						rel()
+					}
+					errs[idx] = rerr
+				}()
+			}
+			wg.Wait()
+			for i, rerr := range errs {
+				if rerr != nil {
+					t.Fatalf("round %d healthy store %d err = %v, want nil", round, i, rerr)
+				}
+			}
+		}
+	})
+}
+
+// Regression (CodeRabbit 6523594301 Minor 5068333655): handle-derived
+// FileInfo values that os.SameFile compares in memory must classify
+// identities as known even when scalar identityOf returns zero (as on
+// Windows), avoiding unnecessary cross-store probes for distinct stores.
+func TestReserveStoreComparableFileInfoDistinctWithoutScalarIdentity(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe hook.
+	tmp := t.TempDir()
+	storeA := filepath.Join(tmp, "store-a")
+	storeB := filepath.Join(tmp, "store-b")
+	if err := os.MkdirAll(filepath.Join(storeA, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(storeB, "jetstream"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kA, infoA := storeReservationKey(storeA)
+	kB, infoB := storeReservationKey(storeB)
+	if infoA == nil || infoB == nil {
+		t.Skip("platform did not return handle-derived FileInfo")
+	}
+
+	candA := &storeReservation{
+		done:          make(chan struct{}),
+		info:          infoA,
+		tail:          ".",
+		identity:      identityKey{}, // simulates Windows where identityOf returns zero
+		root:          filepath.Join(storeA, "jetstream"),
+		storeDir:      storeA,
+		jetstreamPath: filepath.Join(storeA, "jetstream"),
+	}
+	if !identitiesComparableInMemory(identityKey{}, infoB, candA) {
+		t.Fatal("identitiesComparableInMemory returned false for two handle-derived FileInfo values")
+	}
+	if !identityPositivelyDistinct(identityKey{}, infoB, candA) {
+		t.Fatal("identityPositivelyDistinct returned false for distinct handle-derived FileInfo values")
+	}
+	if identityPositivelyDistinct(identityKey{}, infoA, candA) {
+		t.Fatal("identityPositivelyDistinct returned true for identical FileInfo values")
+	}
+	if identitiesComparableInMemory(identityKey{}, nil, candA) {
+		t.Fatal("identitiesComparableInMemory returned true with nil caller FileInfo and zero scalar key")
+	}
+	if identitiesComparableInMemory(identityKey{}, infoB, &storeReservation{}) {
+		t.Fatal("identitiesComparableInMemory returned true with nil candidate FileInfo and zero scalar key")
+	}
+
+	storeReserveMu.Lock()
+	storeReservations[kA] = candA
+	storeReserveMu.Unlock()
+	defer releaseReservation(kA, candA)
+
+	var calls atomic.Int64
+	origLive := sameLiveFilesystemTargetFn
+	sameLiveFilesystemTargetFn = func(pathA, pathB string) (bool, error) {
+		calls.Add(1)
+		return false, fmt.Errorf("unexpected cross-store probe %q vs %q", pathA, pathB)
+	}
+	t.Cleanup(func() {
+		sameLiveFilesystemTargetFn = origLive
+	})
+
+	_, releaseB, _, err := reserveStore(kB, infoB, time.Second, storeB)
+	if err != nil {
+		t.Fatalf("reserveStore(storeB) with distinct FileInfo: %v", err)
+	}
+	defer releaseB()
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("cross-store probe called %d times, want 0", got)
+	}
+}
+
+// Regression (CodeRabbit 6523594301 Major 5068333657): when a caller
+// has no known identity and another reservation holds a wrapper whose
+// jetstream child symlinks to the caller's jetstream dir, probing the
+// wrapper directories alone falsely reports distinct stores. Compare
+// the JetStream targets and fail closed when their identity cannot be
+// verified, while still admitting positively distinct stores.
+func TestCallerNilIdentityWrapperJetstreamSymlinkFailsClosed(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	wrapper := filepath.Join(tmp, "wrapper")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wrapper, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(storeJS, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(storeJS, filepath.Join(wrapper, "jetstream")); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	kW, iW := storeReservationKey(wrapper)
+	_, releaseW, _, err := reserveStore(kW, iW, time.Second, wrapper)
+	if err != nil {
+		t.Fatalf("reserve wrapper: %v", err)
+	}
+	defer releaseW()
+
+	t.Run("ReadableSymlinkNilCallerInfo", func(t *testing.T) {
+		kS, _ := storeReservationKey(store)
+		if _, _, _, err := reserveStore(kS, nil, 150*time.Millisecond, store); !errors.Is(err, errStoreBusy) {
+			t.Fatalf("nil-identity reserve on shared JetStream symlink err = %v, want errStoreBusy", err)
+		}
+	})
+
+	t.Run("UnreadableJetstreamFailsClosed", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("chmod 0100 test is POSIX-only")
+		}
+		if err := os.Chmod(storeJS, 0o100); err != nil {
+			t.Fatalf("chmod 0100: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chmod(storeJS, 0o700)
+		})
+		if f, oerr := os.Open(storeJS); oerr == nil {
+			_ = f.Close()
+			t.Skip("filesystem/user ignores chmod 0100 (e.g. root)")
+		}
+		kS, iS := storeReservationKey(store)
+		if iS != nil {
+			t.Fatalf("expected nil info for unreadable jetstream dir, got %v", iS)
+		}
+		if _, _, _, err := reserveStore(kS, iS, 150*time.Millisecond, store); !errors.Is(err, errStoreBusy) {
+			t.Fatalf("unreadable jetstream reserve err = %v, want errStoreBusy", err)
+		}
+		if _, serr := os.Stat(sentinel); serr != nil {
+			t.Fatalf("sentinel missing or inaccessible: %v", serr)
+		}
+	})
+
+	t.Run("DistinctReadableStoreAdmitted", func(t *testing.T) {
+		other := filepath.Join(tmp, "other")
+		if err := os.MkdirAll(filepath.Join(other, "jetstream"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		kO, _ := storeReservationKey(other)
+		_, releaseO, _, err := reserveStore(kO, nil, time.Second, other)
+		if err != nil {
+			t.Fatalf("distinct nil-identity reserve err = %v, want nil", err)
+		}
+		releaseO()
+	})
+}

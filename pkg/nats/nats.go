@@ -481,8 +481,15 @@ var (
 	identityProbePathInflight = map[string]int{}
 	// identityProbeMaxPerPath caps outstanding leader probes involving
 	// any single path. Additional distinct probes touching a path at
-	// the cap fail with errIdentityProbeBusy before taking a global slot.
+	// the cap wait for capacity within their deadline and fail with
+	// errIdentityProbeBusy only if capacity remains full when the
+	// deadline expires.
 	identityProbeMaxPerPath = 4
+	// identityProbePathFreed is closed and replaced under
+	// identityProbeInflightMu whenever any leader probe drops its
+	// per-path holds, waking callers waiting for per-path capacity
+	// within their deadline.
+	identityProbePathFreed = make(chan struct{})
 
 	// Test seams for deterministic fault/stall injection. Always point to
 	// the real implementations in production.
@@ -611,6 +618,10 @@ func releaseIdentityProbePathsLocked(call *identityProbeCall) {
 			delete(identityProbePathInflight, path)
 		}
 	}
+	if len(call.paths) > 0 {
+		close(identityProbePathFreed)
+		identityProbePathFreed = make(chan struct{})
+	}
 }
 
 // runBoundedIdentityProbe executes fn in a goroutine bounded by deadline
@@ -654,39 +665,45 @@ func runBoundedIdentityProbeResult(key string, paths []string, deadline time.Tim
 	if wait <= 0 {
 		return false, identityProbeResult{}, errIdentityProbeTimeout
 	}
-	// Join an in-flight probe of the same target if one exists.
-	identityProbeInflightMu.Lock()
-	if call, ok := identityProbeInflight[key]; ok {
-		identityProbeInflightMu.Unlock()
-		if identityProbeJoinHook != nil {
-			identityProbeJoinHook()
-		}
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-		select {
-		case <-call.done:
-			return call.res.same, call.res, call.res.err
-		case <-timer.C:
-			return false, identityProbeResult{}, errIdentityProbeTimeout
-		}
-	}
-	probePaths := paths
-	if probePaths == nil {
-		probePaths = identityProbePaths(key)
-	}
-	call := &identityProbeCall{done: make(chan struct{}), paths: probePaths}
-	if !tryAcquireIdentityProbePathsLocked(call.paths) {
-		identityProbeInflightMu.Unlock()
-		call.res = identityProbeResult{err: errIdentityProbeBusy}
-		close(call.done)
-		return false, identityProbeResult{}, errIdentityProbeBusy
-	}
-	call.pathHeld = true
-	identityProbeInflight[key] = call
-	identityProbeInflightMu.Unlock()
-
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	// Join an in-flight probe of the same target if one exists, or wait
+	// within deadline for per-path capacity without spawning extra
+	// probe goroutines.
+	var call *identityProbeCall
+	for {
+		identityProbeInflightMu.Lock()
+		if existing, ok := identityProbeInflight[key]; ok {
+			identityProbeInflightMu.Unlock()
+			if identityProbeJoinHook != nil {
+				identityProbeJoinHook()
+			}
+			select {
+			case <-existing.done:
+				return existing.res.same, existing.res, existing.res.err
+			case <-timer.C:
+				return false, identityProbeResult{}, errIdentityProbeTimeout
+			}
+		}
+		probePaths := paths
+		if probePaths == nil {
+			probePaths = identityProbePaths(key)
+		}
+		if tryAcquireIdentityProbePathsLocked(probePaths) {
+			call = &identityProbeCall{done: make(chan struct{}), paths: probePaths, pathHeld: true}
+			identityProbeInflight[key] = call
+			identityProbeInflightMu.Unlock()
+			break
+		}
+		waitCh := identityProbePathFreed
+		identityProbeInflightMu.Unlock()
+		select {
+		case <-waitCh:
+		case <-timer.C:
+			return false, identityProbeResult{}, errIdentityProbeBusy
+		}
+	}
+
 	select {
 	case identityProbeSem <- struct{}{}:
 	case <-timer.C:
@@ -3286,16 +3303,31 @@ func identityProbeablePaths(a, b string) bool {
 // the candidate's store. FileInfo comparison is handle-derived on
 // both sides (see statDirForIdentity), hence in-memory.
 func identityPositivelyDistinct(want identityKey, info os.FileInfo, candidate *storeReservation) bool {
-	if want == (identityKey{}) || candidate == nil {
+	if candidate == nil {
 		return false
 	}
-	if candidate.identity != (identityKey{}) {
+	if want != (identityKey{}) && candidate.identity != (identityKey{}) {
 		return candidate.identity != want
 	}
 	if info != nil && candidate.info != nil {
 		return !os.SameFile(info, candidate.info)
 	}
 	return false
+}
+
+// identitiesComparableInMemory reports whether the caller and candidate
+// both carry comparable identities in memory (non-zero scalar keys on
+// both sides, or handle-derived FileInfo values on both sides that
+// os.SameFile compares without filesystem I/O, including on Windows
+// where identityOf returns zero).
+func identitiesComparableInMemory(want identityKey, info os.FileInfo, candidate *storeReservation) bool {
+	if candidate == nil {
+		return false
+	}
+	if want != (identityKey{}) && candidate.identity != (identityKey{}) {
+		return true
+	}
+	return info != nil && candidate.info != nil
 }
 
 func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir string) (*storeReservation, func(), string, error) {
@@ -3450,29 +3482,29 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// sharing the tail, letting their bounded probes consume an
 		// unrelated caller's deadline.
 		identityUnproven := map[*storeReservation]bool{}
+	scanInitial:
 		for _, candidate := range storeReservations {
 			if !tailsMatch(candidate.tail, tail) {
 				continue
 			}
-			wantKnown := want != (identityKey{})
-			candidateKnown := candidate.identity != (identityKey{}) || candidate.info != nil
 			switch {
-			case wantKnown && candidate.identity == want:
+			case want != (identityKey{}) && candidate.identity == want:
 				current, busy = candidate, true
-				break
+				break scanInitial
 			case info != nil && candidate.info != nil && os.SameFile(info, candidate.info):
 				current, busy = candidate, true
-				break
+				break scanInitial
 			case candidate.root == root && !identityPositivelyDistinct(want, info, candidate):
 				// Exact key without a positively different
 				// identity: blocks. A recreated directory
 				// (same key, new inode) is positively distinct
 				// and falls through to admission below.
 				current, busy = candidate, true
-				break
-			case !wantKnown || !candidateKnown:
+				break scanInitial
+			case !identitiesComparableInMemory(want, info, candidate):
 				// A settled same-tail owner whose identity cannot be
-				// compared in memory (either side identity-less) may
+				// compared in memory (neither non-zero scalar keys nor
+				// handle-derived FileInfo values on both sides) may
 				// still denote this store through a differently
 				// spelled path. Do not admit on spelling alone:
 				// fall through to the live-target probe below,
@@ -3481,14 +3513,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				// Synthetic (non-filesystem) keys keep the
 				// exact-key fallback: no live comparison is
 				// meaningful for them.
-				// The caller side matters too: a caller whose
-				// identity lookup failed (info nil, want zero)
-				// cannot be compared in memory against a
-				// known-identity candidate either, so admission
-				// must not rest on spelling alone (review
-				// 6523227813 Major 5068006428). Positively
-				// distinct pairs never reach here.
-				if (info == nil || !wantKnown || (candidate.identity == (identityKey{}) && candidate.info == nil)) && identityProbeablePaths(candidate.storeDir, storeDir) {
+				if identityProbeablePaths(candidate.storeDir, storeDir) {
 					identityUnproven[candidate] = true
 				}
 				continue
@@ -3512,14 +3537,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				info = freshRoot
 				want = identityOf(freshRoot)
 				current, busy = (*storeReservation)(nil), false
-				// Preserve the initial scan's identityUnproven
-				// verdict: the revalidation below recomputes
-				// identity from freshRoot, but a candidate the
-				// initial scan could not compare (e.g. identity-
-				// less stored info) remains unproven unless the
-				// revalidation positively matches it by identity
-				// or exact key. Resetting here would re-admit on
-				// spelling alone.
+				// Recompute identityUnproven from freshRoot: if info
+				// was initially nil and freshRoot now provides a
+				// handle-derived identity, positively distinct
+				// candidates no longer need a live probe, while any
+				// candidate still uncomparable is re-marked below.
+				clear(identityUnproven)
 				for _, candidate := range storeReservations {
 					if !tailsMatch(candidate.tail, tail) {
 						continue
@@ -3532,12 +3555,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 						current, busy = candidate, true
 						break
 					}
-					// Same caller-side rule as the initial scan:
-					// freshRoot may still carry no identity
-					// (statDirForIdentityGated failed), in which
-					// case a known-identity candidate is unproven
-					// too. info here is freshRoot (see above).
-					if (freshRoot == nil || want == (identityKey{}) || (candidate.identity == (identityKey{}) && candidate.info == nil)) && identityProbeablePaths(candidate.storeDir, storeDir) {
+					if !identitiesComparableInMemory(want, freshRoot, candidate) && identityProbeablePaths(candidate.storeDir, storeDir) {
 						// Same-tail owner without comparable identity:
 						// require the live-target probe below instead
 						// of admitting on spelling alone.
@@ -3613,35 +3631,61 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				probeDeadline = time.Now().Add(identityProbeTimeout)
 			}
 			var matched *storeReservation
+		probeLoop:
 			for _, item := range toProbe {
 				if !item.state.resetting && tailsMatch(item.state.tail, tail) {
 					// Settled candidate admitted to the probe only
 					// because its stored identity could not be
-					// compared in memory. Decide by live store
-					// identity: string equality would falsely match
-					// a recreated directory at the same path, and
-					// a missed alias would admit a second owner.
-					// Capture the candidate's live resolutions
-					// before probing: without them the top-of-loop
-					// revalidation discards the cached negative
-					// result every iteration and re-probes until
-					// the deadline. Capturing first is fail-safe:
-					// a retarget during the probe leaves the
-					// stored resolutions stale, so revalidation
-					// discards the entry and probes again.
+					// compared in memory. Compare the actual JetStream
+					// targets (and reservation roots), never just the
+					// wrapper directories: distinct wrappers can still
+					// symlink their JetStream children to the same
+					// store. Capture the candidate's live resolutions
+					// before probing so a retarget during the probe
+					// invalidates the cached negative result.
 					liveStoreDir, liveJSPath, lerr := liveAliasPathsBounded(item.state.storeDir, probeDeadline)
 					if lerr != nil {
 						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 					}
 					item.state.liveStoreDir = liveStoreDir
 					item.state.liveJSPath = liveJSPath
-					same, targetErr := sameLiveStoreTargetBounded(item.state.storeDir, storeDir, probeDeadline)
-					if targetErr != nil {
-						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+					type targetPathPair struct{ a, b string }
+					var pairs []targetPathPair
+					addPair := func(a, b string) {
+						if a == "" || b == "" {
+							return
+						}
+						for _, existing := range pairs {
+							if (existing.a == a && existing.b == b) || (existing.a == b && existing.b == a) {
+								return
+							}
+						}
+						pairs = append(pairs, targetPathPair{a: a, b: b})
 					}
-					if same {
-						matched = item.res
-						break
+					if tail == "." {
+						candJS := storeJetstreamPath(item.state.storeDir)
+						callJS := storeJetstreamPath(storeDir)
+						addPair(candJS, callJS)
+						if item.state.jetstreamPath != "" {
+							addPair(item.state.jetstreamPath, callJS)
+						}
+						if logicalJS != "" {
+							addPair(candJS, logicalJS)
+							if item.state.jetstreamPath != "" {
+								addPair(item.state.jetstreamPath, logicalJS)
+							}
+						}
+					}
+					addPair(item.state.root, root)
+					for _, pair := range pairs {
+						same, targetErr := sameLiveStoreTargetBounded(pair.a, pair.b, probeDeadline)
+						if targetErr != nil {
+							return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+						}
+						if same {
+							matched = item.res
+							break probeLoop
+						}
 					}
 					probedTargets[item.res] = item.state
 					continue
