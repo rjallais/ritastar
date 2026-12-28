@@ -6393,3 +6393,78 @@ func TestResettingBindMountLiveProbeRevalidatesResetRevision(t *testing.T) {
 	}
 	defer rel()
 }
+
+// TestTargetProbeResetRevSeparatesCoalescing is a regression for review
+// 6530242459 Major 5073785996: a follower that snapshots a newer resetRev
+// must not join a probe leader started during the previous revision.
+// Both target-probe variants must run their own execution when resetRev
+// differs, and must still coalesce when resetRev matches.
+func TestTargetProbeResetRevSeparatesCoalescing(t *testing.T) {
+	// Not parallel: swaps the process-wide sameReservationTargetFn seam.
+	root := t.TempDir()
+	candidate := func(rev uint64) *storeReservation {
+		return &storeReservation{tail: ".", resetting: true, resetRev: rev, root: root, storeDir: root, jetstreamPath: filepath.Join(root, "jetstream")}
+	}
+	callStore := filepath.Join(root, "caller")
+	callJS := filepath.Join(callStore, "jetstream")
+
+	runVariant := func(t *testing.T, live bool) {
+		t.Helper()
+		entered := make(chan uint64, 4)
+		release := make(chan struct{})
+		old := sameReservationTargetFn
+		sameReservationTargetFn = func(c *storeReservation, _, _ string) (bool, error) {
+			entered <- c.resetRev
+			<-release
+			return false, nil
+		}
+		var wg sync.WaitGroup
+		var releaseOnce sync.Once
+		t.Cleanup(func() {
+			releaseOnce.Do(func() { close(release) })
+			wg.Wait()
+			sameReservationTargetFn = old
+		})
+		probe := func(rev uint64) {
+			if live {
+				_, _, _, _ = sameReservationTargetBoundedLive(candidate(rev), callStore, callJS, time.Now().Add(5*time.Second))
+			} else {
+				_, _ = sameReservationTargetBounded(candidate(rev), callStore, callJS, time.Now().Add(5*time.Second))
+			}
+		}
+		// Leader at rev 1 blocks inside the probe.
+		wg.Add(1)
+		go func() { defer wg.Done(); probe(1) }()
+		select {
+		case rev := <-entered:
+			if rev != 1 {
+				t.Fatalf("leader rev = %d, want 1", rev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("rev-1 leader never entered probe")
+		}
+		// A rev-2 caller must start its own execution, not join rev 1.
+		wg.Add(1)
+		go func() { defer wg.Done(); probe(2) }()
+		select {
+		case rev := <-entered:
+			if rev != 2 {
+				t.Fatalf("second execution rev = %d, want 2 (resetRev must separate coalescing)", rev)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("rev-2 caller joined the rev-1 leader instead of probing separately")
+		}
+		// A second rev-2 caller must coalesce onto the rev-2 leader: it
+		// enters no new execution before release.
+		wg.Add(1)
+		go func() { defer wg.Done(); probe(2) }()
+		select {
+		case rev := <-entered:
+			t.Fatalf("same-rev caller started a new execution (rev=%d); want coalescing", rev)
+		case <-time.After(300 * time.Millisecond):
+		}
+		releaseOnce.Do(func() { close(release) })
+	}
+	t.Run("Bounded", func(t *testing.T) { runVariant(t, false) })
+	t.Run("BoundedLive", func(t *testing.T) { runVariant(t, true) })
+}

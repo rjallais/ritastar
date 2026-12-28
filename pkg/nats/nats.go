@@ -795,7 +795,7 @@ func sameLiveAliasBounded(pathA, pathB, tailA, tailB string, deadline time.Time)
 func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, error) {
 	fn := sameReservationTargetFn
 	key := identityProbeKey("target",
-		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10)}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
 	// Bound only the actual filesystem paths this comparison touches.
 	// The tail and reset flag stay in the coalescing key above but must
@@ -831,7 +831,7 @@ func sameReservationTargetBoundedLive(candidate *storeReservation, storeDir, cal
 	// Only this variant captures live paths, so it cannot share the
 	// single-flight result of a non-Live target probe.
 	key := identityProbeKey("target-live",
-		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS}, "\x00"),
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10)}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
 	paths := dedupeProbePaths([]string{
 		candidate.root,
@@ -1564,6 +1564,7 @@ func resolvePublicationAliasKeys(candidates []reservationSnapshot, publishKey, p
 			targetSame, targetErr := sameReservationTargetBounded(&storeReservation{
 				tail:          candidate.tail,
 				resetting:     candidate.resetting,
+				resetRev:      candidate.resetRev,
 				root:          candidate.root,
 				storeDir:      candidate.storeDir,
 				jetstreamPath: candidate.jetstreamPath,
@@ -4037,6 +4038,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				same, liveStoreDir, liveJSPath, targetErr := sameReservationTargetBoundedLive(&storeReservation{
 					tail:          item.state.tail,
 					resetting:     item.state.resetting,
+					resetRev:      item.state.resetRev,
 					root:          item.state.root,
 					storeDir:      item.state.storeDir,
 					jetstreamPath: item.state.jetstreamPath,
@@ -4640,6 +4642,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						same, targetErr := sameReservationTargetBounded(&storeReservation{
 							tail:          rc.state.tail,
 							resetting:     true,
+							resetRev:      rc.state.resetRev,
 							root:          rc.state.root,
 							storeDir:      rc.state.storeDir,
 							jetstreamPath: rc.state.jetstreamPath,
