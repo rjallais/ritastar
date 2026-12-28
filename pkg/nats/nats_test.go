@@ -7341,6 +7341,111 @@ func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
 	storeReserveMu.Unlock()
 }
 
+// Regression (Cubic 6535601243 P1): a proven-unrelated resetting
+// candidate that moves to a different reservation key during the
+// unrelatedness proof must fail revalidation and restart the
+// publication window, not be silently skipped. The rev-only
+// acceptance compares the proof snapshot (with the live revision
+// restored) against the live reservation and requires the key to
+// be unchanged; comparing the current snapshot against itself
+// would accept the move.
+func TestBeginPublicationWatchProvenCandidateKeyMoveFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	otherKey := otherJS + "\x00."
+	movedKey := otherJS + "\x00moved"
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRes, releaseOther, _, err := reserveStore(otherKey, otherInfo, time.Second, otherStore)
+	if err != nil {
+		t.Fatalf("reserve other: %v", err)
+	}
+	defer releaseOther()
+	storeReserveMu.Lock()
+	otherRes.resetting = true
+	otherRes.resetRev = 1
+	otherRes.wasReset = true
+	storeReserveMu.Unlock()
+	origTarget := sameReservationTargetFn
+	var moved atomic.Bool
+	var comparedRevs []uint64
+	var comparedMu sync.Mutex
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		same, targetErr := origTarget(candidate, storeDir, callLogicalJS)
+		if candidate.storeDir == otherStore && storeDir == pubStore {
+			comparedMu.Lock()
+			comparedRevs = append(comparedRevs, candidate.resetRev)
+			compareCount := len(comparedRevs)
+			comparedMu.Unlock()
+			if compareCount == 1 {
+				// First comparison (initial alias resolution):
+				// advance only the revision, as in the churn
+				// regression, so the proof snapshot is captured
+				// at revision 2.
+				storeReserveMu.Lock()
+				otherRes.resetRev++
+				storeReserveMu.Unlock()
+			} else if compareCount == 2 && moved.CompareAndSwap(false, true) {
+				// Second comparison (the unrelatedness proof
+				// against the current snapshot at revision 2):
+				// move the proven candidate to a different
+				// reservation key and advance its revision
+				// again. The revalidation must reject the key
+				// change and restart the window, where the
+				// candidate is resolved again under its new
+				// key at revision 3.
+				storeReserveMu.Lock()
+				delete(storeReservations, otherKey)
+				storeReservations[movedKey] = otherRes
+				otherRes.resetRev++
+				storeReserveMu.Unlock()
+			}
+		}
+		return same, targetErr
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origTarget })
+	deadline := time.Now().Add(5 * time.Second)
+	aliasKeys, _, _, _, _, _, _, werr := beginPublicationWatch(publishKey, pubStore, deadline)
+	if werr != nil {
+		t.Fatalf("beginPublicationWatch with key-moved proven candidate err = %v, want nil after restart", werr)
+	}
+	if len(aliasKeys) == 0 {
+		t.Fatal("beginPublicationWatch returned no alias keys")
+	}
+	if !moved.Load() {
+		t.Fatal("test never moved the proven candidate to a new key")
+	}
+	comparedMu.Lock()
+	gotComparedRevs := append([]uint64(nil), comparedRevs...)
+	comparedMu.Unlock()
+	// Comparisons: initial resolution (1), proof at the current
+	// snapshot (2), then after the restart a fresh resolution
+	// under the new key at the advanced revision (3). A key-blind
+	// revalidation would accept on the second comparison and stop
+	// there, never restarting.
+	if len(gotComparedRevs) != 3 || gotComparedRevs[0] != 1 || gotComparedRevs[1] != 2 || gotComparedRevs[2] != 3 {
+		t.Fatalf("candidate comparisons used reset revisions %v, want [1 2 3] (proof, rejected revalidation, resolution after restart)", gotComparedRevs)
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked(aliasKeys)
+	// Restore the original key so the deferred releaseOther, which
+	// releases under otherKey, finds and removes the reservation.
+	delete(storeReservations, movedKey)
+	storeReservations[otherKey] = otherRes
+	storeReserveMu.Unlock()
+}
+
 // Regression (CodeRabbit 6534150863 Major 5076934511): every logical
 // JetStream path walk on the publication path must be bounded. A
 // stalled walk inside beginPublicationWatch must fail busy promptly

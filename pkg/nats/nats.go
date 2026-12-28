@@ -1834,8 +1834,8 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			// accepted against its current snapshot; requiring the
 			// exact proof snapshot would let continuous unrelated
 			// resets exhaust all four attempts. Any other field
-			// change (paths, tail, identity, reset completion)
-			// still fails closed to the restart below.
+			// change (paths, tail, identity, key, or reset
+			// completion) still fails closed to the restart below.
 			storeReserveMu.Lock()
 			revalidated := storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS)
 			if revalidated {
@@ -1859,12 +1859,19 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 						continue
 					}
 					// Accept a rev-only advance of a proven
-					// candidate: its current snapshot with the
-					// live revision restored must match the live
-					// reservation on every other field.
-					advanced := current
-					advanced.resetRev = current.res.resetRev
-					if !publicationCandidateSnapshotMatches(advanced, current.res) {
+					// candidate: its proof snapshot with the live
+					// revision restored must match the live
+					// reservation on every other field, and the
+					// reservation key must be unchanged. Building
+					// the comparison from the current snapshot
+					// instead would compare the live reservation
+					// against itself and miss a candidate that
+					// moved keys (or changed paths) during the
+					// proof; the key check rejects it instead of
+					// silently skipping it in the check below.
+					advanced := snap
+					advanced.resetRev = current.resetRev
+					if current.key != snap.key || !publicationCandidateSnapshotMatches(advanced, current.res) {
 						revalidated = false
 						break
 					}
