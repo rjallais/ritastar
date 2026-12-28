@@ -1834,7 +1834,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 				for _, snap := range changedResetting {
 					provenRevs[snap.res] = snap.resetRev
 				}
-				for _, snap := range changedResettingSnapshotsLocked(candidates) {
+				for _, snap := range currentChangedResettingSnapshotsLocked(candidates) {
 					if rev, ok := provenRevs[snap.res]; !ok || rev != snap.resetRev {
 						revalidated = false
 						break
@@ -3826,7 +3826,7 @@ func flipCase(s string) string {
 // collision in reserveStore or post-creation publication. Concurrent starts on
 // the same store or its symlink aliases remain blocked via resetting +
 // sameStoreDir.
-func clearResetIdentity(key string, res *storeReservation) {
+func clearResetIdentity(key string, res *storeReservation) error {
 	// Resolve the logical JetStream path before taking the process-wide
 	// mutex: resolution performs filesystem operations (Lstat/Readlink/
 	// EvalSymlinks) that can stall and would block unrelated reservations
@@ -3835,19 +3835,48 @@ func clearResetIdentity(key string, res *storeReservation) {
 	// goroutine writes its storeDir, so this unlocked read is safe here.
 	var jsPath string
 	if res != nil {
-		jsPath = logicalJetstreamPath(res.storeDir)
+		var err error
+		jsPath, err = logicalJetstreamPathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
+		if err != nil {
+			return fmt.Errorf("resolve logical JetStream path before reset: %w", err)
+		}
+		if jsPath == "" {
+			return fmt.Errorf("resolve logical JetStream path before reset: empty path for %q", res.storeDir)
+		}
 	}
 	storeReserveMu.Lock()
 	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
-		if jsPath != "" {
-			existing.jetstreamPath = jsPath
-		}
+		existing.jetstreamPath = jsPath
 		existing.resetRev++
 		existing.wasReset = true
 		existing.info = nil
 		existing.identity = identityKey{}
 	}
 	storeReserveMu.Unlock()
+	return nil
+}
+
+// refreshResolvedReservationIdentity updates the reservation when Start's
+// resolved store spelling maps to the same key. Resolve the logical child
+// outside storeReserveMu and keep the walk within this startup phase's
+// deadline, so a stalled symlink lookup cannot strand the reservation.
+func refreshResolvedReservationIdentity(key string, res *storeReservation, info os.FileInfo, resolvedDir string, deadline time.Time) error {
+	resolvedJS, err := logicalJetstreamPathBounded(resolvedDir, probeDeadlineFor(deadline))
+	if err != nil {
+		return fmt.Errorf("resolve logical JetStream path for %q: %w", resolvedDir, err)
+	}
+	if resolvedJS == "" {
+		return fmt.Errorf("resolve logical JetStream path for %q: empty path", resolvedDir)
+	}
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[key]; ok && existing == res {
+		existing.info = info
+		existing.identity = identityOf(info)
+		existing.storeDir = resolvedDir
+		existing.jetstreamPath = resolvedJS
+	}
+	storeReserveMu.Unlock()
+	return nil
 }
 
 // bumpResetRev advances a resetting reservation's resetRev under
@@ -4706,7 +4735,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			// RemoveAll error path) so identity probes resume as soon
 			// as the replacement directory exists.
 			defer gateRelease()
-			clearResetIdentity(reservationKey, reservation)
+			if err := clearResetIdentity(reservationKey, reservation); err != nil {
+				return nil, fmt.Errorf("%w: %w: %s", errStoreBusy, err, storeDir)
+			}
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
@@ -4844,18 +4875,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				}
 			} else {
 				// Same key but the symlink target changed: refresh the
-				// backing identity to the resolved inode.
-				// Resolve the logical JetStream path before taking the
-				// mutex so its symlink walk cannot stall unrelated stores.
-				resolvedJS := logicalJetstreamPath(resolvedDir)
-				storeReserveMu.Lock()
-				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-					existing.info = info
-					existing.identity = identityOf(info)
-					existing.storeDir = resolvedDir
-					existing.jetstreamPath = resolvedJS
+				// backing identity to the resolved inode. The logical path
+				// walk is bounded and must succeed before the reservation is
+				// refreshed.
+				if err := refreshResolvedReservationIdentity(reservationKey, reservation, info, resolvedDir, freshDeadline()); err != nil {
+					return nil, fmt.Errorf("%w: %w: %s", errStoreBusy, err, resolvedDir)
 				}
-				storeReserveMu.Unlock()
 			}
 		}
 		storeDir = resolvedDir

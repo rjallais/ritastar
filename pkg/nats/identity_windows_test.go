@@ -69,6 +69,32 @@ func TestExtendedLengthPath(t *testing.T) {
 	}
 }
 
+// TestUTF16PtrFromStringExtendedPreservesUnpairedSurrogate verifies that a
+// Windows name represented in Go as WTF-8 reaches CreateFile as the original
+// unpaired UTF-16 code unit, rather than U+FFFD.
+func TestUTF16PtrFromStringExtendedPreservesUnpairedSurrogate(t *testing.T) {
+	// ED A0 80 is the WTF-8 encoding of the unpaired high surrogate U+D800.
+	path := "C:\\\xed\xa0\x80.txt"
+	p, err := utf16PtrFromStringExtended(path)
+	if err != nil {
+		t.Fatalf("utf16PtrFromStringExtended(WTF-8 path): %v", err)
+	}
+
+	var got []uint16
+	for ptr := p; *ptr != 0; ptr = (*uint16)(unsafe.Add(unsafe.Pointer(ptr), 2)) {
+		got = append(got, *ptr)
+	}
+	want := []uint16{'C', ':', '\\', 0xd800, '.', 't', 'x', 't'}
+	if len(got) != len(want) {
+		t.Fatalf("UTF-16 path has %d code units, want %d: % x", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("UTF-16 path code unit %d = %#04x, want %#04x (full path: % x)", i, got[i], want[i], got)
+		}
+	}
+}
+
 // Exercise the native identity open with a real long path
 // (CodeRabbit 6532178308 Minor 5075333510): the extended-length
 // conversion must reach CreateFile, not just the string helper.

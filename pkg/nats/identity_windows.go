@@ -5,9 +5,7 @@ package nats
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
-	"unicode/utf16"
 )
 
 // extendedLengthPath returns the extended-length (\\?\) form of path
@@ -67,14 +65,10 @@ func isPathSeparatorByte(b byte) bool {
 // utf16PtrFromStringExtended converts path to a NUL-terminated UTF-16
 // pointer using its extended-length form, so paths of 260 characters
 // or more open even when Windows long-path support is disabled.
-// strings.ContainsRune mirrors syscall.UTF16PtrFromString's NUL check.
+// The syscall conversion preserves unpaired UTF-16 surrogates encoded in
+// Go strings as WTF-8.
 func utf16PtrFromStringExtended(path string) (*uint16, error) {
-	if strings.ContainsRune(path, '\x00') {
-		return nil, syscall.Errno(87) // ERROR_INVALID_PARAMETER, as in syscall.UTF16FromString
-	}
-	u := utf16.Encode([]rune(extendedLengthPath(path)))
-	u = append(u, 0)
-	return &u[0], nil
+	return syscall.UTF16PtrFromString(extendedLengthPath(path))
 }
 
 // openDirForIdentityWindows opens path as a directory handle that shares

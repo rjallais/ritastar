@@ -7287,18 +7287,25 @@ func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
 	otherRes.resetRev = 1
 	otherRes.wasReset = true
 	storeReserveMu.Unlock()
-	origStat := statDirForIdentityFn
+	origTarget := sameReservationTargetFn
 	var advanced atomic.Bool
-	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
-		info, serr := statDirForIdentityGated(p)
-		if p == filepath.Join(pubStore, "jetstream") && advanced.CompareAndSwap(false, true) {
-			storeReserveMu.Lock()
-			otherRes.resetRev = 7
-			storeReserveMu.Unlock()
+	var comparedRevs []uint64
+	var comparedMu sync.Mutex
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		same, targetErr := origTarget(candidate, storeDir, callLogicalJS)
+		if candidate.storeDir == otherStore && storeDir == pubStore {
+			comparedMu.Lock()
+			comparedRevs = append(comparedRevs, candidate.resetRev)
+			comparedMu.Unlock()
+			if advanced.CompareAndSwap(false, true) {
+				storeReserveMu.Lock()
+				otherRes.resetRev = 7
+				storeReserveMu.Unlock()
+			}
 		}
-		return info, serr
+		return same, targetErr
 	}
-	t.Cleanup(func() { statDirForIdentityFn = origStat })
+	t.Cleanup(func() { sameReservationTargetFn = origTarget })
 	deadline := time.Now().Add(5 * time.Second)
 	aliasKeys, _, _, _, _, _, _, werr := beginPublicationWatch(publishKey, pubStore, deadline)
 	if werr != nil {
@@ -7306,6 +7313,12 @@ func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
 	}
 	if len(aliasKeys) == 0 {
 		t.Fatal("beginPublicationWatch returned no alias keys")
+	}
+	comparedMu.Lock()
+	gotComparedRevs := append([]uint64(nil), comparedRevs...)
+	comparedMu.Unlock()
+	if len(gotComparedRevs) != 2 || gotComparedRevs[0] != 1 || gotComparedRevs[1] != 7 {
+		t.Fatalf("candidate comparisons used reset revisions %v, want initial snapshot 1 then current proof snapshot 7 (with no retry)", gotComparedRevs)
 	}
 	storeReserveMu.Lock()
 	unwatchPublicationAliasesLocked(aliasKeys)
