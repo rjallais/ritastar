@@ -7297,11 +7297,19 @@ func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
 			comparedMu.Lock()
 			comparedRevs = append(comparedRevs, candidate.resetRev)
 			comparedMu.Unlock()
-			if advanced.CompareAndSwap(false, true) {
-				storeReserveMu.Lock()
-				otherRes.resetRev = 7
-				storeReserveMu.Unlock()
-			}
+			// Advance the unrelated candidate's resetRev during
+			// EVERY comparison, including the proof comparison
+			// itself: each new attempt's proof snapshot is stale
+			// by the time revalidation runs, so beginPublicationWatch
+			// must accept the proven candidate against its current
+			// snapshot instead of exhausting its four attempts.
+			// Advancing only on the first comparison (the initial
+			// alias resolution, before any candidate snapshot is
+			// captured) would never exercise that path.
+			storeReserveMu.Lock()
+			otherRes.resetRev++
+			storeReserveMu.Unlock()
+			advanced.Store(true)
 		}
 		return same, targetErr
 	}
@@ -7317,8 +7325,16 @@ func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
 	comparedMu.Lock()
 	gotComparedRevs := append([]uint64(nil), comparedRevs...)
 	comparedMu.Unlock()
-	if len(gotComparedRevs) != 2 || gotComparedRevs[0] != 1 || gotComparedRevs[1] != 7 {
-		t.Fatalf("candidate comparisons used reset revisions %v, want initial snapshot 1 then current proof snapshot 7 (with no retry)", gotComparedRevs)
+	if !advanced.Load() {
+		t.Fatal("test never advanced the unrelated candidate's resetRev")
+	}
+	// Exactly two comparisons: the initial alias resolution at the
+	// snapshot revision (1), then the unrelatedness proof against the
+	// current snapshot (2) — with no retry restart. A third comparison
+	// would mean the proof-snapshot revalidation rejected the
+	// rev-advanced candidate and restarted the publication window.
+	if len(gotComparedRevs) != 2 || gotComparedRevs[0] != 1 || gotComparedRevs[1] != 2 {
+		t.Fatalf("candidate comparisons used reset revisions %v, want initial snapshot 1 then current proof snapshot 2 (with no retry)", gotComparedRevs)
 	}
 	storeReserveMu.Lock()
 	unwatchPublicationAliasesLocked(aliasKeys)

@@ -1823,10 +1823,19 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			// The changed resetting candidates are proven to denote
 			// different stores, so their reset churn must not exhaust
 			// this publisher's retries. Revalidate under the lock that
-			// the publish key and alias capture are unchanged, every
-			// proven candidate still matches its proof snapshot, and
-			// no new changed resetting candidate appeared during the
-			// proof; any doubt falls through to the restart below.
+			// the publish key and alias capture are unchanged and no
+			// new changed resetting candidate appeared during the
+			// proof. A proven candidate whose resetRev merely advanced
+			// during the proof still denotes the different store the
+			// proof established (resettingCandidatesProvenUnrelated
+			// rejects the publish key and any candidate recorded
+			// against publishJS outright, and its live comparison
+			// ran against the candidate's logical path), so it is
+			// accepted against its current snapshot; requiring the
+			// exact proof snapshot would let continuous unrelated
+			// resets exhaust all four attempts. Any other field
+			// change (paths, tail, identity, reset completion)
+			// still fails closed to the restart below.
 			storeReserveMu.Lock()
 			revalidated := storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS)
 			if revalidated {
@@ -1834,17 +1843,57 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 				for _, snap := range changedResetting {
 					provenRevs[snap.res] = snap.resetRev
 				}
-				for _, snap := range currentChangedResettingSnapshotsLocked(candidates) {
-					if rev, ok := provenRevs[snap.res]; !ok || rev != snap.resetRev {
+				nowChanged := currentChangedResettingSnapshotsLocked(candidates)
+				nowByRes := make(map[*storeReservation]reservationSnapshot, len(nowChanged))
+				for _, snap := range nowChanged {
+					nowByRes[snap.res] = snap
+				}
+				for _, snap := range changedResetting {
+					current, ok := nowByRes[snap.res]
+					if !ok {
+						// The candidate left the changed set: it
+						// released, or reset back to the snapshot
+						// revision. The exact-match check below
+						// decides; a released candidate no longer
+						// reserves any store and is tolerated there.
+						continue
+					}
+					// Accept a rev-only advance of a proven
+					// candidate: its current snapshot with the
+					// live revision restored must match the live
+					// reservation on every other field.
+					advanced := current
+					advanced.resetRev = current.res.resetRev
+					if !publicationCandidateSnapshotMatches(advanced, current.res) {
 						revalidated = false
 						break
+					}
+					provenRevs[snap.res] = current.resetRev
+				}
+				if revalidated {
+					for _, snap := range nowChanged {
+						if _, ok := provenRevs[snap.res]; !ok {
+							revalidated = false
+							break
+						}
 					}
 				}
 			}
 			if revalidated {
 				for _, snap := range changedResetting {
 					current, ok := storeReservations[snap.key]
-					if !ok || !publicationCandidateSnapshotMatches(snap, current) {
+					if !ok {
+						continue
+					}
+					// Compare against the proof snapshot, or
+					// against its rev-advanced current form for
+					// a candidate accepted above.
+					if publicationCandidateSnapshotMatches(snap, current) {
+						continue
+					}
+					advanced := snap
+					advanced.resetRev = current.resetRev
+					if !publicationCandidateSnapshotMatches(advanced, current) {
 						revalidated = false
 						break
 					}
