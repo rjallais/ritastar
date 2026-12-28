@@ -517,11 +517,12 @@ var (
 
 	// Test seams for deterministic fault/stall injection. Always point to
 	// the real implementations in production.
-	sameLiveFilesystemTargetFn = sameLiveFilesystemTargetE
-	sameReservationTargetFn    = sameReservationTargetE
-	statDirForIdentityFn       = statDirForIdentityGated
-	logicalJetstreamPathFn     = logicalJetstreamPath
-	sameAbsentResetStatFn      = os.Stat
+	sameLiveFilesystemTargetFn       = sameLiveFilesystemTargetE
+	sameLiveFilesystemTargetStatusFn = sameLiveFilesystemTargetStatusE
+	sameReservationTargetFn          = sameReservationTargetE
+	statDirForIdentityFn             = statDirForIdentityGated
+	logicalJetstreamPathFn           = logicalJetstreamPath
+	sameAbsentResetStatFn            = os.Stat
 )
 
 // probeDeadlineFor returns the deadline bounding one identity probe phase:
@@ -1470,12 +1471,20 @@ func wasResetCandidatesProvenUnrelated(snaps []reservationSnapshot, publishKey, 
 			// classifying it. No live comparison is meaningful.
 			continue
 		}
-		fn := sameLiveFilesystemTargetFn
+		fn := sameLiveFilesystemTargetStatusFn
 		key := identityProbeKey("publication-unrelated", snap.jetstreamPath, publishJS)
 		paths := dedupeProbePaths([]string{snap.jetstreamPath, publishJS})
 		same, perr := runBoundedIdentityProbePaths(key, paths, probeDeadline, func() (bool, error) {
 			// Both targets must currently exist as directories: a
-			// missing or inaccessible path proves nothing.
+			// missing or inaccessible path proves nothing. The
+			// preliminary stats alone cannot establish that: a
+			// target can disappear between them and the
+			// comparison, where the status variant reports
+			// bothExisted=false instead of a plain (false, nil)
+			// "different" that would be misread as proof of
+			// independence. Require bothExisted from the
+			// comparison itself (review 6536003015 Minor
+			// 5078450339).
 			for _, path := range paths {
 				info, statErr := statDirForIdentityGated(path)
 				if statErr != nil {
@@ -1485,7 +1494,14 @@ func wasResetCandidatesProvenUnrelated(snaps []reservationSnapshot, publishKey, 
 					return false, os.ErrInvalid
 				}
 			}
-			return fn(snap.jetstreamPath, publishJS)
+			cmpSame, bothExisted, cmpErr := fn(snap.jetstreamPath, publishJS)
+			if cmpErr != nil {
+				return false, cmpErr
+			}
+			if !bothExisted {
+				return false, os.ErrNotExist
+			}
+			return cmpSame, nil
 		})
 		if perr != nil || same {
 			return false

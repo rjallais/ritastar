@@ -4825,26 +4825,93 @@ func TestWasResetCandidatesProvenUnrelatedFilter(t *testing.T) {
 	}
 	// Inconclusive resolution fails closed: a probe error is not proof of
 	// independence. Pass nil publishInfo so resolution must run the live
-	// probe (the in-memory distinctness fast path needs publishInfo), and
-	// use a candidate whose live path is missing: for two fully-existing
-	// distinct directories the pair is conclusively implausible and a
-	// probe error is correctly non-blocking there, but a missing target
-	// keeps the comparison inconclusive so the injected failure must
-	// fail closed.
+	// probe (the in-memory distinctness fast path needs publishInfo) and
+	// stub both live-comparison seams to fail: the proof's status
+	// comparison error must reject the candidate even though both
+	// directories exist.
 	origLive := sameLiveFilesystemTargetFn
+	origStatus := sameLiveFilesystemTargetStatusFn
 	var calls atomic.Int32
 	sameLiveFilesystemTargetFn = func(a, b string) (bool, error) {
 		calls.Add(1)
 		return false, fmt.Errorf("injected identity failure")
 	}
-	t.Cleanup(func() { sameLiveFilesystemTargetFn = origLive })
-	missingStore := filepath.Join(tmp, "missing")
-	missingJS := filepath.Join(missingStore, "jetstream")
-	if wasResetCandidatesProvenUnrelated([]reservationSnapshot{mkSnap(missingStore, missingJS, nil, true)}, publishKey, ".", pubStore, pubJS, nil, deadline) {
+	sameLiveFilesystemTargetStatusFn = func(a, b string) (bool, bool, error) {
+		calls.Add(1)
+		return false, false, fmt.Errorf("injected identity failure")
+	}
+	t.Cleanup(func() {
+		sameLiveFilesystemTargetFn = origLive
+		sameLiveFilesystemTargetStatusFn = origStatus
+	})
+	if wasResetCandidatesProvenUnrelated([]reservationSnapshot{mkSnap(otherStore, otherJS, otherInfo, true)}, publishKey, ".", pubStore, pubJS, nil, deadline) {
 		t.Fatal("candidate with failing identity probe proven unrelated (must fail closed)")
 	}
 	if calls.Load() == 0 {
 		t.Fatal("injected identity failure was not exercised")
+	}
+}
+
+// Regression (CodeRabbit 6536003015 Minor 5078450339): the
+// independence proof must require both directories to exist in the
+// comparison itself. If a target disappears after the preliminary
+// stats, the status comparison reports bothExisted=false; treating
+// that as "different" would prove independence from disappearance
+// alone. The stubbed status seam simulates the disappearance: the
+// preliminary stats still succeed on the real directories, but the
+// comparison reports the target gone.
+func TestWasResetCandidatesProvenUnrelatedRequiresBothExisted(t *testing.T) {
+	// Not parallel: mutates process-wide probe seam.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	pubInfo, err := statDirForIdentity(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := reservationSnapshot{
+		key:           otherJS + "\x00.",
+		tail:          ".",
+		wasReset:      true,
+		identity:      identityOf(otherInfo),
+		root:          otherJS,
+		storeDir:      otherStore,
+		jetstreamPath: otherJS,
+		hasInfo:       true,
+		info:          otherInfo,
+	}
+	deadline := time.Now().Add(identityProbeTimeout)
+	// Control: with the real comparison the distinct candidate is
+	// proven unrelated.
+	if !wasResetCandidatesProvenUnrelated([]reservationSnapshot{snap}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("distinct wasReset candidate not proven unrelated (control)")
+	}
+	origStatus := sameLiveFilesystemTargetStatusFn
+	var calls atomic.Int32
+	sameLiveFilesystemTargetStatusFn = func(a, b string) (bool, bool, error) {
+		calls.Add(1)
+		// Simulate a target disappearing after the preliminary
+		// stats: not the same, but also not both-existing.
+		return false, false, nil
+	}
+	t.Cleanup(func() { sameLiveFilesystemTargetStatusFn = origStatus })
+	if wasResetCandidatesProvenUnrelated([]reservationSnapshot{snap}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("candidate proven unrelated although the comparison reported a missing target (must fail closed)")
+	}
+	if calls.Load() == 0 {
+		t.Fatal("status comparison was not exercised")
 	}
 }
 
