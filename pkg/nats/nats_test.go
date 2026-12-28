@@ -7739,15 +7739,61 @@ func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishKey := storeJS + "\x00."
-	// Global counter: a bump for a different target string still
-	// invalidates via the global rev, exactly as admission does.
+	// Global counter (review 6537590947 Major 5079781142, Cubic
+	// 6537013491 P2): a bump scoped to a different live directory is
+	// proven unrelated, so the scoped check and the global proof both
+	// pass; a bump scoped to publishJS itself fails both; an untied
+	// bump fails the proof conservatively; and a bump scoped to a
+	// symlink alias of the same live directory fails the proof via
+	// the live identity comparison.
+	otherJS := filepath.Join(tmp, "other", "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasRoot := filepath.Join(tmp, "alias-store")
+	if err := os.MkdirAll(aliasRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasJS := filepath.Join(aliasRoot, "jetstream")
+	if err := os.Symlink(storeJS, aliasJS); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	proofDeadline := time.Now().Add(5 * time.Second)
 	storeReserveMu.Lock()
 	capture := captureAliasMutationLocked(storeJS)
-	bumpAliasMutationRevForTargetLocked(storeJS + "-other")
-	unchanged := publicationAliasRevUnchangedLocked(capture, storeJS)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	otherUnchanged := publicationAliasRevUnchangedLocked(capture, storeJS)
 	storeReserveMu.Unlock()
-	if unchanged {
-		t.Fatal("publication alias rev still unchanged after global counter advanced via other target")
+	if !otherUnchanged {
+		t.Fatal("publication alias rev changed after bump scoped to a different target")
+	}
+	if !publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+		t.Fatal("global advance from a different live directory not proven unrelated")
+	}
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(storeJS)
+	sameUnchanged := publicationAliasRevUnchangedLocked(capture, storeJS)
+	storeReserveMu.Unlock()
+	if sameUnchanged {
+		t.Fatal("publication alias rev still unchanged after bump scoped to publishJS itself")
+	}
+	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+		t.Fatal("global advance scoped to publishJS itself proven unrelated")
+	}
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked("")
+	storeReserveMu.Unlock()
+	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+		t.Fatal("untied bump proven unrelated; proof must fail closed")
+	}
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(aliasJS)
+	storeReserveMu.Unlock()
+	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+		t.Fatal("global advance from a symlink alias of the same live directory proven unrelated")
 	}
 	// Scoped stat: a stalled unscoped leader must not be joined.
 	origStat := statDirForIdentityFn
@@ -7893,47 +7939,38 @@ func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	_ = pubInfo
 	_ = deadline
-	// The rescan predicate: absent seen state must not match.
+	// The production rescan gate itself: a finished-reset candidate
+	// absent from seenCandidates must fail closed.
 	storeReserveMu.Lock()
-	seenState, ok := seen[otherRes]
-	matches := ok && publicationSeenStateMatches(seenState, otherKey, otherRes)
-	probedState, probed := probedReset[otherRes]
-	// The live candidate state after the flip: resetting=false,
-	// wasReset=true. This is the state the resetting-proof rescan
-	// sees, and it must not equal the probed resetting snapshot.
-	curState := targetProbeState{
-		tail: otherRes.tail, resetting: otherRes.resetting, resetRev: otherRes.resetRev,
-		root: otherRes.root, storeDir: otherRes.storeDir,
-		jetstreamPath: otherRes.jetstreamPath, hasInfo: otherRes.info != nil,
-		callLogicalJS: pubJS,
+	rescanPasses := publicationResettingRescanPassesLocked(otherRes, otherKey, probedReset, seen, pubJS)
+	// A candidate still resetting and matching its probed snapshot passes.
+	otherRes.resetting = true
+	resettingPasses := publicationResettingRescanPassesLocked(otherRes, otherKey, probedReset, seen, pubJS)
+	otherRes.resetting = false
+	// With the seen state recorded, the finished-reset candidate passes.
+	seen[otherRes] = publicationSeenState{
+		key: otherKey, tail: otherRes.tail, resetting: false, wasReset: true,
+		identity: otherRes.identity, root: otherRes.root, storeDir: otherRes.storeDir,
+		jetstreamPath: otherRes.jetstreamPath, hasInfo: otherRes.info != nil, info: otherRes.info,
 	}
-	// Exercise the rescan predicate itself: a non-resetting wasReset
-	// candidate absent from seenCandidates must fail closed, exactly
-	// as the new branch in the resetting-proof rescan requires.
-	rescanPasses := false
-	if otherRes.wasReset {
-		if s, seenOK := seen[otherRes]; seenOK && publicationSeenStateMatches(s, otherKey, otherRes) {
-			rescanPasses = true
-		}
-	} else if _, wasProbed := probedReset[otherRes]; !wasProbed {
-		rescanPasses = true
-	}
+	seenPasses := publicationResettingRescanPassesLocked(otherRes, otherKey, probedReset, seen, pubJS)
+	// A candidate probed resetting that left that state as neither
+	// resetting nor wasReset fails closed.
+	otherRes.wasReset = false
+	probedLeftPasses := publicationResettingRescanPassesLocked(otherRes, otherKey, probedReset, seen, pubJS)
+	otherRes.wasReset = true
 	storeReserveMu.Unlock()
-	if matches {
-		t.Fatal("finished-reset candidate absent from seenCandidates matched seen state")
-	}
 	if rescanPasses {
-		t.Fatal("resetting-proof rescan predicate passed for wasReset candidate absent from seenCandidates")
+		t.Fatal("production rescan gate passed for wasReset candidate absent from seenCandidates")
 	}
-	// probedReset holds the resetting snapshot; the live candidate
-	// no longer matches it (resetting flipped), which is exactly why
-	// the resetting branch alone cannot clear this candidate and the
-	// wasReset seen-state branch is required.
-	if !probed {
-		t.Fatal("setup: candidate missing from probedReset")
+	if !resettingPasses {
+		t.Fatal("production rescan gate rejected a resetting candidate matching its probed snapshot")
 	}
-	if probedState == curState {
-		t.Fatal("resetting snapshot unexpectedly matches finished candidate")
+	if !seenPasses {
+		t.Fatal("production rescan gate rejected a finished-reset candidate matching its seen state")
+	}
+	if probedLeftPasses {
+		t.Fatal("production rescan gate passed for a probed-reset candidate that left resetting state")
 	}
 	if !resettingCandidatesProvenUnrelated([]reservationSnapshot{{
 		res: otherRes, key: otherKey, tail: ".", resetting: true, resetRev: 1,
@@ -7941,5 +7978,43 @@ func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
 		root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
 	}}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
 		t.Fatal("unrelated finished candidate not proven unrelated by snapshot helper")
+	}
+}
+
+// Regression (Cubic 6537013491 P1): a failed reserveStore re-stat just
+// before locking must fail closed (busy) instead of falling through
+// with the stale freshRoot identity, which could admit over a live
+// replacement directory created inside the failure window.
+func TestReserveStoreReStatFailureFailsClosed(t *testing.T) {
+	// Not parallel: swaps process-wide stat hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	jsDir := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	root, _, _ := strings.Cut(key, "\x00")
+	origStat := statDirForIdentityFn
+	var rootCalls atomic.Int64
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p == root && rootCalls.Add(1) == 2 {
+			return nil, errIdentityProbeBusy
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() { statDirForIdentityFn = origStat })
+	res, release, _, err := reserveStore(key, info, time.Second, store)
+	if release != nil {
+		release()
+	}
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore with failed re-stat err = %v (res=%v), want errStoreBusy", err, res != nil)
+	}
+	if got := rootCalls.Load(); got < 2 {
+		t.Fatalf("root stat calls = %d, want at least 2 (fresh stat + re-stat)", got)
 	}
 }
