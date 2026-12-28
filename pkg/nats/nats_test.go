@@ -7438,7 +7438,31 @@ func TestBeginPublicationWatchProvenCandidateKeyMoveFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reserve other: %v", err)
 	}
-	defer releaseOther()
+	// Register cleanup immediately (Cubic 6535762327 P2): every
+	// failure path after the simulated key move must restore
+	// otherKey and release, so global reservation/watcher state
+	// cannot leak into later tests. aliasKeys is populated by
+	// beginPublicationWatch below.
+	var aliasKeys []string
+	var cleanupOnce sync.Once
+	doCleanup := func() {
+		cleanupOnce.Do(func() {
+			storeReserveMu.Lock()
+			if len(aliasKeys) > 0 {
+				unwatchPublicationAliasesLocked(aliasKeys)
+			}
+			// Restore the original key so releaseOther, which
+			// releases under otherKey, finds and removes the
+			// reservation even when the entry moved to movedKey.
+			if storeReservations[movedKey] == otherRes {
+				delete(storeReservations, movedKey)
+				storeReservations[otherKey] = otherRes
+			}
+			storeReserveMu.Unlock()
+			releaseOther()
+		})
+	}
+	t.Cleanup(doCleanup)
 	storeReserveMu.Lock()
 	otherRes.resetting = true
 	otherRes.resetRev = 1
@@ -7483,7 +7507,8 @@ func TestBeginPublicationWatchProvenCandidateKeyMoveFailsClosed(t *testing.T) {
 	}
 	t.Cleanup(func() { sameReservationTargetFn = origTarget })
 	deadline := time.Now().Add(5 * time.Second)
-	aliasKeys, _, _, _, _, _, _, werr := beginPublicationWatch(publishKey, pubStore, deadline)
+	var werr error
+	aliasKeys, _, _, _, _, _, _, werr = beginPublicationWatch(publishKey, pubStore, deadline)
 	if werr != nil {
 		t.Fatalf("beginPublicationWatch with key-moved proven candidate err = %v, want nil after restart", werr)
 	}
@@ -7504,13 +7529,9 @@ func TestBeginPublicationWatchProvenCandidateKeyMoveFailsClosed(t *testing.T) {
 	if len(gotComparedRevs) != 3 || gotComparedRevs[0] != 1 || gotComparedRevs[1] != 2 || gotComparedRevs[2] != 3 {
 		t.Fatalf("candidate comparisons used reset revisions %v, want [1 2 3] (proof, rejected revalidation, resolution after restart)", gotComparedRevs)
 	}
-	storeReserveMu.Lock()
-	unwatchPublicationAliasesLocked(aliasKeys)
-	// Restore the original key so the deferred releaseOther, which
-	// releases under otherKey, finds and removes the reservation.
-	delete(storeReservations, movedKey)
-	storeReservations[otherKey] = otherRes
-	storeReserveMu.Unlock()
+	// Unwatch, restore otherKey, and release via the registered
+	// cleanup (also covers every Fatalf path above).
+	doCleanup()
 }
 
 // Regression (CodeRabbit 6534150863 Major 5076934511): every logical
