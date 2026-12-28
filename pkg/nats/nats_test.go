@@ -5592,8 +5592,8 @@ func TestReserveStoreDiscardsCapturedIdentityOnFreshRootError(t *testing.T) {
 		t.Skip("platform did not return handle-derived FileInfo")
 	}
 
-	// Replace store/jetstream so infoA is now obsolete (inode J vs K).
-	if err := os.RemoveAll(storeJS); err != nil {
+	// Replace store/jetstream (keeping the retired dir allocated) so infoA is now obsolete (inode J vs K).
+	if err := os.Rename(storeJS, filepath.Join(tmp, "retired-js")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(storeJS, 0o700); err != nil {
@@ -5659,7 +5659,7 @@ func TestOccupiedKeyAdmitsRecreatedDirectoryWithZeroScalarIdentity(t *testing.T)
 	storeReserveMu.Unlock()
 	defer releaseReservation(key1, res1)
 
-	if err := os.RemoveAll(storeJS); err != nil {
+	if err := os.Rename(storeJS, filepath.Join(tmp, "retired-js")); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(storeJS, 0o700); err != nil {
