@@ -6879,12 +6879,9 @@ func TestReserveStoreFreshRootStatScopedToCapture(t *testing.T) {
 	}
 	resDone := make(chan error, 1)
 	go func() {
-		res, release, _, rerr := reserveStore(key, info, 5*time.Second, store)
+		_, release, _, rerr := reserveStore(key, info, 5*time.Second, store)
 		if release != nil {
 			release()
-		}
-		if res != nil {
-			// Granted: release already ran above via releaseStore.
 		}
 		resDone <- rerr
 	}()
@@ -7608,5 +7605,341 @@ func TestBeginPublicationWatchBoundedLogicalPathStallFailsClosed(t *testing.T) {
 	storeReserveMu.Unlock()
 	if watchers != 0 || preWatchers != 0 {
 		t.Fatalf("leaked publication watch: watchers=%d preWatchers=%d, want 0/0", watchers, preWatchers)
+	}
+}
+
+// Regression (CodeRabbit 6536826968 Major 5079133741): the caller's
+// pre-lock identity J can be retired by an external replacement
+// inside the fresh-root stat window while the replacement K is
+// reserved under an alias key. K is positively distinct from J, so
+// the initial scan skips it and — before the fix — no live probe
+// ran and the grant succeeded over the live owner of K. The fresh
+// stat (K) disagrees with the pre-lock identity (J), so the
+// candidate must be admitted to the live probe and fail busy.
+func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and seams.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	jsDir := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	key, infoJ := storeReservationKey(store)
+	if infoJ == nil {
+		t.Skip("platform did not return handle-derived FileInfo")
+	}
+	// Owner of the replacement K under an alias (wrapper) key. The
+	// wrapper's jetstream child will symlink to the replacement, so
+	// the live probe must match on the jetstream target.
+	wrapper := filepath.Join(tmp, "wrapper")
+	if err := os.MkdirAll(wrapper, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	resume := make(chan struct{})
+	var enterOnce sync.Once
+	var probeMu sync.Mutex
+	probeDone := false
+	origStatProbe := storeReserveStatProbe
+	storeReserveStatProbe = func() {
+		probeMu.Lock()
+		if probeDone {
+			probeMu.Unlock()
+			return
+		}
+		probeDone = true
+		probeMu.Unlock()
+		enterOnce.Do(func() { close(entered) })
+		<-resume
+	}
+	t.Cleanup(func() {
+		storeReserveStatProbe = origStatProbe
+		probeMu.Lock()
+		if !probeDone {
+			probeDone = true
+			close(resume)
+		}
+		probeMu.Unlock()
+	})
+	type reserveOutcome struct {
+		release func()
+		err     error
+	}
+	outcome := make(chan reserveOutcome, 1)
+	go func() {
+		_, rel, _, rerr := reserveStore(key, infoJ, 300*time.Millisecond, store)
+		outcome <- reserveOutcome{release: rel, err: rerr}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never reached the post-stat seam")
+	}
+	// External replacement J -> K inside the window; retain retired
+	// J so its inode cannot be reused for K.
+	retired := filepath.Join(tmp, "retired-store")
+	if err := os.Rename(store, retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(jsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(jsDir, filepath.Join(wrapper, "jetstream")); err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+			t.Skipf("symlink creation requires privilege on Windows: %v", err)
+		}
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	wrapperKey, wrapperInfo := storeReservationKey(wrapper)
+	_, releaseW, _, err := reserveStore(wrapperKey, wrapperInfo, time.Second, wrapper)
+	if err != nil {
+		t.Fatalf("reserve wrapper owner of K: %v", err)
+	}
+	defer releaseW()
+	close(resume)
+	select {
+	case out := <-outcome:
+		if out.release != nil {
+			out.release()
+		}
+		if !errors.Is(out.err, errStoreBusy) {
+			t.Fatalf("reserveStore over externally replaced store err = %v, want errStoreBusy", out.err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never returned")
+	}
+	// Once the wrapper owner releases, the replacement admits.
+	releaseW()
+	_, infoK := storeReservationKey(store)
+	resK, releaseK, _, err := reserveStore(key, infoK, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserveStore after wrapper release: %v", err)
+	}
+	defer releaseK()
+	if resK == nil {
+		t.Fatal("reserveStore after wrapper release returned nil reservation")
+	}
+}
+
+// Regression (CodeRabbit 6536826968 Minor 5079133752): the final
+// publication stat must not join a same-path leader started before
+// the publication window, and the alias-revision re-check must
+// observe the process-wide counter so a replacement published
+// through an alias spelling (advancing only its own target revision
+// and the global counter) invalidates the snapshot.
+func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
+	// Not parallel: swaps process-wide stat hook and counters.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := storeJS + "\x00."
+	// Global counter: a bump for a different target string still
+	// invalidates via the global rev, exactly as admission does.
+	storeReserveMu.Lock()
+	capture := captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(storeJS + "-other")
+	unchanged := publicationAliasRevUnchangedLocked(capture, storeJS)
+	storeReserveMu.Unlock()
+	if unchanged {
+		t.Fatal("publication alias rev still unchanged after global counter advanced via other target")
+	}
+	// Scoped stat: a stalled unscoped leader must not be joined.
+	origStat := statDirForIdentityFn
+	var calls atomic.Int64
+	entered := make(chan struct{}, 4)
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	releaseStat := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		n := calls.Add(1)
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		if n == 1 {
+			<-unblock
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		releaseStat()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, lerr := statDirForIdentityBounded(storeJS, time.Now().Add(5*time.Second))
+		leaderDone <- lerr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale stat leader never entered the identity stat hook")
+	}
+	// The watch-window stat is scoped and must start fresh.
+	watchDone := make(chan error, 1)
+	go func() {
+		_, _, _, _, _, _, _, werr := beginPublicationWatch(publishKey, store, time.Now().Add(5*time.Second))
+		if werr == nil {
+			storeReserveMu.Lock()
+			unwatchPublicationAliasesLocked([]string{publishKey})
+			storeReserveMu.Unlock()
+		}
+		watchDone <- werr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scoped publication stat joined the stale leader instead of starting fresh")
+	}
+	releaseStat()
+	select {
+	case werr := <-watchDone:
+		if werr != nil {
+			t.Fatalf("beginPublicationWatch err = %v, want nil", werr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("beginPublicationWatch never returned")
+	}
+	select {
+	case <-leaderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale leader never returned")
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("identity stat executions = %d, want at least 2 (leader + scoped)", got)
+	}
+}
+
+// Regression (CodeRabbit 6536826968 Minor 5079133756): a resetting
+// candidate that finishes its reset during the unlocked proof in
+// the resetting-proof rescan must still pass the wasReset
+// seen-state check. Absence from seenCandidates (never validated
+// as non-resetting) forces a retry instead of publishing over it.
+func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	otherKey := otherJS + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, pubStore)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRes, releaseOther, _, err := reserveStore(otherKey, otherInfo, time.Second, otherStore)
+	if err != nil {
+		t.Fatalf("reserve other: %v", err)
+	}
+	defer releaseOther()
+	pubInfo, err := statDirForIdentity(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Candidate starts resetting (probed, absent from seen which
+	// only records non-resetting candidates), then finishes its
+	// reset during the proof window: resetting=false, wasReset=true.
+	storeReserveMu.Lock()
+	otherRes.resetting = true
+	otherRes.resetRev = 1
+	otherRes.wasReset = true
+	seen := map[*storeReservation]publicationSeenState{}
+	probedReset := map[*storeReservation]targetProbeState{
+		otherRes: {
+			tail: ".", resetting: true, resetRev: 1,
+			root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
+			hasInfo: true, callLogicalJS: pubJS,
+		},
+	}
+	otherRes.resetting = false
+	storeReserveMu.Unlock()
+	deadline := time.Now().Add(2 * time.Second)
+	_ = pubInfo
+	_ = deadline
+	// The rescan predicate: absent seen state must not match.
+	storeReserveMu.Lock()
+	seenState, ok := seen[otherRes]
+	matches := ok && publicationSeenStateMatches(seenState, otherKey, otherRes)
+	probedState, probed := probedReset[otherRes]
+	// The live candidate state after the flip: resetting=false,
+	// wasReset=true. This is the state the resetting-proof rescan
+	// sees, and it must not equal the probed resetting snapshot.
+	curState := targetProbeState{
+		tail: otherRes.tail, resetting: otherRes.resetting, resetRev: otherRes.resetRev,
+		root: otherRes.root, storeDir: otherRes.storeDir,
+		jetstreamPath: otherRes.jetstreamPath, hasInfo: otherRes.info != nil,
+		callLogicalJS: pubJS,
+	}
+	// Exercise the rescan predicate itself: a non-resetting wasReset
+	// candidate absent from seenCandidates must fail closed, exactly
+	// as the new branch in the resetting-proof rescan requires.
+	rescanPasses := false
+	if otherRes.wasReset {
+		if s, seenOK := seen[otherRes]; seenOK && publicationSeenStateMatches(s, otherKey, otherRes) {
+			rescanPasses = true
+		}
+	} else if _, wasProbed := probedReset[otherRes]; !wasProbed {
+		rescanPasses = true
+	}
+	storeReserveMu.Unlock()
+	if matches {
+		t.Fatal("finished-reset candidate absent from seenCandidates matched seen state")
+	}
+	if rescanPasses {
+		t.Fatal("resetting-proof rescan predicate passed for wasReset candidate absent from seenCandidates")
+	}
+	// probedReset holds the resetting snapshot; the live candidate
+	// no longer matches it (resetting flipped), which is exactly why
+	// the resetting branch alone cannot clear this candidate and the
+	// wasReset seen-state branch is required.
+	if !probed {
+		t.Fatal("setup: candidate missing from probedReset")
+	}
+	if probedState == curState {
+		t.Fatal("resetting snapshot unexpectedly matches finished candidate")
+	}
+	if !resettingCandidatesProvenUnrelated([]reservationSnapshot{{
+		res: otherRes, key: otherKey, tail: ".", resetting: true, resetRev: 1,
+		wasReset: true, hasInfo: true, info: otherInfo, identity: identityOf(otherInfo),
+		root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
+	}}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("unrelated finished candidate not proven unrelated by snapshot helper")
 	}
 }

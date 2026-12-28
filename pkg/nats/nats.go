@@ -1793,11 +1793,12 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	storeReserveMu.Lock()
 	preRevs, preEpochs := watchPublicationPreWatchLocked(publishKey, publishJS)
 	preAliasCapture := captureAliasMutationLocked(publishJS)
+	statScope := publicationStatScopeLocked()
 	storeReserveMu.Unlock()
 	// Handle-derived (see statDirForIdentity): watchInfo is retained in
 	// storePublicationWatcherInfo and compared under storeReserveMu,
 	// where a lazy Windows os.Stat result would do filesystem I/O.
-	freshInfo, freshErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), deadline)
+	freshInfo, freshErr = statDirForIdentityBoundedScoped(filepath.Join(storeDir, "jetstream"), deadline, statScope)
 	watchInfo := os.FileInfo(nil)
 	if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 		watchInfo = freshInfo
@@ -1950,8 +1951,9 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		unwatchPublicationPreWatchLocked(publishKey)
 		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
 		preAliasCapture = captureAliasMutationLocked(publishJS)
+		statScope = publicationStatScopeLocked()
 		storeReserveMu.Unlock()
-		freshInfo, freshErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), deadline)
+		freshInfo, freshErr = statDirForIdentityBoundedScoped(filepath.Join(storeDir, "jetstream"), deadline, statScope)
 		watchInfo = nil
 		if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 			watchInfo = freshInfo
@@ -2167,7 +2169,15 @@ func publicationEpochsUnchangedLocked(captured map[string]uint64) bool {
 // validation and the commit re-check must read it alongside the per-key
 // revisions/epochs. Callers must hold storeReserveMu.
 func publicationAliasRevUnchangedLocked(captured aliasMutationCapture, target string) bool {
-	return aliasMutationUnchangedLocked(captured, target)
+	// Include the process-wide counter (admissionAliasMutationUnchangedLocked
+	// semantics): a replacement published through an alias spelling
+	// advances only its own target's scoped revision and the global
+	// counter, so the scoped check alone can still read unchanged
+	// while the directory at publishJS was replaced (review
+	// 6536826968 Minor 5079133752). Unrelated publications advance
+	// the global counter too, so snapshots retry (bounded) rather
+	// than publish a stale identity over the replacement.
+	return admissionAliasMutationUnchangedLocked(captured, target)
 }
 
 // publicationSnapshotValid reports whether the publication snapshot
@@ -2802,6 +2812,20 @@ func statDirForIdentityBoundedScoped(path string, deadline time.Time, scope stri
 // the scope rides outside the accounted paths.
 func admissionStatScope(capture aliasMutationCapture) string {
 	return "admission-" + strconv.FormatUint(capture.admissionWindow, 10)
+}
+
+// publicationStatSeq issues a unique token per publication stat
+// window so each attempt's child stat starts its own execution
+// instead of joining a same-path leader that began before the
+// attempt's watch window (review 6536826968 Minor 5079133752).
+// Guarded by storeReserveMu via publicationStatScopeLocked.
+var publicationStatSeq uint64
+
+// publicationStatScopeLocked returns the coalescing scope for one
+// publication child-stat window. Callers must hold storeReserveMu.
+func publicationStatScopeLocked() string {
+	publicationStatSeq++
+	return "publication-" + strconv.FormatUint(publicationStatSeq, 10)
 }
 
 // logicalJetstreamPathBounded resolves logicalJetstreamPathFn inside
@@ -4218,6 +4242,28 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			retried = true
 			continue
 		}
+		// Re-stat the root just before locking: an external replacement
+		// inside the stat window (after freshRoot was captured, before
+		// the mutex is taken) advances no reservation or alias counter,
+		// so admissionStale below cannot see it, and freshRoot still
+		// names the retired directory while the live path denotes the
+		// replacement (review 6536826968 Major 5079133741). When the
+		// re-stat disagrees with freshRoot the snapshot is stale:
+		// retry admission with a fresh stat instead of granting over
+		// the replacement's live owner. The retry is bounded by the
+		// admission deadline like the other retry paths. A failed
+		// re-stat proves nothing either way and falls through to the
+		// existing stale checks.
+		if freshRootErr == nil && freshRoot != nil {
+			reStat, reStatErr := statDirForIdentityBoundedScoped(root, freshRootDeadline, admissionStatScope(preStatAliasCapture))
+			if reStatErr == nil && reStat != nil && !os.SameFile(reStat, freshRoot) {
+				storeReserveMu.Lock()
+				releaseAliasMutationAdmissionHoldLocked(logicalJS)
+				storeReserveMu.Unlock()
+				retried = true
+				continue
+			}
+		}
 		storeReserveMu.Lock()
 		admissionStale := reservationsRevForKey(dir) != preStatRev || !admissionAliasMutationUnchangedLocked(preStatAliasCapture, logicalJS)
 		releaseAliasMutationAdmissionHoldLocked(logicalJS)
@@ -4258,6 +4304,20 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// sharing the tail, letting their bounded probes consume an
 		// unrelated caller's deadline.
 		identityUnproven := map[*storeReservation]bool{}
+		// distinctPreLock marks settled same-tail candidates skipped
+		// solely because the caller's pre-lock identity (info/want,
+		// captured before the fresh-root stat window) was positively
+		// distinct from theirs. That distinctness proves nothing once
+		// the directory was externally replaced inside the window:
+		// freshRoot may name the replacement K while want still names
+		// retired J, so K positively-distinct-from-J skips the scan
+		// and the live probe, and the grant succeeds over the live
+		// owner of K (review 6536826968 Major 5079133741). The
+		// revalidation below admits such candidates to the live probe
+		// whenever freshRoot disagrees with the pre-lock identity.
+		// Candidates proven distinct from the fresh stat itself are
+		// never marked, keeping the probe-free fast path.
+		distinctPreLock := map[*storeReservation]bool{}
 	scanInitial:
 		for _, candidate := range storeReservations {
 			if !tailsMatch(candidate.tail, tail) {
@@ -4293,6 +4353,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					identityUnproven[candidate] = true
 				}
 				continue
+			case identityPositivelyDistinct(want, info, candidate) && identityProbeablePaths(candidate.storeDir, storeDir):
+				// Positively distinct only from the pre-lock
+				// identity: defer the decision to the live probe
+				// if the fresh stat disagrees with that identity
+				// (see distinctPreLock).
+				distinctPreLock[candidate] = true
 			}
 		}
 		if !busy {
@@ -4310,6 +4376,11 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		if freshRootErr == nil {
 			staleMatch := busy && current != nil && !current.resetting && info != nil && !os.SameFile(freshRoot, info)
 			if !busy || staleMatch {
+				// Capture staleness against the pre-lock identity
+				// before overwriting info with freshRoot below;
+				// afterwards SameFile(freshRoot, info) is trivially
+				// true and the promotion would never fire.
+				preLockStale := info == nil || !os.SameFile(freshRoot, info)
 				info = freshRoot
 				want = identityOf(freshRoot)
 				current, busy = (*storeReservation)(nil), false
@@ -4319,6 +4390,19 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				// candidates no longer need a live probe, while any
 				// candidate still uncomparable is re-marked below.
 				clear(identityUnproven)
+				// Promote pre-lock-distinct candidates to the live
+				// probe when the fresh stat disagrees with the
+				// pre-lock identity it replaces: the directory
+				// changed inside the stat window, so distinctness
+				// from the retired identity proves nothing about
+				// the replacement now at this path. When freshRoot
+				// agrees with the pre-lock identity the fast path
+				// stands and no probe runs.
+				if preLockStale {
+					for candidate := range distinctPreLock {
+						identityUnproven[candidate] = true
+					}
+				}
 				for _, candidate := range storeReservations {
 					if !tailsMatch(candidate.tail, tail) {
 						continue
@@ -5128,7 +5212,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// compared under storeReserveMu in the commit scan
 					// and stored on the reservation, so it must never be
 					// a lazy Windows os.Stat result.
-					freshJSInfo, freshJSErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), pubDeadline)
+					storeReserveMu.Lock()
+					pubStatScope := publicationStatScopeLocked()
+					storeReserveMu.Unlock()
+					freshJSInfo, freshJSErr = statDirForIdentityBoundedScoped(filepath.Join(storeDir, "jetstream"), pubDeadline, pubStatScope)
 					if freshJSErr == nil {
 						currentJS, currentJSErr := logicalJetstreamPathBounded(storeDir, pubDeadline)
 						if currentJSErr != nil {
@@ -5341,6 +5428,25 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 										resetProven = false
 										break
 									}
+								} else if candidate.wasReset {
+									// A candidate that finished its reset during
+									// the unlocked proof no longer takes the
+									// resetting branch, and it was absent from
+									// changedWasReset (it was probed, not seen
+									// changed), so without this check it escapes
+									// every later gate while still aliasing this
+									// store (review 6536826968 Minor 5079133756).
+									// Require the seen state recorded at
+									// validation, exactly as the wasReset rescan
+									// below does; absence or drift retries.
+									seenState, ok := seenCandidates[candidate]
+									if !ok || !publicationSeenStateMatches(seenState, candKey, candidate) {
+										resetProven = false
+										break
+									}
+								} else if _, wasProbedReset := probedReset[candidate]; wasProbedReset {
+									resetProven = false
+									break
 								}
 								if candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
 									if _, watched := watchedSet[candKey]; !watched {
