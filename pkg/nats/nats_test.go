@@ -7094,3 +7094,297 @@ func TestPublicationUnrelatedResetRevChurnDoesNotExhaustRetries(t *testing.T) {
 		t.Fatal("unchanged resetting candidate rejected")
 	}
 }
+
+// Regression (CodeRabbit 6534150863 Major 5076934531): reserveStore
+// fresh-root stat coalescing must be scoped by a unique admission
+// window, not by globalRev alone. globalRev does not advance on
+// external directory replacement, so a caller capturing an unchanged
+// counter could join a stat leader started before the replacement and
+// consume the retired identity. The scoped caller must start its own
+// execution and observe the replacement.
+func TestReserveStoreFreshRootStatWindowTokenAfterExternalReplacement(t *testing.T) {
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	root, _, _ := strings.Cut(key, "\x00")
+	if root != storeJS {
+		t.Fatalf("reservation root = %q, want %q", root, storeJS)
+	}
+	origStat := statDirForIdentityFn
+	var calls atomic.Int64
+	entered := make(chan struct{}, 4)
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	releaseStat := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		n := calls.Add(1)
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		if n == 1 {
+			<-unblock
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		releaseStat()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, lerr := statDirForIdentityBounded(storeJS, time.Now().Add(5*time.Second))
+		leaderDone <- lerr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale stat leader never entered the identity stat hook")
+	}
+	if err := os.RemoveAll(storeJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		resDone := make(chan error, 1)
+		go func() {
+			_, release, _, rerr := reserveStore(key, info, 5*time.Second, store)
+			if release != nil {
+				release()
+			}
+			resDone <- rerr
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("admission %d joined the stale leader instead of starting fresh", i)
+		}
+		select {
+		case rerr := <-resDone:
+			if rerr != nil {
+				t.Fatalf("reserveStore %d err = %v, want nil", i, rerr)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("reserveStore %d never returned", i)
+		}
+	}
+	releaseStat()
+	select {
+	case lerr := <-leaderDone:
+		if lerr != nil {
+			t.Fatalf("stale leader err = %v, want nil", lerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale leader never returned")
+	}
+	if got := calls.Load(); got < 3 {
+		t.Fatalf("identity stat executions = %d, want >= 3 (leader + one fresh stat per admission window)", got)
+	}
+}
+
+// Regression (CodeRabbit 6534150863 Major 5076934546): when the
+// handle-derived fresh-root lookup fails unexpectedly and the root is
+// a regular file, reserveStore must fail closed (busy) and release
+// the admission hold instead of promoting the lazy os.Stat result
+// into freshRoot.
+func TestReserveStoreNonDirectoryRootFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	root, _, _ := strings.Cut(key, "\x00")
+	if root != storeJS {
+		t.Fatalf("reservation root = %q, want %q", root, storeJS)
+	}
+	if err := os.RemoveAll(storeJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(storeJS, []byte("not a dir"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	origStat := statDirForIdentityFn
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p == storeJS {
+			return nil, fmt.Errorf("simulated unexpected lookup failure: %w", os.ErrPermission)
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() { statDirForIdentityFn = origStat })
+	_, _, _, err := reserveStore(key, info, 2*time.Second, store)
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore non-directory root err = %v, want errStoreBusy", err)
+	}
+	wantTarget := logicalJetstreamPath(store)
+	storeReserveMu.Lock()
+	holds := storeAliasMutationAdmissionHolds[wantTarget]
+	storeReserveMu.Unlock()
+	if holds != 0 {
+		t.Fatalf("admission holds for %q = %d, want 0 (hold leaked on fail-closed return)", wantTarget, holds)
+	}
+}
+
+// Regression (CodeRabbit 6534150863 Minor 5076934500): beginPublicationWatch
+// must capture CURRENT snapshots of changed resetting candidates so
+// the unrelatedness proof and its revalidation compare the same
+// state. With stale snapshots the revalidation always failed and
+// unrelated reset churn exhausted the four attempts.
+func TestBeginPublicationWatchUnrelatedResetChurnCurrentSnapshot(t *testing.T) {
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	otherKey := otherJS + "\x00."
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRes, releaseOther, _, err := reserveStore(otherKey, otherInfo, time.Second, otherStore)
+	if err != nil {
+		t.Fatalf("reserve other: %v", err)
+	}
+	defer releaseOther()
+	storeReserveMu.Lock()
+	otherRes.resetting = true
+	otherRes.resetRev = 1
+	otherRes.wasReset = true
+	storeReserveMu.Unlock()
+	origStat := statDirForIdentityFn
+	var advanced atomic.Bool
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		info, serr := statDirForIdentityGated(p)
+		if p == filepath.Join(pubStore, "jetstream") && advanced.CompareAndSwap(false, true) {
+			storeReserveMu.Lock()
+			otherRes.resetRev = 7
+			storeReserveMu.Unlock()
+		}
+		return info, serr
+	}
+	t.Cleanup(func() { statDirForIdentityFn = origStat })
+	deadline := time.Now().Add(5 * time.Second)
+	aliasKeys, _, _, _, _, _, _, werr := beginPublicationWatch(publishKey, pubStore, deadline)
+	if werr != nil {
+		t.Fatalf("beginPublicationWatch with unrelated reset churn err = %v, want nil", werr)
+	}
+	if len(aliasKeys) == 0 {
+		t.Fatal("beginPublicationWatch returned no alias keys")
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked(aliasKeys)
+	storeReserveMu.Unlock()
+}
+
+// Regression (CodeRabbit 6534150863 Major 5076934511): every logical
+// JetStream path walk on the publication path must be bounded. A
+// stalled walk inside beginPublicationWatch must fail busy promptly
+// instead of blocking Start past its deadline, and must leave no
+// pre-watch registered.
+func TestBeginPublicationWatchBoundedLogicalPathStallFailsClosed(t *testing.T) {
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	publishKey := storeJS + "\x00."
+	origResolve := logicalJetstreamPathFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	releaseResolve := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	logicalJetstreamPathFn = func(dir string) string {
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return origResolve(dir)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return origResolve(dir)
+	}
+	t.Cleanup(func() {
+		releaseResolve()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		logicalJetstreamPathFn = origResolve
+	})
+	start := time.Now()
+	_, _, _, _, _, _, _, err := beginPublicationWatch(publishKey, store, time.Now().Add(120*time.Millisecond))
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("beginPublicationWatch stalled logical path err = %v, want errStoreBusy", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("beginPublicationWatch stalled logical path took %v, want bounded (< 2s)", elapsed)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled logical-path leader never entered the resolver hook")
+	}
+	releaseResolve()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+	storeReserveMu.Lock()
+	watchers := storePublicationWatchers[publishKey]
+	preWatchers := 0
+	if st := storePublicationWatcherInfo[publishKey]; st != nil {
+		preWatchers = st.preWatchers
+	}
+	storeReserveMu.Unlock()
+	if watchers != 0 || preWatchers != 0 {
+		t.Fatalf("leaked publication watch: watchers=%d preWatchers=%d, want 0/0", watchers, preWatchers)
+	}
+}

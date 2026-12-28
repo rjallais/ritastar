@@ -959,6 +959,10 @@ type aliasMutationCapture struct {
 	targetRev uint64
 	untiedRev uint64
 	globalRev uint64
+	// admissionWindow is the unique per-admission token issued by
+	// captureAdmissionAliasMutationLocked; zero for publication-watch
+	// captures, which never scope a coalesced stat.
+	admissionWindow uint64
 }
 
 // holdAliasMutationAdmissionLocked registers an admission hold on
@@ -1020,6 +1024,15 @@ func captureAliasMutationLocked(target string) aliasMutationCapture {
 	}
 }
 
+// admissionWindowSeq issues a unique token per reserveStore admission
+// window. The token is bumped under storeReserveMu at capture time and
+// rides the fresh-root stat coalescing scope, so a stat leader started
+// before the capture can never be joined: globalRev alone does not
+// advance on external directory replacement, and equal counter values
+// therefore cannot prove stat freshness (review 6534150863 Major
+// 5076934531). Callers must hold storeReserveMu.
+var admissionWindowSeq uint64
+
 // captureAdmissionAliasMutationLocked captures the alias-mutation
 // state for a reserveStore admission snapshot and holds target's
 // scoped revision against retirement until the snapshot revalidates.
@@ -1027,7 +1040,10 @@ func captureAliasMutationLocked(target string) aliasMutationCapture {
 // releaseAliasMutationAdmissionHoldLocked.
 func captureAdmissionAliasMutationLocked(target string) aliasMutationCapture {
 	holdAliasMutationAdmissionLocked(target)
-	return captureAliasMutationLocked(target)
+	admissionWindowSeq++
+	capture := captureAliasMutationLocked(target)
+	capture.admissionWindow = admissionWindowSeq
+	return capture
 }
 
 // aliasMutationUnchangedLocked reports whether neither the target's
@@ -1537,6 +1553,35 @@ func changedResettingSnapshotsLocked(candidates []reservationSnapshot) []reserva
 	return changed
 }
 
+// currentChangedResettingSnapshotsLocked returns CURRENT snapshots of
+// the resetting candidates in candidates whose resetRev advanced (or
+// whose reset completed) since the publication snapshot. Unlike
+// changedResettingSnapshotsLocked, which returns the stale snapshots,
+// each returned snapshot is captured from the live reservation under
+// the mutex, so the unrelatedness proof and its subsequent
+// revalidation compare the same state: proving distinct targets for a
+// stale snapshot while revalidating against the changed candidate
+// would always fail and exhaust the publisher retries on unrelated
+// churn (review 6534150863 Minor 5076934500). Callers must hold
+// storeReserveMu.
+func currentChangedResettingSnapshotsLocked(candidates []reservationSnapshot) []reservationSnapshot {
+	var changed []reservationSnapshot
+	for _, snap := range candidates {
+		if !snap.resetting || snap.res == nil {
+			continue
+		}
+		for key, existing := range storeReservations {
+			if existing == snap.res {
+				if !existing.resetting || existing.resetRev != snap.resetRev {
+					changed = append(changed, snapshotPublicationCandidateLocked(key, existing))
+				}
+				break
+			}
+		}
+	}
+	return changed
+}
+
 // sameStoredTargetProbeState reports whether two probe states agree on
 // every stored field. The live-resolution fields are excluded: they are
 // captured outside storeReserveMu just before a negative probe runs and
@@ -1725,7 +1770,10 @@ func publicationAliasKeys(publishKey, storeDir, publishJS string) ([]string, err
 // unwatchPublicationAliasesLocked(aliasKeys).
 func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (aliasKeys []string, publishJS string, revs, epochs map[string]uint64, aliasCapture aliasMutationCapture, freshInfo os.FileInfo, freshErr error, err error) {
 	_, publishTail, _ := strings.Cut(publishKey, "\x00")
-	publishJS = logicalJetstreamPath(storeDir)
+	publishJS, err = logicalJetstreamPathBounded(storeDir, deadline)
+	if err != nil {
+		return nil, "", nil, nil, aliasMutationCapture{}, nil, nil, errStoreBusy
+	}
 	storeReserveMu.Lock()
 	preRevs, preEpochs := watchPublicationPreWatchLocked(publishKey, publishJS)
 	preAliasCapture := captureAliasMutationLocked(publishJS)
@@ -1759,7 +1807,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		stable := storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS)
 		var changedResetting []reservationSnapshot
 		if stable {
-			changedResetting = changedResettingSnapshotsLocked(candidates)
+			changedResetting = currentChangedResettingSnapshotsLocked(candidates)
 		}
 		if stable && len(changedResetting) == 0 {
 			revs, epochs = watchPublicationAliasesWithInfoLocked(resolved, publishJS, watchInfo)
@@ -1814,8 +1862,18 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			break
 		}
 		// Same-target churn during the window: restart it with a
-		// fresh logical path, pre-watch, and child stat.
-		publishJS = logicalJetstreamPath(storeDir)
+		// fresh logical path, pre-watch, and child stat. The bounded
+		// resolution runs before any lock is taken; on failure the
+		// previous attempt pre-watch is still registered and must be
+		// ended under the mutex before returning busy.
+		currentJS, jsErr := logicalJetstreamPathBounded(storeDir, deadline)
+		if jsErr != nil {
+			storeReserveMu.Lock()
+			unwatchPublicationPreWatchLocked(publishKey)
+			storeReserveMu.Unlock()
+			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
+		}
+		publishJS = currentJS
 		storeReserveMu.Lock()
 		unwatchPublicationPreWatchLocked(publishKey)
 		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
@@ -2661,14 +2719,17 @@ func statDirForIdentityBoundedScoped(path string, deadline time.Time, scope stri
 }
 
 // admissionStatScope renders a captured alias-mutation state as the
-// coalescing scope for reserveStore's fresh-root stat. The capture's
-// process-wide counter alone separates every freshness window: it is
-// monotonic and never retired, and every backing-identity publication
-// (including one through a filesystem alias) advances it, so two
-// windows with different captures can never share a stat leader and a
-// window can never join a leader started before its capture.
+// coalescing scope for reserveStore fresh-root stat. The scope is the
+// unique admission-window token issued at capture: globalRev alone is
+// insufficient because it does not advance when an external process
+// recreates the directory, so two windows capturing the same counter
+// value could otherwise join a leader started before an external
+// replacement (review 6534150863 Major 5076934531). The token makes
+// every window scope distinct, so a window can never join a leader
+// started before its capture. Per-path probe accounting is unchanged:
+// the scope rides outside the accounted paths.
 func admissionStatScope(capture aliasMutationCapture) string {
-	return strconv.FormatUint(capture.globalRev, 10)
+	return "admission-" + strconv.FormatUint(capture.admissionWindow, 10)
 }
 
 // logicalJetstreamPathBounded resolves logicalJetstreamPathFn inside
@@ -4007,7 +4068,17 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		}
 		if freshRootErr != nil && !errors.Is(freshRootErr, os.ErrNotExist) {
 			if plain, perr := os.Stat(root); perr == nil && !plain.IsDir() {
-				freshRoot, freshRootErr = plain, nil
+				// The reservation root is a regular file (corrupt or
+				// replaced store path). Fail closed instead of
+				// promoting the lazy os.Stat result into freshRoot:
+				// on Windows os.SameFile would run filesystem I/O
+				// under storeReserveMu, and the value could become
+				// the reservation info (review 6534150863 Major
+				// 5076934546). Release the admission hold first.
+				storeReserveMu.Lock()
+				releaseAliasMutationAdmissionHoldLocked(logicalJS)
+				storeReserveMu.Unlock()
+				return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 			} else {
 				// Fresh handle-derived lookup failed unexpectedly (e.g.
 				// EMFILE, EACCES, errIdentityProbeBusy): the previously
@@ -4813,7 +4884,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				// fields are mutated under the lock below.
 				_, publishTail, _ := strings.Cut(newKey, "\x00")
 				publishKey := newKey
-				publishJS := logicalJetstreamPath(storeDir)
+				// Bound the logical path walk: a stalled symlink walk
+				// must fail busy by the publication deadline instead
+				// of blocking Start past it (review 6534150863 Major
+				// 5076934511). No pre-watch exists yet at this site.
+				pubDeadline0 := freshDeadline()
+				publishJS, jsErr0 := logicalJetstreamPathBounded(storeDir, pubDeadline0)
+				if jsErr0 != nil {
+					return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
+				}
 				// Register publication watches BEFORE snapshotting the
 				// JetStream child: a concurrent replacement that publishes
 				// between the stat and the watch would otherwise have its
@@ -4954,7 +5033,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// a lazy Windows os.Stat result.
 					freshJSInfo, freshJSErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), pubDeadline)
 					if freshJSErr == nil {
-						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
+						currentJS, currentJSErr := logicalJetstreamPathBounded(storeDir, pubDeadline)
+						if currentJSErr != nil {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						if currentJS != publishJS {
 							if attempt == 3 {
 								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 								break
@@ -4983,6 +5067,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// below (outside the lock, then revalidated under it)
 					// that none denotes this store.
 					var changedWasReset []reservationSnapshot
+					// changedResettingCommit collects resetting candidates whose
+					// state changed (or was absent) since their negative probe.
+					// Before retrying over them, the commit proves independence
+					// outside the lock and revalidates under it, so unrelated
+					// resetRev churn in the commit window cannot exhaust the
+					// four attempts (review 6534150863 Minor 5076934556).
+					var changedResettingCommit []reservationSnapshot
 					storeReserveMu.Lock()
 					// Re-check the captured revisions/epochs atomically
 					// with the publication below: a same-target release
@@ -5034,8 +5125,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								callLogicalJS: publishJS,
 							}
 							if prev, ok := probedReset[candidate]; !ok || prev != curState {
-								needsRetry = true
-								break
+								changedResettingCommit = append(changedResettingCommit, snapshotPublicationCandidateLocked(candKey, candidate))
+								continue
 							}
 						} else if candidate.wasReset {
 							seenState, ok := seenCandidates[candidate]
@@ -5071,6 +5162,120 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							break
 						}
 						continue
+					}
+					if moveErr == nil && len(changedResettingCommit) > 0 {
+						// A resetting candidate changed state (resetRev advanced
+						// or a field moved) after its negative probe. Prove its
+						// independence outside the lock with the bounded target
+						// comparison plus alias resolution, then revalidate
+						// under the lock that every snapshotted candidate is
+						// unchanged and no new resetting doubt appeared; any
+						// doubt retries with a fresh snapshot. Candidates that
+						// may alias the publish target keep failing closed
+						// through resettingCandidatesProvenUnrelated.
+						storeReserveMu.Unlock()
+						resetProven := resettingCandidatesProvenUnrelated(changedResettingCommit, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline))
+						if resetProven {
+							// The snapshot proof reads stored fields; also require
+							// a live negative target comparison against the
+							// current candidate state, mirroring the pre-commit
+							// resetting probes.
+							for _, snap := range changedResettingCommit {
+								same, targetErr := sameReservationTargetBounded(&storeReservation{
+									tail:          snap.tail,
+									resetting:     snap.resetting,
+									resetRev:      snap.resetRev,
+									root:          snap.root,
+									storeDir:      snap.storeDir,
+									jetstreamPath: snap.jetstreamPath,
+								}, storeDir, publishJS, probeDeadlineFor(pubDeadline))
+								if targetErr != nil || same {
+									resetProven = false
+									break
+								}
+							}
+						}
+						storeReserveMu.Lock()
+						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+							resetProven = false
+						}
+						if current, stillOurs := storeReservations[reservationKey]; !stillOurs || current != existing {
+							resetProven = false
+						}
+						if resetProven {
+							for _, snap := range changedResettingCommit {
+								current, ok := storeReservations[snap.key]
+								if !ok || !publicationCandidateSnapshotMatches(snap, current) {
+									resetProven = false
+									break
+								}
+							}
+						}
+						if resetProven {
+							// Repeat the resetting/late-alias/identity checks
+							// after the unlocked proof, exempting only the
+							// proven candidates (revalidated unchanged above).
+							for candKey, candidate := range storeReservations {
+								if candidate == existing || candidate == nil {
+									continue
+								}
+								provenSnap := false
+								for _, snap := range changedResettingCommit {
+									if snap.res == candidate && snap.key == candKey {
+										provenSnap = true
+										break
+									}
+								}
+								if candidate.resetting {
+									if provenSnap {
+										continue
+									}
+									curState := targetProbeState{
+										tail:          candidate.tail,
+										resetting:     true,
+										resetRev:      candidate.resetRev,
+										root:          candidate.root,
+										storeDir:      candidate.storeDir,
+										jetstreamPath: candidate.jetstreamPath,
+										hasInfo:       candidate.info != nil,
+										callLogicalJS: publishJS,
+									}
+									if prev, ok := probedReset[candidate]; !ok || prev != curState {
+										resetProven = false
+										break
+									}
+								}
+								if candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
+									if _, watched := watchedSet[candKey]; !watched {
+										resetProven = false
+										break
+									}
+								}
+								if !tailsMatch(candidate.tail, publishTail) {
+									continue
+								}
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
+									if !provenSnap {
+										resetProven = false
+										break
+									}
+								}
+							}
+						}
+						if !resetProven {
+							storeReserveMu.Unlock()
+							if attempt == 3 {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+							if !reregisterWatch() {
+								break
+							}
+							continue
+						}
+						// Proven independent and unchanged: fall through with
+						// the lock still held. The wasReset proof below (when
+						// needed) re-checks the resetting candidates it sees.
 					}
 					if moveErr == nil && len(changedWasReset) > 0 {
 						// A wasReset candidate changed state (or was
@@ -5131,6 +5336,23 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									if snapshotted {
 										proven = false
 										break
+									}
+									// A resetting candidate proven independent in
+									// the commit-window proof above is exempt here
+									// only while its proof snapshot still matches
+									// the live candidate: the wasReset proof in
+									// this block unlocked, so re-check the
+									// snapshot instead of trusting the earlier
+									// exemption blindly.
+									provenResetting := false
+									for _, rsnap := range changedResettingCommit {
+										if rsnap.res == candidate && rsnap.key == candKey && publicationCandidateSnapshotMatches(rsnap, candidate) {
+											provenResetting = true
+											break
+										}
+									}
+									if provenResetting {
+										continue
 									}
 									curState := targetProbeState{
 										tail:          candidate.tail,

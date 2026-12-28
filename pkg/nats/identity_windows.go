@@ -55,9 +55,9 @@ func extendedLengthPath(path string) string {
 		if rest == "" {
 			return path
 		}
-		return `\\?\UNC\` + rest
+		return `\\?\UNC\` + filepath.FromSlash(rest)
 	}
-	return `\\?\` + path
+	return `\\?\` + filepath.FromSlash(path)
 }
 
 func isPathSeparatorByte(b byte) bool {

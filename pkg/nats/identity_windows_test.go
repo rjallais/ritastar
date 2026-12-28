@@ -28,7 +28,7 @@ func TestExtendedLengthPath(t *testing.T) {
 		{"already prefixed unchanged", `\\?\` + long, `\\?\` + long},
 		{"already UNC prefixed unchanged", `\\?\UNC\server\share\` + strings.Repeat("b", 300), `\\?\UNC\server\share\` + strings.Repeat("b", 300)},
 		{"device path unchanged", `\\.\` + strings.Repeat("c", 300), `\\.\` + strings.Repeat("c", 300)},
-		{"forward slash long gets prefix", "C:/" + strings.Repeat("d", 300), `\\?\C:/` + strings.Repeat("d", 300)},
+		{"forward slash long gets prefix", "C:/" + strings.Repeat("d", 300), `\\?\C:\` + strings.Repeat("d", 300)},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
