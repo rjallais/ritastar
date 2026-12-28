@@ -5716,3 +5716,397 @@ func TestOccupiedKeyAdmitsRecreatedDirectoryWithZeroScalarIdentity(t *testing.T)
 		t.Fatalf("nil-info occupied key err = %v, want errStoreBusy", rerr)
 	}
 }
+
+// Regression (CodeRabbit 6526214930 Minor 5070568004): ancestor-only
+// reader leases must not block a child store reset (and vice versa),
+// while same-dir/descendant readers, parent writers, writer-to-writer
+// overlaps, and process-wide leases continue to contend.
+func TestIdentityGateDirectionalReaderWriterConflicts(t *testing.T) {
+	g := newIdentityHandleGate()
+	parent := t.TempDir()
+	storeA := filepath.Join(parent, "storeA")
+	storeAJS := filepath.Join(storeA, "jetstream")
+	storeB := filepath.Join(parent, "storeB")
+
+	// Ancestor reader does not block child writer, and child writer
+	// does not block ancestor reader.
+	relParentReader, ok := g.enterFor(parent, time.Second)
+	if !ok {
+		t.Fatal("ancestor reader enter failed")
+	}
+	relChildWriter, ok := g.acquireExclusiveFor(storeA, 200*time.Millisecond)
+	if !ok {
+		relParentReader()
+		t.Fatal("ancestor-only reader blocked child writer")
+	}
+	relParentReader()
+	relParentReader2, ok := g.enterFor(parent, 200*time.Millisecond)
+	if !ok {
+		relChildWriter()
+		t.Fatal("child writer blocked ancestor-only reader")
+	}
+	relParentReader2()
+
+	// Same-dir and descendant readers are blocked by child writer,
+	// and sibling writers run concurrently while parent writer
+	// overlaps child writer symmetrically.
+	if _, ok := g.enterFor(storeA, 50*time.Millisecond); ok {
+		relChildWriter()
+		t.Fatal("same-dir reader entered while child writer held gate")
+	}
+	if _, ok := g.enterFor(storeAJS, 50*time.Millisecond); ok {
+		relChildWriter()
+		t.Fatal("descendant reader entered while child writer held gate")
+	}
+	if _, ok := g.acquireExclusiveFor(parent, 50*time.Millisecond); ok {
+		relChildWriter()
+		t.Fatal("parent writer acquired while child writer held gate")
+	}
+	relSiblingWriter, ok := g.acquireExclusiveFor(storeB, 200*time.Millisecond)
+	if !ok {
+		relChildWriter()
+		t.Fatal("sibling writer blocked by disjoint child writer")
+	}
+	relSiblingWriter()
+	relChildWriter()
+
+	// Same-dir and descendant readers block child writer until released.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "same-dir", path: storeA},
+		{name: "descendant", path: storeAJS},
+	} {
+		relR, ok := g.enterFor(tc.path, time.Second)
+		if !ok {
+			t.Fatalf("%s reader enter failed", tc.name)
+		}
+		if _, ok := g.acquireExclusiveFor(storeA, 50*time.Millisecond); ok {
+			relR()
+			t.Fatalf("%s reader failed to block child writer", tc.name)
+		}
+		relR()
+		relW, ok := g.acquireExclusiveFor(storeA, 200*time.Millisecond)
+		if !ok {
+			t.Fatalf("child writer blocked after %s reader released", tc.name)
+		}
+		relW()
+	}
+
+	// Parent writer and child reader mutually block each other.
+	relParentWriter, ok := g.acquireExclusiveFor(parent, time.Second)
+	if !ok {
+		t.Fatal("parent writer acquire failed")
+	}
+	if _, ok := g.enterFor(storeA, 50*time.Millisecond); ok {
+		relParentWriter()
+		t.Fatal("child reader entered while parent writer held gate")
+	}
+	if _, ok := g.acquireExclusiveFor(storeA, 50*time.Millisecond); ok {
+		relParentWriter()
+		t.Fatal("child writer acquired while parent writer held gate")
+	}
+	relParentWriter()
+
+	relChildReader, ok := g.enterFor(storeA, time.Second)
+	if !ok {
+		t.Fatal("child reader enter failed")
+	}
+	if _, ok := g.acquireExclusiveFor(parent, 50*time.Millisecond); ok {
+		relChildReader()
+		t.Fatal("child reader failed to block parent writer")
+	}
+	// Process-wide writer waits on path-scoped reader.
+	if _, ok := g.acquireExclusiveGlobal(50 * time.Millisecond); ok {
+		relChildReader()
+		t.Fatal("process-wide writer acquired while path-scoped reader held gate")
+	}
+	relChildReader()
+
+	// Process-wide reader blocks path-scoped and process-wide writers.
+	relGlobalReader, ok := g.enterGlobal(time.Second)
+	if !ok {
+		t.Fatal("process-wide reader enter failed")
+	}
+	if _, ok := g.acquireExclusiveFor(storeA, 50*time.Millisecond); ok {
+		relGlobalReader()
+		t.Fatal("process-wide reader failed to block path-scoped writer")
+	}
+	if _, ok := g.acquireExclusiveGlobal(50 * time.Millisecond); ok {
+		relGlobalReader()
+		t.Fatal("process-wide reader failed to block process-wide writer")
+	}
+	relGlobalReader()
+
+	// Process-wide writer blocks path-scoped and process-wide leases.
+	relGlobalWriter, ok := g.acquireExclusiveGlobal(time.Second)
+	if !ok {
+		t.Fatal("process-wide writer acquire failed")
+	}
+	if _, ok := g.enterFor(storeA, 50*time.Millisecond); ok {
+		relGlobalWriter()
+		t.Fatal("path-scoped reader entered while process-wide writer held gate")
+	}
+	if _, ok := g.enterGlobal(50 * time.Millisecond); ok {
+		relGlobalWriter()
+		t.Fatal("process-wide reader entered while process-wide writer held gate")
+	}
+	if _, ok := g.acquireExclusiveFor(storeA, 50*time.Millisecond); ok {
+		relGlobalWriter()
+		t.Fatal("path-scoped writer acquired while process-wide writer held gate")
+	}
+	if _, ok := g.acquireExclusiveGlobal(50 * time.Millisecond); ok {
+		relGlobalWriter()
+		t.Fatal("second process-wide writer acquired while process-wide writer held gate")
+	}
+	relGlobalWriter()
+}
+
+// Regression (CodeRabbit 6526214930 Minor 5070568007): if a resetting
+// owner recreates jetstream between the four stats inside
+// sameAbsentResetTargetE, sameReservationTargetE must re-check live
+// identity instead of returning a cached negative match that lets a
+// second reservation enter while the resetting reservation is held.
+func TestReserveStoreResettingRecreatedBetweenAbsentStats(t *testing.T) {
+	// Not parallel: swaps process-wide sameAbsentResetStatFn hook and
+	// mutates reservation map.
+	setup := func(t *testing.T) (realJS, aliasStore, aliasKey string, aliasInfo os.FileInfo, releaseReset func(), recreated *atomic.Bool) {
+		t.Helper()
+		tmp := t.TempDir()
+		realStore := filepath.Join(tmp, "real-store")
+		realJS = filepath.Join(realStore, "jetstream")
+		aliasStore = filepath.Join(tmp, "alias-store")
+		aliasJS := filepath.Join(aliasStore, "jetstream")
+		if err := os.MkdirAll(realJS, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(aliasStore, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realJS, aliasJS); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("symlink creation requires privilege on Windows: %v", err)
+			}
+			t.Fatal(err)
+		}
+		realKey := realJS + "\x00."
+		resetRes := &storeReservation{
+			done:          make(chan struct{}),
+			info:          nil,
+			tail:          ".",
+			resetting:     true,
+			identity:      identityKey{},
+			root:          realJS,
+			storeDir:      realStore,
+			jetstreamPath: filepath.Join(tmp, "mount-spelling", "jetstream"),
+		}
+		storeReserveMu.Lock()
+		storeReservations[realKey] = resetRes
+		bumpReservationsRevLocked(realKey)
+		storeReserveMu.Unlock()
+		releaseReset = func() {
+			releaseReservation(realKey, resetRes)
+		}
+		t.Cleanup(releaseReset)
+
+		if err := os.RemoveAll(realJS); err != nil {
+			t.Fatal(err)
+		}
+		aliasKey, aliasInfo = storeReservationKey(aliasStore)
+
+		recreated = new(atomic.Bool)
+		origStat := sameAbsentResetStatFn
+		sameAbsentResetStatFn = func(name string) (os.FileInfo, error) {
+			info, err := origStat(name)
+			if name == realJS && errors.Is(err, os.ErrNotExist) && recreated.CompareAndSwap(false, true) {
+				if merr := os.MkdirAll(realJS, 0o700); merr != nil {
+					return nil, merr
+				}
+			}
+			return info, err
+		}
+		t.Cleanup(func() {
+			sameAbsentResetStatFn = origStat
+		})
+		return realJS, aliasStore, aliasKey, aliasInfo, releaseReset, recreated
+	}
+
+	t.Run("BusyWhileHeld", func(t *testing.T) {
+		_, aliasStore, aliasKey, aliasInfo, _, recreated := setup(t)
+		if _, rel, _, err := reserveStore(aliasKey, aliasInfo, 150*time.Millisecond, aliasStore); !errors.Is(err, errStoreBusy) {
+			if rel != nil {
+				rel()
+			}
+			t.Fatalf("reserveStore while resetting target recreated between stats err = %v, want errStoreBusy", err)
+		}
+		if !recreated.Load() {
+			t.Fatal("expected sameAbsentResetStatFn hook to recreate realJS")
+		}
+	})
+
+	t.Run("WaitsUntilRelease", func(t *testing.T) {
+		_, aliasStore, aliasKey, aliasInfo, releaseReset, recreated := setup(t)
+		waiting := make(chan struct{})
+		var waitOnce sync.Once
+		l := &reserveWaitListener{fn: func() {
+			waitOnce.Do(func() { close(waiting) })
+		}}
+		reserveWaitProbe.mu.Lock()
+		if reserveWaitProbe.fns == nil {
+			reserveWaitProbe.fns = map[string]map[*reserveWaitListener]struct{}{}
+		}
+		if reserveWaitProbe.fns[aliasKey] == nil {
+			reserveWaitProbe.fns[aliasKey] = map[*reserveWaitListener]struct{}{}
+		}
+		reserveWaitProbe.fns[aliasKey][l] = struct{}{}
+		reserveWaitProbe.mu.Unlock()
+		t.Cleanup(func() {
+			reserveWaitProbe.mu.Lock()
+			delete(reserveWaitProbe.fns[aliasKey], l)
+			if len(reserveWaitProbe.fns[aliasKey]) == 0 {
+				delete(reserveWaitProbe.fns, aliasKey)
+			}
+			reserveWaitProbe.mu.Unlock()
+		})
+
+		released := new(atomic.Bool)
+		type resOutcome struct {
+			rel func()
+			err error
+		}
+		done := make(chan resOutcome, 1)
+		go func() {
+			_, rel, _, err := reserveStore(aliasKey, aliasInfo, 2*time.Second, aliasStore)
+			done <- resOutcome{rel: rel, err: err}
+		}()
+
+		select {
+		case <-waiting:
+		case out := <-done:
+			if out.rel != nil {
+				out.rel()
+			}
+			t.Fatalf("reserveStore completed before waiting on resetting owner: err=%v", out.err)
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for reserveStore to block on resetting owner")
+		}
+
+		select {
+		case out := <-done:
+			if out.rel != nil {
+				out.rel()
+			}
+			t.Fatalf("reserveStore admitted before reset release: err=%v", out.err)
+		default:
+		}
+		released.Store(true)
+		releaseReset()
+
+		select {
+		case out := <-done:
+			if out.err != nil {
+				t.Fatalf("reserveStore after reset release failed: %v", out.err)
+			}
+			defer out.rel()
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for reserveStore after reset release")
+		}
+		if !released.Load() || !recreated.Load() {
+			t.Fatalf("expected recreation and release before admission (recreated=%v released=%v)", recreated.Load(), released.Load())
+		}
+	})
+}
+
+// Regression (CodeRabbit 6526214930 Minor 5070568007, opt-in Linux
+// bind mount): if a resetting owner recreates a bind-mounted store and
+// jetstream directory between the stats inside sameAbsentResetTargetE,
+// a competing start via the bind mount must remain busy until release.
+func TestReserveStoreResettingBindMountRecreatedBetweenStats(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bind mount fixture is linux-only")
+	}
+	if os.Getenv("RITASTAR_NATS_MOUNT_TEST") == "" {
+		t.Skip("bind mount test requires RITASTAR_NATS_MOUNT_TEST opt-in (uses sudo mount --bind)")
+	}
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if mountErr := exec.Command("sudo", "-n", "mount", "--bind", src, dst).Run(); mountErr != nil {
+		t.Skipf("bind mount unavailable: %v", mountErr)
+	}
+	defer func() {
+		if err := exec.Command("sudo", "-n", "umount", dst).Run(); err != nil {
+			t.Errorf("cleanup: umount %s: %v", dst, err)
+		}
+	}()
+
+	srcStore := filepath.Join(src, "store")
+	srcJS := filepath.Join(srcStore, "jetstream")
+	dstStore := filepath.Join(dst, "store")
+	if err := os.MkdirAll(srcJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srcKey := srcJS + "\x00."
+	resetRes := &storeReservation{
+		done:          make(chan struct{}),
+		info:          nil,
+		tail:          ".",
+		resetting:     true,
+		identity:      identityKey{},
+		root:          srcJS,
+		storeDir:      srcStore,
+		jetstreamPath: filepath.Join(tmp, "other-spelling", "jetstream"),
+	}
+	storeReserveMu.Lock()
+	storeReservations[srcKey] = resetRes
+	bumpReservationsRevLocked(srcKey)
+	storeReserveMu.Unlock()
+	releaseReset := func() {
+		releaseReservation(srcKey, resetRes)
+	}
+	defer releaseReset()
+
+	if err := os.RemoveAll(srcStore); err != nil {
+		t.Fatal(err)
+	}
+	dstKey, dstInfo := storeReservationKey(dstStore)
+
+	var recreated atomic.Bool
+	origStat := sameAbsentResetStatFn
+	sameAbsentResetStatFn = func(name string) (os.FileInfo, error) {
+		info, err := origStat(name)
+		if name == srcStore && errors.Is(err, os.ErrNotExist) && recreated.CompareAndSwap(false, true) {
+			if merr := os.MkdirAll(srcJS, 0o700); merr != nil {
+				return nil, merr
+			}
+		}
+		return info, err
+	}
+	t.Cleanup(func() {
+		sameAbsentResetStatFn = origStat
+	})
+
+	if _, rel, _, err := reserveStore(dstKey, dstInfo, 150*time.Millisecond, dstStore); !errors.Is(err, errStoreBusy) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("reserveStore on bind mount while resetting target recreated err = %v, want errStoreBusy", err)
+	}
+	if !recreated.Load() {
+		t.Fatal("expected sameAbsentResetStatFn hook to recreate srcStore")
+	}
+	releaseReset()
+	dstKeyAfter, dstInfoAfter := storeReservationKey(dstStore)
+	_, rel, _, err := reserveStore(dstKeyAfter, dstInfoAfter, time.Second, dstStore)
+	if err != nil {
+		t.Fatalf("reserveStore on bind mount after reset release failed: %v", err)
+	}
+	defer rel()
+}

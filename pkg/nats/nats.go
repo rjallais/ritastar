@@ -520,6 +520,7 @@ var (
 	sameLiveFilesystemTargetFn = sameLiveFilesystemTargetE
 	sameReservationTargetFn    = sameReservationTargetE
 	statDirForIdentityFn       = statDirForIdentityGated
+	sameAbsentResetStatFn      = os.Stat
 )
 
 // probeDeadlineFor returns the deadline bounding one identity probe phase:
@@ -2328,9 +2329,9 @@ func isUnexpectedIdentityError(err error) bool {
 // reservation fails closed (busy) instead of admitting a competing start
 // whose target could not actually be compared. Genuine absence still
 // reports (false, nil).
-func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
+func sameLiveFilesystemTargetStatusE(pathA, pathB string) (same bool, bothExisted bool, err error) {
 	if pathA == "" || pathB == "" {
-		return false, nil
+		return false, false, nil
 	}
 	// On Windows, stat and close each handle in turn instead of
 	// holding both open: a delete-shared handle held across the
@@ -2359,52 +2360,57 @@ func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
 		}
 		if errA != nil {
 			if isUnexpectedIdentityError(errA) {
-				return false, errA
+				return false, false, errA
 			}
-			return false, nil
+			return false, false, nil
 		}
 		fiA, errA := fA.Stat()
 		if errA != nil {
 			_ = fA.Close()
 			if isUnexpectedIdentityError(errA) {
-				return false, errA
+				return false, false, errA
 			}
-			return false, nil
+			return false, false, nil
 		}
 		fiB, errB := statDirForIdentity(pathB)
 		_ = fA.Close()
 		if errB != nil {
 			if isUnexpectedIdentityError(errB) {
-				return false, errB
+				return false, false, errB
 			}
-			return false, nil
+			return false, false, nil
 		}
 		if !fiA.IsDir() || !fiB.IsDir() {
-			return false, nil
+			return false, false, nil
 		}
-		return os.SameFile(fiA, fiB), nil
+		return os.SameFile(fiA, fiB), true, nil
 	}
 	fiA, errA := statDirForIdentityGated(pathA)
 	if errA != nil {
 		if isUnexpectedIdentityError(errA) {
-			return false, errA
+			return false, false, errA
 		}
-		return false, nil
+		return false, false, nil
 	}
 	if !fiA.IsDir() {
-		return false, nil
+		return false, false, nil
 	}
 	fiB, errB := statDirForIdentityGated(pathB)
 	if errB != nil {
 		if isUnexpectedIdentityError(errB) {
-			return false, errB
+			return false, false, errB
 		}
-		return false, nil
+		return false, false, nil
 	}
 	if !fiB.IsDir() {
-		return false, nil
+		return false, false, nil
 	}
-	return os.SameFile(fiA, fiB), nil
+	return os.SameFile(fiA, fiB), true, nil
+}
+
+func sameLiveFilesystemTargetE(pathA, pathB string) (bool, error) {
+	same, _, err := sameLiveFilesystemTargetStatusE(pathA, pathB)
+	return same, err
 }
 
 // statDirForIdentity opens path for identity, stats the opened handle,
@@ -2473,27 +2479,37 @@ func statDirForIdentityMode(path string, gated bool) (os.FileInfo, error) {
 type identityHandleGateT struct {
 	mu sync.Mutex
 	// readers counts in-flight shared leases per cleaned directory
-	// path. Writer waits and reader blocking test overlap against
-	// this map, so leases must be taken with the exact path the
-	// caller is about to open.
+	// path. Writer waits test directional containment against this
+	// map (same directory or descendant), so ancestor-only readers
+	// never block a child reset.
 	readers map[string]int
+	// globalReaders counts in-flight process-wide shared leases
+	// acquired through identityHandleGateEnter.
+	globalReaders int
 	// writers is the set of cleaned store directories whose reset
 	// holds the exclusive lease. Resets on disjoint stores hold
-	// leases concurrently: only overlapping readers/writers contend,
-	// so one store's long reset cannot make another store's reset
-	// fail busy before deletion (review 6523227813 architecture
-	// Minor).
+	// leases concurrently: only overlapping writers contend, and
+	// readers contend only when inside a writer's directory subtree
+	// (review 6523227813 architecture Minor, review 6526214930
+	// Minor 5070568004).
 	writers map[string]struct{}
+	// globalWriters counts in-flight process-wide exclusive leases
+	// acquired through identityHandleGateAcquireExclusive.
+	globalWriters int
 	// changed is closed and replaced on every gate state change, so
 	// waiters can sleep on it without a missed wakeup.
 	changed chan struct{}
 }
 
-var identityHandleGate = &identityHandleGateT{
-	readers: map[string]int{},
-	writers: map[string]struct{}{},
-	changed: make(chan struct{}),
+func newIdentityHandleGate() *identityHandleGateT {
+	return &identityHandleGateT{
+		readers: map[string]int{},
+		writers: map[string]struct{}{},
+		changed: make(chan struct{}),
+	}
 }
+
+var identityHandleGate = newIdentityHandleGate()
 
 // identityGatePath normalizes a directory path for gate scoping.
 // Gate paths are only ever compared with gate paths, so lexical
@@ -2505,25 +2521,50 @@ func identityGatePath(path string) string {
 	return filepath.Clean(path)
 }
 
-// identityGatePathsOverlap reports whether cleaned gate paths a and
-// b are equal or one is an ancestor of the other.
-func identityGatePathsOverlap(a, b string) bool {
-	if a == b {
+// identityGatePathWithin reports whether cleaned gate path child is
+// equal to or a descendant of cleaned gate path dir.
+func identityGatePathWithin(dir, child string) bool {
+	if dir == child {
 		return true
 	}
-	rel, err := filepath.Rel(a, b)
-	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return true
-	}
-	rel, err = filepath.Rel(b, a)
+	rel, err := filepath.Rel(dir, child)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// hasOverlappingReaderLocked reports whether any in-flight reader
-// lease overlaps target. Callers must hold g.mu.
-func (g *identityHandleGateT) hasOverlappingReaderLocked(target string) bool {
+// identityGatePathsOverlap reports whether cleaned gate paths a and
+// b are equal or one is an ancestor of the other.
+func identityGatePathsOverlap(a, b string) bool {
+	return identityGatePathWithin(a, b) || identityGatePathWithin(b, a)
+}
+
+// hasBlockingReaderForWriterLocked reports whether any in-flight
+// reader lease blocks an exclusive writer for target: process-wide
+// readers, or readers scoped to target or a descendant of target.
+// Ancestor-only readers do not pin target and do not block it.
+// Callers must hold g.mu.
+func (g *identityHandleGateT) hasBlockingReaderForWriterLocked(target string) bool {
+	if g.globalReaders > 0 {
+		return true
+	}
 	for path, n := range g.readers {
-		if n > 0 && identityGatePathsOverlap(path, target) {
+		if n > 0 && identityGatePathWithin(target, path) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBlockingWriterForReaderLocked reports whether any in-flight
+// writer lease blocks a reader for readerPath: process-wide writers,
+// or writers scoped to readerPath or an ancestor of readerPath.
+// Child writers do not block an ancestor-only reader.
+// Callers must hold g.mu.
+func (g *identityHandleGateT) hasBlockingWriterForReaderLocked(readerPath string) bool {
+	if g.globalWriters > 0 {
+		return true
+	}
+	for path := range g.writers {
+		if identityGatePathWithin(path, readerPath) {
 			return true
 		}
 	}
@@ -2531,8 +2572,12 @@ func (g *identityHandleGateT) hasOverlappingReaderLocked(target string) bool {
 }
 
 // hasOverlappingWriterLocked reports whether any in-flight writer
-// lease overlaps target. Callers must hold g.mu.
+// lease overlaps target (symmetric writer-to-writer conflict, plus
+// process-wide writers). Callers must hold g.mu.
 func (g *identityHandleGateT) hasOverlappingWriterLocked(target string) bool {
+	if g.globalWriters > 0 {
+		return true
+	}
 	for path := range g.writers {
 		if identityGatePathsOverlap(path, target) {
 			return true
@@ -2541,25 +2586,37 @@ func (g *identityHandleGateT) hasOverlappingWriterLocked(target string) bool {
 	return false
 }
 
+// hasAnyReaderLocked reports whether any reader lease (path-scoped
+// or process-wide) is currently held. Callers must hold g.mu.
+func (g *identityHandleGateT) hasAnyReaderLocked() bool {
+	if g.globalReaders > 0 {
+		return true
+	}
+	for _, n := range g.readers {
+		if n > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasAnyWriterLocked reports whether any writer lease (path-scoped
+// or process-wide) is currently held. Callers must hold g.mu.
+func (g *identityHandleGateT) hasAnyWriterLocked() bool {
+	return g.globalWriters > 0 || len(g.writers) > 0
+}
+
 // broadcastLocked wakes every gate waiter. Callers must hold g.mu.
 func (g *identityHandleGateT) broadcastLocked() {
 	close(g.changed)
 	g.changed = make(chan struct{})
 }
 
-// identityHandleGateEnterFor takes a shared lease for path unless a
-// reset holds the gate exclusively for an overlapping directory. It
-// returns ok=false when an overlapping reset is in flight and the
-// bounded wait expires.
-func identityHandleGateEnterFor(path string) (func(), bool) {
-	if runtime.GOOS != "windows" {
-		return func() {}, true
-	}
+func (g *identityHandleGateT) enterFor(path string, timeout time.Duration) (func(), bool) {
 	clean := identityGatePath(path)
-	deadline := time.Now().Add(identityProbeTimeout)
-	g := identityHandleGate
+	deadline := time.Now().Add(timeout)
 	g.mu.Lock()
-	for g.hasOverlappingWriterLocked(clean) {
+	for g.hasBlockingWriterForReaderLocked(clean) {
 		wait := time.Until(deadline)
 		if wait <= 0 {
 			g.mu.Unlock()
@@ -2595,31 +2652,47 @@ func identityHandleGateEnterFor(path string) (func(), bool) {
 	}, true
 }
 
-// identityHandleGateEnter takes a shared lease. It is retained for
-// callers without a single directory path; it scopes the lease to
-// the filesystem root so it overlaps every reset directory and
-// therefore waits out any in-flight reset.
-func identityHandleGateEnter() (func(), bool) {
-	return identityHandleGateEnterFor(filepath.VolumeName(filepath.Clean(os.TempDir())) + string(filepath.Separator))
+func (g *identityHandleGateT) enterGlobal(timeout time.Duration) (func(), bool) {
+	deadline := time.Now().Add(timeout)
+	g.mu.Lock()
+	for g.hasAnyWriterLocked() {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			g.mu.Unlock()
+			return nil, false
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+			return nil, false
+		}
+		g.mu.Lock()
+	}
+	g.globalReaders++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.globalReaders--
+			g.broadcastLocked()
+			g.mu.Unlock()
+		})
+	}, true
 }
 
-// identityHandleGateAcquireExclusiveFor waits until no identity
-// handles are in flight on storeDir (or a descendant) and blocks
-// new overlapping readers until the returned release runs. It
-// returns ok=false when overlapping readers do not drain within
-// timeout. Readers on unrelated directories do not delay it.
-func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duration) (func(), bool) {
-	if runtime.GOOS != "windows" {
-		return func() {}, true
-	}
+func (g *identityHandleGateT) acquireExclusiveFor(storeDir string, timeout time.Duration) (func(), bool) {
 	clean := identityGatePath(storeDir)
 	deadline := time.Now().Add(timeout)
-	g := identityHandleGate
 	g.mu.Lock()
 	if g.writers == nil {
 		g.writers = map[string]struct{}{}
 	}
-	for g.hasOverlappingWriterLocked(clean) || g.hasOverlappingReaderLocked(clean) {
+	for g.hasOverlappingWriterLocked(clean) || g.hasBlockingReaderForWriterLocked(clean) {
 		wait := time.Until(deadline)
 		if wait <= 0 {
 			g.mu.Unlock()
@@ -2649,12 +2722,84 @@ func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duratio
 	}, true
 }
 
+func (g *identityHandleGateT) acquireExclusiveGlobal(timeout time.Duration) (func(), bool) {
+	deadline := time.Now().Add(timeout)
+	g.mu.Lock()
+	for g.hasAnyWriterLocked() || g.hasAnyReaderLocked() {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			g.mu.Unlock()
+			return nil, false
+		}
+		changed := g.changed
+		g.mu.Unlock()
+		timer := time.NewTimer(wait)
+		select {
+		case <-changed:
+			timer.Stop()
+		case <-timer.C:
+			return nil, false
+		}
+		g.mu.Lock()
+	}
+	g.globalWriters++
+	g.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			g.mu.Lock()
+			g.globalWriters--
+			g.broadcastLocked()
+			g.mu.Unlock()
+		})
+	}, true
+}
+
+// identityHandleGateEnterFor takes a shared lease for path unless a
+// reset holds the gate exclusively for path, an ancestor of path, or
+// process-wide. It returns ok=false when a blocking reset is in
+// flight and the bounded wait expires.
+func identityHandleGateEnterFor(path string) (func(), bool) {
+	if runtime.GOOS != "windows" {
+		return func() {}, true
+	}
+	return identityHandleGate.enterFor(path, identityProbeTimeout)
+}
+
+// identityHandleGateEnter takes a process-wide shared lease. It is
+// retained for callers without a single directory path; it conflicts
+// with every path-scoped or process-wide exclusive reset lease.
+func identityHandleGateEnter() (func(), bool) {
+	if runtime.GOOS != "windows" {
+		return func() {}, true
+	}
+	return identityHandleGate.enterGlobal(identityProbeTimeout)
+}
+
+// identityHandleGateAcquireExclusiveFor waits until no identity
+// handles are in flight on storeDir (or a descendant, or
+// process-wide) and blocks new readers on storeDir (or a descendant)
+// until the returned release runs. Ancestor-only readers and readers
+// on unrelated directories do not delay it. Writer-to-writer overlap
+// remains symmetric. It returns ok=false when blocking leases do not
+// drain within timeout.
+func identityHandleGateAcquireExclusiveFor(storeDir string, timeout time.Duration) (func(), bool) {
+	if runtime.GOOS != "windows" {
+		return func() {}, true
+	}
+	return identityHandleGate.acquireExclusiveFor(storeDir, timeout)
+}
+
 // identityHandleGateAcquireExclusive waits for all identity
-// handles process-wide. It is retained for tests and callers
-// without a store directory; production resets use
+// handles process-wide and blocks new readers and writers until
+// released. It is retained for tests and callers without a store
+// directory; production resets use
 // identityHandleGateAcquireExclusiveFor.
 func identityHandleGateAcquireExclusive(timeout time.Duration) (func(), bool) {
-	return identityHandleGateAcquireExclusiveFor(filepath.VolumeName(filepath.Clean(os.TempDir()))+string(filepath.Separator), timeout)
+	if runtime.GOOS != "windows" {
+		return func() {}, true
+	}
+	return identityHandleGate.acquireExclusiveGlobal(timeout)
 }
 func sameLiveFilesystemTarget(pathA, pathB string) bool {
 	same, _ := sameLiveFilesystemTargetE(pathA, pathB)
@@ -2816,39 +2961,83 @@ func sameLiveStoreTargetBounded(candidateStoreDir, storeDir string, deadline tim
 	})
 }
 
+func sameResettingLiveTargetE(candidate *storeReservation, storeDir string) (same, storeBothExisted, jsBothExisted bool, err error) {
+	candStore, _ := cleanStorePath(candidate.storeDir)
+	callStore, _ := cleanStorePath(storeDir)
+	if same, both, err := sameLiveFilesystemTargetStatusE(candStore, callStore); err != nil {
+		if plausible, perr := candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+			return false, false, false, err
+		}
+	} else {
+		storeBothExisted = both
+		if same {
+			return true, true, false, nil
+		}
+	}
+	primaryCandJS := storeJetstreamPath(candidate.storeDir)
+	callJS := storeJetstreamPath(storeDir)
+	var seen [3]string
+	nSeen := 0
+	for _, candJS := range [3]string{primaryCandJS, candidate.jetstreamPath, resetTargetPath(candidate)} {
+		if candJS == "" {
+			continue
+		}
+		dup := false
+		for i := range nSeen {
+			if seen[i] == candJS {
+				dup = true
+				break
+			}
+		}
+		if dup {
+			continue
+		}
+		seen[nSeen] = candJS
+		nSeen++
+		if same, both, err := sameLiveFilesystemTargetStatusE(candJS, callJS); err != nil {
+			// Fail closed only when the pair could plausibly
+			// denote the same store: exact equality, a shared
+			// existing ancestor with fold- or
+			// normalization-equal suffixes, or an equal-tail
+			// pair already proven to share an ancestor. An
+			// unrelated store whose paths share neither must
+			// not fail to start because another store's
+			// inspection errored.
+			if plausible, perr := candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
+				return false, storeBothExisted, jsBothExisted, err
+			}
+		} else {
+			if candJS == primaryCandJS {
+				jsBothExisted = both
+			}
+			if same {
+				return true, storeBothExisted, jsBothExisted, nil
+			}
+		}
+	}
+	return false, storeBothExisted, jsBothExisted, nil
+}
+
 func sameReservationTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
 	if candidate.resetting {
-		candStore, _ := cleanStorePath(candidate.storeDir)
-		callStore, _ := cleanStorePath(storeDir)
-		if same, err := sameLiveFilesystemTargetE(candStore, callStore); err != nil {
-			if plausible, perr := candidateSharesPlausibleTarget(candStore, callStore, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
-				return false, err
-			}
-		} else if same {
-			return true, nil
+		same, storeBothExisted, jsBothExisted, err := sameResettingLiveTargetE(candidate, storeDir)
+		if err != nil || same {
+			return same, err
 		}
-		callJS := storeJetstreamPath(storeDir)
-		for _, candJS := range []string{storeJetstreamPath(candidate.storeDir), candidate.jetstreamPath, resetTargetPath(candidate)} {
-			if same, err := sameLiveFilesystemTargetE(candJS, callJS); err != nil {
-				// Fail closed only when the pair could plausibly
-				// denote the same store: exact equality, a shared
-				// existing ancestor with fold- or
-				// normalization-equal suffixes, or an equal-tail
-				// pair already proven to share an ancestor. An
-				// unrelated store whose paths share neither must
-				// not fail to start because another store's
-				// inspection errored.
-				if plausible, perr := candidateSharesPlausibleTarget(candJS, callJS, candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
-					return false, err
-				}
-			} else if same {
-				return true, nil
-			}
+		same, needLiveRecheck, err := sameAbsentResetTargetWithRecheckE(candidate, storeDir, callLogicalJS, storeBothExisted, jsBothExisted)
+		if err != nil || same {
+			return same, err
 		}
-		if same, err := sameAbsentResetTargetE(candidate, storeDir, callLogicalJS); err != nil {
-			return false, err
-		} else if same {
-			return true, nil
+		// Re-run the live identity check only when the absent-target
+		// check observed recreation (or newly live endpoints) across
+		// the mixed-time stats or during parentFoldsCaseE, so
+		// unrelated resetting candidates do not pay double live-stat
+		// overhead on every admission iteration.
+		if needLiveRecheck {
+			same, _, _, err = sameResettingLiveTargetE(candidate, storeDir)
+			if err != nil || same {
+				return same, err
+			}
 		}
 	}
 	if sameStoreDir(candidate.storeDir, storeDir) {
@@ -2905,20 +3094,45 @@ func sameAbsentResetTarget(candidate *storeReservation, storeDir string) bool {
 // identity-inspection failures from the shared-prefix comparison while the
 // candidate is resetting; genuine absence stays a conclusive nonmatch.
 func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLogicalJS string) (bool, error) {
+	same, _, err := sameAbsentResetTargetWithRecheckE(candidate, storeDir, callLogicalJS, false, false)
+	return same, err
+}
+
+func sameAbsentResetTargetWithRecheckE(candidate *storeReservation, storeDir string, callLogicalJS string, storeBothExisted, jsBothExisted bool) (same bool, needLiveRecheck bool, err error) {
 	candStore, _ := cleanStorePath(candidate.storeDir)
 	callStore, _ := cleanStorePath(storeDir)
 	if candStore == "" || callStore == "" {
-		return false, nil
+		return false, false, nil
 	}
 	candJS := storeJetstreamPath(candidate.storeDir)
 	callJS := storeJetstreamPath(storeDir)
 	if candJS == "" || callJS == "" {
-		return false, nil
+		return false, false, nil
 	}
-	_, candStoreErr := os.Stat(candStore)
-	_, callStoreErr := os.Stat(callStore)
-	_, candJSErr := os.Stat(candJS)
-	_, callJSErr := os.Stat(callJS)
+	statFn := sameAbsentResetStatFn
+	_, candStoreErr := statFn(candStore)
+	_, callStoreErr := statFn(callStore)
+	if candStoreErr == nil && errors.Is(callStoreErr, os.ErrNotExist) {
+		_, candStoreErr = statFn(candStore)
+	} else if errors.Is(candStoreErr, os.ErrNotExist) && callStoreErr == nil {
+		if _, err2 := statFn(candStore); err2 == nil {
+			candStoreErr = nil
+			needLiveRecheck = true
+		}
+	}
+	_, candJSErr := statFn(candJS)
+	_, callJSErr := statFn(callJS)
+	if candJSErr == nil && errors.Is(callJSErr, os.ErrNotExist) {
+		_, candJSErr = statFn(candJS)
+	} else if errors.Is(candJSErr, os.ErrNotExist) && callJSErr == nil {
+		if _, err2 := statFn(candJS); err2 == nil {
+			candJSErr = nil
+			needLiveRecheck = true
+		}
+	}
+	if (!storeBothExisted && candStoreErr == nil && callStoreErr == nil) || (!jsBothExisted && candJSErr == nil && callJSErr == nil) {
+		needLiveRecheck = true
+	}
 	// Only a genuine non-existence result counts as absence. Permission or
 	// I/O errors on a live store must not be misread as a removed target
 	// (the same rule probeCaseFolding documents): they can only make the
@@ -2927,7 +3141,7 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 	wrappersAbsent := errors.Is(candStoreErr, os.ErrNotExist) && errors.Is(callStoreErr, os.ErrNotExist)
 	targetsAbsent := errors.Is(candJSErr, os.ErrNotExist) && errors.Is(callJSErr, os.ErrNotExist)
 	if !wrappersAbsent && !targetsAbsent {
-		return false, nil
+		return false, needLiveRecheck, nil
 	}
 	// The caller captured the same logical store before removal when its
 	// jetstream path or its reservation root folds onto the owner's. The
@@ -2961,11 +3175,11 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 		if folds, err := parentFoldsCaseE(pair[0], pair[1]); err != nil {
 			if candidate.resetting {
 				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
-					return false, err
+					return false, false, err
 				}
 			}
 		} else if folds {
-			return true, nil
+			return true, false, nil
 		}
 	}
 	// Fail closed for a resetting owner when the probe could not decide:
@@ -2979,22 +3193,32 @@ func sameAbsentResetTargetE(candidate *storeReservation, storeDir string, callLo
 			if pair[0] == "" || pair[1] == "" || pair[0] == pair[1] {
 				continue
 			}
-			prefixA, missingA := splitExistingPrefix(pair[0])
-			prefixB, missingB := splitExistingPrefix(pair[1])
-			if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+			prefixA, missingA, missingB, same, err := sameSplitExistingPrefixE(pair[0], pair[1])
+			if err != nil {
 				if plausible, perr := candidateSharesPlausibleTarget(pair[0], pair[1], candidate.tail, tailOfStoreDir(storeDir)); shouldFailClosedForIdentityError(plausible, perr) {
-					return false, err
+					return false, false, err
 				}
 				continue
-			} else if !same {
+			}
+			if !same {
 				continue
 			}
 			if probeSpellingAmbiguous(prefixA+missingA, prefixA+missingB) {
-				return true, nil
+				return true, false, nil
 			}
 		}
 	}
-	return false, nil
+	if wrappersAbsent {
+		if _, err2 := statFn(candStore); err2 == nil {
+			needLiveRecheck = true
+		}
+	}
+	if !needLiveRecheck && targetsAbsent {
+		if _, err2 := statFn(candJS); err2 == nil {
+			needLiveRecheck = true
+		}
+	}
+	return false, needLiveRecheck, nil
 }
 
 // sameExistingPrefixIdentity reports whether two resolved existing prefixes
@@ -3034,17 +3258,42 @@ func parentFoldsCase(a, b string) bool {
 	return folds
 }
 
+// sameSplitExistingPrefixE splits paths a and b into their longest
+// existing prefixes and missing suffixes and checks whether the
+// existing prefixes denote the same live directory. If the first
+// check reports distinct prefixes with no error, it re-splits both
+// paths once and re-checks when either prefix changed (closing the
+// window where a concurrent MkdirAll advances one path's prefix past
+// the other's while the child remains absent).
+func sameSplitExistingPrefixE(a, b string) (prefixA, missingA, missingB string, same bool, err error) {
+	prefixA, missingA = splitExistingPrefix(a)
+	prefixB, missingB := splitExistingPrefix(b)
+	same, err = sameExistingPrefixIdentityE(prefixA, prefixB)
+	if same || err != nil {
+		return prefixA, missingA, missingB, same, err
+	}
+	nextPrefixA, nextMissingA := splitExistingPrefix(a)
+	nextPrefixB, nextMissingB := splitExistingPrefix(b)
+	if nextPrefixA == prefixA && nextPrefixB == prefixB {
+		return prefixA, missingA, missingB, false, nil
+	}
+	prefixA, missingA = nextPrefixA, nextMissingA
+	prefixB, missingB = nextPrefixB, nextMissingB
+	same, err = sameExistingPrefixIdentityE(prefixA, prefixB)
+	return prefixA, missingA, missingB, same, err
+}
+
 // parentFoldsCaseE is parentFoldsCase plus an error return for unexpected
 // identity-inspection failures while comparing the existing prefixes.
 func parentFoldsCaseE(a, b string) (bool, error) {
 	if a == b {
 		return true, nil
 	}
-	prefixA, missingA := splitExistingPrefix(a)
-	prefixB, missingB := splitExistingPrefix(b)
-	if same, err := sameExistingPrefixIdentityE(prefixA, prefixB); err != nil {
+	prefixA, missingA, missingB, same, err := sameSplitExistingPrefixE(a, b)
+	if err != nil {
 		return false, err
-	} else if !same {
+	}
+	if !same {
 		return false, nil
 	}
 	if missingA == missingB {
