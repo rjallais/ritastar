@@ -537,6 +537,10 @@ func probeDeadlineFor(deadline time.Time) time.Time {
 type identityProbeResult struct {
 	same bool
 	err  error
+	// info carries the handle-derived FileInfo captured by a bounded
+	// single-path identity stat (see statDirForIdentityBounded); nil for
+	// every other probe kind.
+	info os.FileInfo
 	// liveStoreDir/liveJSPath carry the live alias resolutions a
 	// reserveStore candidate probe captured before its comparison ran
 	// (see liveAliasPathsBounded); empty for every other probe kind.
@@ -1669,7 +1673,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	// Handle-derived (see statDirForIdentity): watchInfo is retained in
 	// storePublicationWatcherInfo and compared under storeReserveMu,
 	// where a lazy Windows os.Stat result would do filesystem I/O.
-	freshInfo, freshErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
+	freshInfo, freshErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), deadline)
 	watchInfo := os.FileInfo(nil)
 	if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 		watchInfo = freshInfo
@@ -1713,7 +1717,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
 		preAliasCapture = captureAliasMutationLocked(publishJS)
 		storeReserveMu.Unlock()
-		freshInfo, freshErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
+		freshInfo, freshErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), deadline)
 		watchInfo = nil
 		if freshErr == nil && freshInfo != nil && freshInfo.IsDir() {
 			watchInfo = freshInfo
@@ -2139,7 +2143,16 @@ type storeReservation struct {
 	jetstreamPath string
 }
 
-func storeReservationKey(storeDir string) (string, os.FileInfo) {
+// storeReservationKeyBounded is storeReservationKey with every
+// identity open/stat executed inside the bounded identity-probe pool
+// (see statDirForIdentityBounded) under deadline. A probe timeout or
+// budget exhaustion returns that error with an empty key: the caller
+// fails closed (busy) instead of waiting unbounded on a stalled
+// handle operation or reaching the plain-stat fallback past the
+// stall. Conclusive filesystem outcomes keep storeReservationKey's
+// exact semantics, including the nil-info plain-stat fallback for
+// non-probe-budget failures.
+func storeReservationKeyBounded(storeDir string, deadline time.Time) (string, os.FileInfo, error) {
 	clean := filepath.Clean(storeDir)
 	// Handle-derived stats only (see statDirForIdentity): the returned
 	// FileInfo may later be compared under storeReserveMu, where a lazy
@@ -2147,21 +2160,68 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 	// handle stat fails but os.Stat still proves a directory, keep the
 	// same key with nil info (the existing unresolvable-identity
 	// fallback) instead of returning a lazy FileInfo.
-	if info, err := statDirForIdentityFn(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
-		return filepath.Join(clean, "jetstream") + "\x00.", info
+	if info, err := statDirForIdentityBounded(filepath.Join(clean, "jetstream"), deadline); err == nil && info.IsDir() {
+		return filepath.Join(clean, "jetstream") + "\x00.", info, nil
+	} else if err != nil && isIdentityProbeBudgetErr(err) {
+		return "", nil, err
 	} else if err == nil || !errors.Is(err, os.ErrNotExist) {
+		if plain, perr := os.Stat(filepath.Join(clean, "jetstream")); perr == nil && plain.IsDir() {
+			return filepath.Join(clean, "jetstream") + "\x00.", nil, nil
+		}
+	}
+	for dir := clean; ; dir = filepath.Dir(dir) {
+		if info, err := statDirForIdentityBounded(dir, deadline); err == nil && info.IsDir() {
+			child, relErr := filepath.Rel(dir, clean)
+			if relErr != nil {
+				return clean, nil, nil
+			}
+			return filepath.Clean(dir) + "\x00" + child, info, nil
+		} else if err != nil && isIdentityProbeBudgetErr(err) {
+			return "", nil, err
+		} else if err == nil || !errors.Is(err, os.ErrNotExist) {
+			if plain, perr := os.Stat(dir); perr == nil && plain.IsDir() {
+				child, relErr := filepath.Rel(dir, clean)
+				if relErr != nil {
+					return clean, nil, nil
+				}
+				return filepath.Clean(dir) + "\x00" + child, nil, nil
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return clean, nil, nil
+		}
+	}
+}
+
+// storeReservationKey derives the reservation key for storeDir.
+// Callers with a startup deadline use storeReservationKeyBounded so
+// a stalled identity open/stat fails closed within that deadline;
+// this wrapper (no deadline context) bounds each stat by
+// identityProbeTimeout and, on a probe-budget failure, completes
+// the lookup synchronously with the pre-bounded semantics instead
+// of returning a key a caller could misread as confirmed.
+func storeReservationKey(storeDir string) (string, os.FileInfo) {
+	clean := filepath.Clean(storeDir)
+	key, info, err := storeReservationKeyBounded(storeDir, time.Now().Add(identityProbeTimeout))
+	if err == nil {
+		return key, info
+	}
+	if info, serr := statDirForIdentityFn(filepath.Join(clean, "jetstream")); serr == nil && info.IsDir() {
+		return filepath.Join(clean, "jetstream") + "\x00.", info
+	} else if serr == nil || !errors.Is(serr, os.ErrNotExist) {
 		if plain, perr := os.Stat(filepath.Join(clean, "jetstream")); perr == nil && plain.IsDir() {
 			return filepath.Join(clean, "jetstream") + "\x00.", nil
 		}
 	}
 	for dir := clean; ; dir = filepath.Dir(dir) {
-		if info, err := statDirForIdentityFn(dir); err == nil && info.IsDir() {
+		if info, serr := statDirForIdentityFn(dir); serr == nil && info.IsDir() {
 			child, relErr := filepath.Rel(dir, clean)
 			if relErr != nil {
 				return clean, nil
 			}
 			return filepath.Clean(dir) + "\x00" + child, info
-		} else if err == nil || !errors.Is(err, os.ErrNotExist) {
+		} else if serr == nil || !errors.Is(serr, os.ErrNotExist) {
 			if plain, perr := os.Stat(dir); perr == nil && plain.IsDir() {
 				child, relErr := filepath.Rel(dir, clean)
 				if relErr != nil {
@@ -2483,6 +2543,42 @@ func statDirForIdentity(path string) (os.FileInfo, error) {
 // Lookups that cannot proceed return errIdentityProbeBusy.
 func statDirForIdentityGated(path string) (os.FileInfo, error) {
 	return statDirForIdentityMode(path, true)
+}
+
+// statDirForIdentityBounded runs one handle-derived identity stat
+// (statDirForIdentityFn, looked up per call so test swaps stay
+// race-free) inside the bounded, coalesced identity-probe pool. The
+// caller gets its deadline back: a stalled open/stat on a hung mount
+// returns errIdentityProbeTimeout (or errIdentityProbeBusy when the
+// probe budget is exhausted) instead of blocking the caller
+// indefinitely, and the plain-stat fallback in callers is never
+// reached past a stall. The leader goroutine keeps its pool slot
+// until the underlying stat returns, so outstanding filesystem calls
+// stay bounded by identityProbeSem. Coalesced followers observe the
+// leader's FileInfo. On any error the returned FileInfo is nil.
+func statDirForIdentityBounded(path string, deadline time.Time) (os.FileInfo, error) {
+	statFn := statDirForIdentityFn
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("stat", path, ""), dedupeProbePaths([]string{path}), deadline, func() (identityProbeResult, error) {
+		info, serr := statFn(path)
+		if serr != nil {
+			return identityProbeResult{}, serr
+		}
+		return identityProbeResult{info: info}, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.info, nil
+}
+
+// isIdentityProbeBudgetErr reports whether err is a bounded-probe
+// budget failure (timeout or exhausted pool) rather than a conclusive
+// filesystem outcome. Such failures prove nothing about the target:
+// callers must fail closed instead of falling back to a plain stat
+// (which would stall on the same path) or treating the target as
+// absent/different.
+func isIdentityProbeBudgetErr(err error) bool {
+	return errors.Is(err, errIdentityProbeTimeout) || errors.Is(err, errIdentityProbeBusy)
 }
 
 func statDirForIdentityMode(path string, gated bool) (os.FileInfo, error) {
@@ -4134,6 +4230,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		port = server.RANDOM_PORT
 	}
 	timeout := cmp.Or(cfg.ReadyTimeout, 10*time.Second)
+	// startDeadline bounds the synchronous identity lookups in Start
+	// (initial key discovery and final publication) so a stalled
+	// handle open/stat fails closed within the caller's startup
+	// budget instead of blocking indefinitely (review 6531185770).
+	startDeadline := time.Now().Add(timeout)
 
 	var reservation *storeReservation
 	var reservationKey string
@@ -4247,7 +4348,11 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		}
 		storeDir = absStoreDir
 		var reservationInfo os.FileInfo
-		reservationKey, reservationInfo = storeReservationKey(storeDir)
+		var keyErr error
+		reservationKey, reservationInfo, keyErr = storeReservationKeyBounded(storeDir, startDeadline)
+		if keyErr != nil {
+			return nil, fmt.Errorf("%w: %w: %s", errStoreBusy, keyErr, storeDir)
+		}
 		var err error
 		acquiredKey := reservationKey
 		reservation, releaseStore, acquiredKey, err = reserveStore(reservationKey, reservationInfo, timeout, storeDir)
@@ -4453,9 +4558,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if resolvedDir != storeDir {
 			// Handle-derived (see statDirForIdentity): this info is
 			// assigned to the reservation under storeReserveMu below.
-			info, statErr := statDirForIdentityFn(filepath.Join(resolvedDir, "jetstream"))
+			info, statErr := statDirForIdentityBounded(filepath.Join(resolvedDir, "jetstream"), startDeadline)
 			if statErr != nil {
-				return nil, fmt.Errorf("%w: %s", errStoreBusy, resolvedDir)
+				return nil, fmt.Errorf("%w: %w: %s", errStoreBusy, statErr, resolvedDir)
 			}
 			newKey, newInfo := storeReservationKey(resolvedDir)
 			if newKey != reservationKey {
@@ -4516,7 +4621,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// a concurrent retry (including after timeout while init/shutdown is
 		// still running) contends with this owner instead of bypassing it.
 		if reservation != nil {
-			newKey, newInfo := storeReservationKey(storeDir)
+			newKey, newInfo, keyErr := storeReservationKeyBounded(storeDir, startDeadline)
+			if keyErr != nil {
+				return nil, fmt.Errorf("%w: %w: %s", errStoreBusy, keyErr, storeDir)
+			}
 			if newInfo == nil {
 				return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
 			}
@@ -4669,7 +4777,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// compared under storeReserveMu in the commit scan
 					// and stored on the reservation, so it must never be
 					// a lazy Windows os.Stat result.
-					freshJSInfo, freshJSErr = statDirForIdentityFn(filepath.Join(storeDir, "jetstream"))
+					freshJSInfo, freshJSErr = statDirForIdentityBounded(filepath.Join(storeDir, "jetstream"), pubDeadline)
 					if freshJSErr == nil {
 						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
 							if attempt == 3 {

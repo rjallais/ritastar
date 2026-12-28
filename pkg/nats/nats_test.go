@@ -6468,3 +6468,184 @@ func TestTargetProbeResetRevSeparatesCoalescing(t *testing.T) {
 	t.Run("Bounded", func(t *testing.T) { runVariant(t, false) })
 	t.Run("BoundedLive", func(t *testing.T) { runVariant(t, true) })
 }
+
+// Regression (CodeRabbit 6531185770 architecture Minor): initial key
+// discovery and final publication identity stats must run inside the
+// bounded identity-probe pool. A stalled handle open/stat (the plain
+// os.Stat fallback would return) must fail closed within the caller's
+// deadline instead of blocking startup indefinitely, and must not
+// fall through to the plain-stat fallback past the stall.
+func TestStoreReservationKeyBoundedStalledStatFailsClosed(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook. The
+	// hook itself gates on the test's release channel (never swapped
+	// back while a leader may read it), and the leader signals entry
+	// so the timeout path is exercised with the stall actually live.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origStat := statDirForIdentityFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	start := time.Now()
+	key, info, err := storeReservationKeyBounded(store, time.Now().Add(80*time.Millisecond))
+	if key != "" || info != nil {
+		t.Fatalf("storeReservationKeyBounded stalled = (%q, %v), want empty key and nil info (no plain-stat fallback)", key, info)
+	}
+	if !errors.Is(err, errIdentityProbeTimeout) && !errors.Is(err, errIdentityProbeBusy) {
+		t.Fatalf("storeReservationKeyBounded stalled err = %v, want probe timeout/busy", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("storeReservationKeyBounded stalled took %v, want < 1s (bounded)", elapsed)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled leader never entered the identity stat hook")
+	}
+	// A conclusive stat still returns the handle-derived identity.
+	// Release the stall and let the hook pass through (closed) so
+	// the leader completes against the real stat.
+	release()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+	key, info, err = storeReservationKeyBounded(store, time.Now().Add(2*time.Second))
+	if err != nil {
+		t.Fatalf("storeReservationKeyBounded err = %v, want nil", err)
+	}
+	if key != storeJS+"\x00." || info == nil || !info.IsDir() {
+		t.Fatalf("storeReservationKeyBounded = (%q, %v), want jetstream key with dir info", key, info)
+	}
+}
+
+// Regression (CodeRabbit 6531185770 architecture Minor): Start must
+// fail closed promptly when the final publication identity stat
+// stalls, instead of blocking past ReadyTimeout on a synchronous
+// handle operation. The reservation is released on the error path
+// (deferred release), so a retry after unblocking succeeds.
+func TestStartFailsClosedWhenPublicationStatStalls(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook. The
+	// hook gates publication-phase stats on the test's release
+	// channel and signals entry; it is never swapped back while a
+	// leader may read it.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origStat := statDirForIdentityFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	var calls atomic.Int64
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		n := calls.Add(1)
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		// Stall only the publication-phase stats: the initial key
+		// discovery (call 1) and reserveStore freshRoot (call 2)
+		// proceed so Start reaches publication. Later stats stall.
+		if n >= 3 {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-unblock
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	start := time.Now()
+	srv, serr := Start(Config{
+		StoreDir:     store,
+		ReadyTimeout: 300 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if srv != nil {
+		_ = srv.Close()
+	}
+	if serr == nil {
+		t.Fatal("Start with stalled publication stat err = nil, want fail-closed error")
+	}
+	if !errors.Is(serr, errStoreBusy) && !errors.Is(serr, errIdentityProbeTimeout) && !errors.Is(serr, errIdentityProbeBusy) {
+		t.Fatalf("Start with stalled publication stat err = %v, want errStoreBusy or probe budget error", serr)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("Start with stalled publication stat took %v, want bounded (< 3s)", elapsed)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled publication leader never entered the identity stat hook")
+	}
+	// Drain stalled leaders; the hook then passes through (closed).
+	release()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+}
