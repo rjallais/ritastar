@@ -6729,6 +6729,295 @@ func TestReserveStoreBoundedFreshRootStallFailsClosed(t *testing.T) {
 	releaseStore()
 }
 
+// Regression (CodeRabbit 6533145481 Major 5076106092): reserveStore's
+// fresh-root stat must not coalesce onto a same-path leader that
+// started before the caller's captured alias-mutation state. A leader
+// paused across a concurrent replacement would otherwise hand back
+// the retired identity while every counter check still passes (no
+// counter advances after the capture), admitting a second reservation
+// over the replacement store. The scoped key must force a fresh stat
+// inside the caller's window; same-scope callers still coalesce.
+func TestReserveStoreFreshRootStatScopedToCapture(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	origStat := statDirForIdentityFn
+	var calls atomic.Int64
+	entered := make(chan struct{}, 4)
+	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	releaseStat := func() { unblockOnce.Do(func() { close(unblock) }) }
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		n := calls.Add(1)
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		if n == 1 {
+			// Only the stale leader stalls; later executions run the
+			// real stat so the scoped caller observes the replacement.
+			<-unblock
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		releaseStat()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	// Stale leader: an unscoped stat of the jetstream path that starts
+	// (and pauses) before the reserveStore caller captures its state.
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, lerr := statDirForIdentityBounded(storeJS, time.Now().Add(5*time.Second))
+		leaderDone <- lerr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stale stat leader never entered the identity stat hook")
+	}
+	// reserveStore's fresh-root stat targets the reservation root,
+	// which for this key is the jetstream path itself.
+	root, _, _ := strings.Cut(key, "\x00")
+	if root != storeJS {
+		t.Fatalf("reservation root = %q, want %q", root, storeJS)
+	}
+	resDone := make(chan error, 1)
+	go func() {
+		res, release, _, rerr := reserveStore(key, info, 5*time.Second, store)
+		if release != nil {
+			release()
+		}
+		if res != nil {
+			// Granted: release already ran above via releaseStore.
+		}
+		resDone <- rerr
+	}()
+	// The scoped fresh-root stat must start its own execution while
+	// the stale leader is still paused.
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scoped fresh-root stat joined the stale leader instead of starting fresh")
+	}
+	releaseStat()
+	select {
+	case rerr := <-resDone:
+		if rerr != nil {
+			t.Fatalf("reserveStore err = %v, want nil", rerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reserveStore never returned")
+	}
+	select {
+	case lerr := <-leaderDone:
+		if lerr != nil {
+			t.Fatalf("stale leader err = %v, want nil", lerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stale leader never returned")
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("identity stat executions = %d, want >= 2 (scoped stat must not join the stale leader)", got)
+	}
+}
+
+// Regression (CodeRabbit 6533145481 Major 5076106100): the logical
+// JetStream path resolution inside reserveStore must run inside the
+// bounded probe pool under the admission deadline. A stalled walk
+// must fail closed (busy) promptly instead of blocking admission
+// past the deadline, and must release the admission hold taken for
+// the snapshot.
+func TestReserveStoreBoundedLogicalPathStallFailsClosed(t *testing.T) {
+	// Not parallel: swaps process-wide logicalJetstreamPathFn seam.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	origResolve := logicalJetstreamPathFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	releaseResolve := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	logicalJetstreamPathFn = func(dir string) string {
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return origResolve(dir)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return origResolve(dir)
+	}
+	t.Cleanup(func() {
+		releaseResolve()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		logicalJetstreamPathFn = origResolve
+	})
+	start := time.Now()
+	_, _, _, err := reserveStore(key, info, 120*time.Millisecond, store)
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore stalled logical path err = %v, want errStoreBusy", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("reserveStore stalled logical path took %v, want bounded (< 2s)", elapsed)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled logical-path leader never entered the resolver hook")
+	}
+	// No admission hold may leak on this path: after the stalled
+	// leader drains, a successful admission + release leaves no hold.
+	releaseResolve()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+	_, releaseStore, _, err := reserveStore(key, info, 2*time.Second, store)
+	if err != nil {
+		t.Fatalf("reserveStore after drain err = %v, want nil", err)
+	}
+	releaseStore()
+	wantTarget := logicalJetstreamPath(store)
+	storeReserveMu.Lock()
+	holds := storeAliasMutationAdmissionHolds[wantTarget]
+	storeReserveMu.Unlock()
+	if holds != 0 {
+		t.Fatalf("admission holds for %q = %d, want 0 (no leaked hold)", wantTarget, holds)
+	}
+}
+
+// Regression (CodeRabbit 6533145481 Minor 5076106116): the
+// probe-budget early return in reserveStore must release the
+// admission hold taken for the snapshot. The leaked hold permanently
+// retained the target's scoped revision entry and blocked its
+// retirement even after later admissions completed.
+func TestReserveStoreReleasesAdmissionHoldOnProbeBudgetError(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	origStat := statDirForIdentityFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	_, _, _, err := reserveStore(key, info, 80*time.Millisecond, store)
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore stalled err = %v, want errStoreBusy", err)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled fresh-root leader never entered the identity stat hook")
+	}
+	// Drain the stalled leader, then run a successful admission and
+	// release it: no admission hold may remain for the target.
+	release()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+	_, releaseStore, _, err := reserveStore(key, info, 2*time.Second, store)
+	if err != nil {
+		t.Fatalf("reserveStore after drain err = %v, want nil", err)
+	}
+	releaseStore()
+	wantTarget := logicalJetstreamPath(store)
+	storeReserveMu.Lock()
+	holds := storeAliasMutationAdmissionHolds[wantTarget]
+	_, revPresent := storeAliasMutationRevByTarget[wantTarget]
+	storeReserveMu.Unlock()
+	if holds != 0 {
+		t.Fatalf("admission holds for %q = %d, want 0 (hold leaked on probe-budget return)", wantTarget, holds)
+	}
+	if revPresent {
+		t.Fatalf("scoped revision for %q still present, want retired after last hold released", wantTarget)
+	}
+}
+
 // Regression (CodeRabbit 6532178308 Minor 5075333523): an unrelated
 // resetting candidate whose resetRev advances during the publication
 // window must not exhaust the publisher's retries. The changed

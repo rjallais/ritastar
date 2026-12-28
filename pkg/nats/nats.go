@@ -520,6 +520,7 @@ var (
 	sameLiveFilesystemTargetFn = sameLiveFilesystemTargetE
 	sameReservationTargetFn    = sameReservationTargetE
 	statDirForIdentityFn       = statDirForIdentityGated
+	logicalJetstreamPathFn     = logicalJetstreamPath
 	sameAbsentResetStatFn      = os.Stat
 )
 
@@ -2634,8 +2635,19 @@ func statDirForIdentityGated(path string) (os.FileInfo, error) {
 // stay bounded by identityProbeSem. Coalesced followers observe the
 // leader's FileInfo. On any error the returned FileInfo is nil.
 func statDirForIdentityBounded(path string, deadline time.Time) (os.FileInfo, error) {
+	return statDirForIdentityBoundedScoped(path, deadline, "")
+}
+
+// statDirForIdentityBoundedScoped is statDirForIdentityBounded with an
+// extra coalescing scope: the probe key includes scope, so a caller
+// whose freshness window (captured alias-mutation state) began after
+// an older same-path leader started cannot join that leader and
+// consume an identity captured before its window opened. An empty
+// scope preserves the historical path-only coalescing. Per-path probe
+// accounting is unchanged: scope rides outside the accounted paths.
+func statDirForIdentityBoundedScoped(path string, deadline time.Time, scope string) (os.FileInfo, error) {
 	statFn := statDirForIdentityFn
-	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("stat", path, ""), dedupeProbePaths([]string{path}), deadline, func() (identityProbeResult, error) {
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("stat", path, scope), dedupeProbePaths([]string{path}), deadline, func() (identityProbeResult, error) {
 		info, serr := statFn(path)
 		if serr != nil {
 			return identityProbeResult{}, serr
@@ -2646,6 +2658,35 @@ func statDirForIdentityBounded(path string, deadline time.Time) (os.FileInfo, er
 		return nil, err
 	}
 	return res.info, nil
+}
+
+// admissionStatScope renders a captured alias-mutation state as the
+// coalescing scope for reserveStore's fresh-root stat. The capture's
+// process-wide counter alone separates every freshness window: it is
+// monotonic and never retired, and every backing-identity publication
+// (including one through a filesystem alias) advances it, so two
+// windows with different captures can never share a stat leader and a
+// window can never join a leader started before its capture.
+func admissionStatScope(capture aliasMutationCapture) string {
+	return strconv.FormatUint(capture.globalRev, 10)
+}
+
+// logicalJetstreamPathBounded resolves logicalJetstreamPathFn inside
+// the bounded identity-probe pool under deadline, mirroring
+// liveAliasPathsBounded. A stalled symlink walk under storeDir fails
+// with errIdentityProbeTimeout/errIdentityProbeBusy instead of
+// blocking the caller past its deadline; callers fail closed (busy)
+// on either. The resolved path rides the shared probe result, so
+// coalesced followers observe the leader's resolution.
+func logicalJetstreamPathBounded(storeDir string, deadline time.Time) (string, error) {
+	resolveFn := logicalJetstreamPathFn
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("logicaljs", storeDir, ""), dedupeProbePaths([]string{storeDir, filepath.Join(storeDir, "jetstream")}), deadline, func() (identityProbeResult, error) {
+		return identityProbeResult{liveJSPath: resolveFn(storeDir)}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.liveJSPath, nil
 }
 
 // isIdentityProbeBudgetErr reports whether err is a bounded-probe
@@ -3914,7 +3955,21 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			}
 		}
 		root, tail, _ := strings.Cut(dir, "\x00")
-		logicalJS := logicalJetstreamPath(storeDir)
+		// The logical-path walk (Lstat/Readlink/EvalSymlinks) must not
+		// wait past the admission deadline on a stalled mount: resolve
+		// it inside the bounded probe pool, failing closed (busy) on a
+		// probe timeout or budget exhaustion. The first-attempt
+		// handling mirrors the fresh-root stat below: a zero-timeout
+		// caller whose deadline already expired still gets one bounded
+		// attempt instead of an instant timeout.
+		logicalJSDeadline := deadline
+		if !waited && !probed && !retried && !deadline.After(time.Now()) {
+			logicalJSDeadline = time.Now().Add(identityProbeTimeout)
+		}
+		logicalJS, logicalJSErr := logicalJetstreamPathBounded(storeDir, logicalJSDeadline)
+		if logicalJSErr != nil {
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
 		storeReserveMu.Lock()
 		preStatRev := reservationsRevForKey(dir)
 		preStatAliasCapture := captureAdmissionAliasMutationLocked(logicalJS)
@@ -3934,11 +3989,20 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// existing ancestor can be a file only on a corrupt store path)
 		// falls back to os.Stat's outcome so freshRootErr keeps its
 		// previous meaning.
-		freshRoot, freshRootErr := statDirForIdentityBounded(root, freshRootDeadline)
+		// Scope the stat's coalescing by the captured alias-mutation
+		// state: a same-path leader started before the capture may
+		// return an identity from before a concurrent reset replaced
+		// the directory, and the counter revalidation below cannot
+		// detect that (no counter advances after the capture). The
+		// scoped key forces a stat that starts inside this window.
+		freshRoot, freshRootErr := statDirForIdentityBoundedScoped(root, freshRootDeadline, admissionStatScope(preStatAliasCapture))
 		if isIdentityProbeBudgetErr(freshRootErr) {
 			// The bounded lookup timed out or exhausted the probe
 			// budget: fail closed (busy) without entering the
 			// synchronous plain-stat fallback past the stall.
+			storeReserveMu.Lock()
+			releaseAliasMutationAdmissionHoldLocked(logicalJS)
+			storeReserveMu.Unlock()
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 		if freshRootErr != nil && !errors.Is(freshRootErr, os.ErrNotExist) {
@@ -3964,8 +4028,18 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// string until publication refreshes it. Retry admission with
 		// the fresh path instead, releasing the capture hold as on the
 		// other retry paths. The recomputation runs outside
-		// storeReserveMu.
-		if currentLogicalJS := logicalJetstreamPath(storeDir); currentLogicalJS != logicalJS {
+		// storeReserveMu, inside the bounded probe pool under the same
+		// fresh-root deadline, so a stalled walk fails closed (busy)
+		// instead of blocking past it; the admission hold is released
+		// on that path too.
+		currentLogicalJS, currentLogicalJSErr := logicalJetstreamPathBounded(storeDir, freshRootDeadline)
+		if currentLogicalJSErr != nil {
+			storeReserveMu.Lock()
+			releaseAliasMutationAdmissionHoldLocked(logicalJS)
+			storeReserveMu.Unlock()
+			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
+		}
+		if currentLogicalJS != logicalJS {
 			storeReserveMu.Lock()
 			releaseAliasMutationAdmissionHoldLocked(logicalJS)
 			storeReserveMu.Unlock()
