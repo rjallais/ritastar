@@ -68,3 +68,32 @@ func TestExtendedLengthPath(t *testing.T) {
 		t.Fatalf("Stat after openDirHandle: info=%v err=%v", info, err)
 	}
 }
+
+// Exercise the native identity open with a real long path
+// (CodeRabbit 6532178308 Minor 5075333510): the extended-length
+// conversion must reach CreateFile, not just the string helper.
+// Skipped when the host cannot create the long directory.
+func TestOpenDirHandleLongPath(t *testing.T) {
+	base := t.TempDir()
+	// Build an absolute path of at least 260 characters with a short
+	// final component so the open target itself is long.
+	longDir := base
+	for len(longDir) < 260 {
+		longDir = filepath.Join(longDir, strings.Repeat("d", 40))
+	}
+	if len(longDir) < 260 {
+		t.Fatalf("constructed path %q too short", longDir)
+	}
+	if err := os.MkdirAll(longDir, 0o755); err != nil {
+		t.Skipf("host cannot create long directory %q: %v", longDir, err)
+	}
+	f, err := openDirHandle(longDir)
+	if err != nil {
+		t.Fatalf("openDirHandle(long path %d chars): %v", len(longDir), err)
+	}
+	info, err := f.Stat()
+	_ = f.Close()
+	if err != nil || !info.IsDir() {
+		t.Fatalf("Stat after openDirHandle(long): info=%v err=%v", info, err)
+	}
+}

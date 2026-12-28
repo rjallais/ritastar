@@ -6649,3 +6649,159 @@ func TestStartFailsClosedWhenPublicationStatStalls(t *testing.T) {
 	closed = true
 	mu.Unlock()
 }
+
+// Regression (CodeRabbit 6532178308 Major 5075333531): reserveStore's
+// fresh-root identity lookup must run inside the bounded probe pool
+// under its admission deadline. A stalled handle open/stat must fail
+// closed (busy) promptly instead of blocking admission past the
+// deadline, and must not fall through to the synchronous plain-stat
+// fallback. Zero-timeout callers keep one immediate attempt.
+func TestReserveStoreBoundedFreshRootStallFailsClosed(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key, info := storeReservationKey(store)
+	origStat := statDirForIdentityFn
+	unblock := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(unblock) }) }
+	entered := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	closed := false
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p != storeJS {
+			return statDirForIdentityGated(p)
+		}
+		mu.Lock()
+		isClosed := closed
+		if !isClosed {
+			wg.Add(1)
+		}
+		mu.Unlock()
+		if isClosed {
+			return statDirForIdentityGated(p)
+		}
+		defer wg.Done()
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-unblock
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		release()
+		wg.Wait()
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		statDirForIdentityFn = origStat
+	})
+	start := time.Now()
+	_, _, _, err := reserveStore(key, info, 80*time.Millisecond, store)
+	if !errors.Is(err, errStoreBusy) {
+		t.Fatalf("reserveStore stalled err = %v, want errStoreBusy", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("reserveStore stalled took %v, want < 1s (bounded)", elapsed)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("stalled fresh-root leader never entered the identity stat hook")
+	}
+	// Zero-timeout callers keep one immediate first attempt: with the
+	// stall released the same call admits promptly.
+	release()
+	wg.Wait()
+	mu.Lock()
+	closed = true
+	mu.Unlock()
+	_, releaseStore, _, err := reserveStore(key, info, 0, store)
+	if err != nil {
+		t.Fatalf("reserveStore zero-timeout err = %v, want nil (immediate first attempt)", err)
+	}
+	releaseStore()
+}
+
+// Regression (CodeRabbit 6532178308 Minor 5075333523): an unrelated
+// resetting candidate whose resetRev advances during the publication
+// window must not exhaust the publisher's retries. The changed
+// candidate is re-proved unrelated outside the mutex and, when
+// revalidated unchanged, publication proceeds; a possible alias
+// keeps resetRev validation and fails closed.
+func TestPublicationUnrelatedResetRevChurnDoesNotExhaustRetries(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	otherKey := otherJS + "\x00."
+	_, releasePub, _, err := reserveStore(publishKey, nil, time.Second, pubStore)
+	if err != nil {
+		t.Fatalf("reserve publisher: %v", err)
+	}
+	defer releasePub()
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRes, releaseOther, _, err := reserveStore(otherKey, otherInfo, time.Second, otherStore)
+	if err != nil {
+		t.Fatalf("reserve other: %v", err)
+	}
+	defer releaseOther()
+	pubInfo, err := statDirForIdentity(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	snapOf := func(res *storeReservation, key, store, js string, info os.FileInfo, rev uint64) reservationSnapshot {
+		return reservationSnapshot{
+			res:           res,
+			key:           key,
+			tail:          ".",
+			resetting:     true,
+			resetRev:      rev,
+			wasReset:      true,
+			hasInfo:       info != nil,
+			info:          info,
+			identity:      identityOf(info),
+			root:          js,
+			storeDir:      store,
+			jetstreamPath: js,
+		}
+	}
+	// Unrelated candidate, resetRev advanced past the snapshot: proven.
+	storeReserveMu.Lock()
+	otherRes.resetting = true
+	otherRes.resetRev = 5
+	storeReserveMu.Unlock()
+	stale := snapOf(otherRes, otherKey, otherStore, otherJS, otherInfo, 1)
+	if !resettingCandidatesProvenUnrelated([]reservationSnapshot{stale}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("unrelated changed resetting candidate not proven unrelated")
+	}
+	// Possible alias (same logical JetStream path): resetRev validation
+	// retained, never proven unrelated.
+	aliasStale := snapOf(otherRes, otherKey, pubStore, pubJS, pubInfo, 1)
+	if resettingCandidatesProvenUnrelated([]reservationSnapshot{aliasStale}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("possible-alias changed candidate proven unrelated (must fail closed)")
+	}
+	// Unchanged candidate: vacuously fine through the same helper.
+	current := snapOf(otherRes, otherKey, otherStore, otherJS, otherInfo, 5)
+	if !resettingCandidatesProvenUnrelated([]reservationSnapshot{current}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {
+		t.Fatal("unchanged resetting candidate rejected")
+	}
+}
