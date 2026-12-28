@@ -1310,6 +1310,7 @@ type reservationSnapshot struct {
 	key           string
 	tail          string
 	resetting     bool
+	resetRev      uint64
 	wasReset      bool
 	hasInfo       bool
 	info          os.FileInfo
@@ -1371,6 +1372,7 @@ func snapshotPublicationCandidateLocked(candKey string, candidate *storeReservat
 		key:           candKey,
 		tail:          candidate.tail,
 		resetting:     candidate.resetting,
+		resetRev:      candidate.resetRev,
 		wasReset:      candidate.wasReset,
 		hasInfo:       candidate.info != nil,
 		info:          candidate.info,
@@ -1391,6 +1393,7 @@ func publicationCandidateSnapshotMatches(snap reservationSnapshot, candidate *st
 		return false
 	}
 	if snap.tail != candidate.tail || snap.resetting != candidate.resetting ||
+		snap.resetRev != candidate.resetRev ||
 		snap.wasReset != candidate.wasReset || snap.identity != candidate.identity ||
 		snap.root != candidate.root || snap.storeDir != candidate.storeDir ||
 		snap.jetstreamPath != candidate.jetstreamPath || snap.hasInfo != (candidate.info != nil) {
@@ -1476,7 +1479,8 @@ func wasResetCandidatesProvenUnrelated(snaps []reservationSnapshot, publishKey, 
 // revalidated by the pre-lock sweep in reserveStore, so the under-lock
 // cache comparison must not require them.
 func sameStoredTargetProbeState(a, b targetProbeState) bool {
-	return a.tail == b.tail && a.resetting == b.resetting && a.root == b.root &&
+	return a.tail == b.tail && a.resetting == b.resetting && a.resetRev == b.resetRev &&
+		a.root == b.root &&
 		a.storeDir == b.storeDir && a.jetstreamPath == b.jetstreamPath &&
 		a.hasInfo == b.hasInfo && a.callLogicalJS == b.callLogicalJS
 }
@@ -1487,6 +1491,7 @@ func sameStoredTargetProbeState(a, b targetProbeState) bool {
 type targetProbeState struct {
 	tail          string
 	resetting     bool
+	resetRev      uint64
 	root          string
 	storeDir      string
 	jetstreamPath string
@@ -1513,6 +1518,7 @@ func snapshotAliasCandidatesLocked() []reservationSnapshot {
 			key:           key,
 			tail:          candidate.tail,
 			resetting:     candidate.resetting,
+			resetRev:      candidate.resetRev,
 			wasReset:      candidate.wasReset,
 			hasInfo:       candidate.info != nil,
 			info:          candidate.info,
@@ -1685,7 +1691,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, resolveErr
 		}
 		storeReserveMu.Lock()
-		if storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS) {
+		if storePublicationEpochs[publishKey] == preEpochs[publishKey] && reservationsRevForKey(publishKey) == preRevs[publishKey] && aliasMutationUnchangedLocked(preAliasCapture, publishJS) && resettingRevisionsUnchangedLocked(candidates) {
 			revs, epochs = watchPublicationAliasesWithInfoLocked(resolved, publishJS, watchInfo)
 			// End the pre-watch: the full registration above now
 			// holds the publish key (watcher count drops back to
@@ -1887,6 +1893,27 @@ func unwatchPublicationAliasesLocked(keys []string) {
 	}
 }
 
+// resettingRevisionsUnchangedLocked reports whether every resetting
+// candidate snapshotted in candidates that is still present in
+// storeReservations remains resetting with the same resetRev.
+// Callers must hold storeReserveMu.
+func resettingRevisionsUnchangedLocked(candidates []reservationSnapshot) bool {
+	for _, snap := range candidates {
+		if !snap.resetting || snap.res == nil {
+			continue
+		}
+		for _, existing := range storeReservations {
+			if existing == snap.res {
+				if !existing.resetting || existing.resetRev != snap.resetRev {
+					return false
+				}
+				break
+			}
+		}
+	}
+	return true
+}
+
 // publicationRevisionsUnchangedLocked reports whether every watched
 // alias revision still equals the revision captured when the
 // snapshot began. Callers must hold storeReserveMu.
@@ -1989,6 +2016,17 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 			return false, nil
 		}
 	}
+	for _, c := range candidates {
+		if c.resetting {
+			storeReserveMu.Lock()
+			unchanged := resettingRevisionsUnchangedLocked(candidates)
+			storeReserveMu.Unlock()
+			if !unchanged {
+				return false, nil
+			}
+			break
+		}
+	}
 	seen := make(map[*storeReservation]publicationSeenState, len(candidates))
 	for _, c := range candidates {
 		if !c.resetting && c.res != nil {
@@ -2074,6 +2112,10 @@ type storeReservation struct {
 	// for the publish of the new identity rather than overwrite the
 	// reservation mid-replacement.
 	resetting bool
+	// resetRev increments under storeReserveMu at each ClearData reset
+	// phase transition so unlocked live probes that straddle removal or
+	// recreation are invalidated and re-run against the new directory.
+	resetRev uint64
 	// wasReset records whether this reservation ever entered a ClearData
 	// reset window. It remains true after resetting clears so release-time
 	// fast paths never assume a pre-reset cached FileInfo still names the
@@ -2386,6 +2428,9 @@ func sameLiveFilesystemTargetStatusE(pathA, pathB string) (same bool, bothExiste
 		return os.SameFile(fiA, fiB), true, nil
 	}
 	fiA, errA := statDirForIdentityGated(pathA)
+	if identityLookupProbe != nil {
+		identityLookupProbe(pathA)
+	}
 	if errA != nil {
 		if isUnexpectedIdentityError(errA) {
 			return false, false, errA
@@ -3521,9 +3566,24 @@ func clearResetIdentity(key string, res *storeReservation) {
 		if jsPath != "" {
 			existing.jetstreamPath = jsPath
 		}
+		existing.resetRev++
 		existing.wasReset = true
 		existing.info = nil
 		existing.identity = identityKey{}
+	}
+	storeReserveMu.Unlock()
+}
+
+// bumpResetRev advances a resetting reservation's resetRev under
+// storeReserveMu after a ClearData filesystem phase transition so
+// concurrent live identity probes invalidate any pre-transition result.
+func bumpResetRev(key string, res *storeReservation) {
+	if res == nil {
+		return
+	}
+	storeReserveMu.Lock()
+	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
+		existing.resetRev++
 	}
 	storeReserveMu.Unlock()
 }
@@ -3868,6 +3928,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 				st := targetProbeState{
 					tail:          candidate.tail,
 					resetting:     candidate.resetting,
+					resetRev:      candidate.resetRev,
 					root:          candidate.root,
 					storeDir:      candidate.storeDir,
 					jetstreamPath: candidate.jetstreamPath,
@@ -4236,6 +4297,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			storeReserveMu.Lock()
 			if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
 				existing.resetting = true
+				existing.resetRev++
 				existing.wasReset = true
 			}
 			storeReserveMu.Unlock()
@@ -4298,12 +4360,20 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 			if err := os.RemoveAll(storeDir); err != nil {
 				return nil, fmt.Errorf("clear NATS store dir %q: %w", storeDir, err)
 			}
+			// Advance resetRev strictly before mkdirStoreDir so any
+			// live probe that opened pre-removal inode 1 and stats
+			// post-recreation inode 2 is guaranteed to observe the
+			// revision change.
+			bumpResetRev(reservationKey, reservation)
 		}
 		// Match the provider's private directory permissions (0700)
 		// instead of choosing more permissive modes for directories
 		// the provider would otherwise create privately.
 		if err := mkdirStoreDir(storeDir, cfg.ClearData && explicitStoreDir); err != nil {
 			return nil, fmt.Errorf("create NATS store dir %q: %w", rawStoreDir, err)
+		}
+		if cfg.ClearData && explicitStoreDir {
+			bumpResetRev(reservationKey, reservation)
 		}
 		if gateRelease != nil {
 			gateRelease()
@@ -4352,6 +4422,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		jetstreamDir := filepath.Join(resolvedDir, "jetstream")
 		if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
 			return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
+		}
+		if cfg.ClearData && explicitStoreDir {
+			bumpResetRev(reservationKey, reservation)
 		}
 		if err := syncDir(resolvedDir); err != nil {
 			return nil, err
@@ -4402,6 +4475,9 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 				jetstreamDir := filepath.Join(resolvedDir, "jetstream")
 				if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
 					return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
+				}
+				if cfg.ClearData && explicitStoreDir {
+					bumpResetRev(reservationKey, reservation)
 				}
 				if err := syncDir(resolvedDir); err != nil {
 					return nil, err
@@ -4548,6 +4624,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							state: targetProbeState{
 								tail:          candidate.tail,
 								resetting:     true,
+								resetRev:      candidate.resetRev,
 								root:          candidate.root,
 								storeDir:      candidate.storeDir,
 								jetstreamPath: candidate.jetstreamPath,
@@ -4663,6 +4740,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							curState := targetProbeState{
 								tail:          candidate.tail,
 								resetting:     true,
+								resetRev:      candidate.resetRev,
 								root:          candidate.root,
 								storeDir:      candidate.storeDir,
 								jetstreamPath: candidate.jetstreamPath,
@@ -4771,6 +4849,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									curState := targetProbeState{
 										tail:          candidate.tail,
 										resetting:     true,
+										resetRev:      candidate.resetRev,
 										root:          candidate.root,
 										storeDir:      candidate.storeDir,
 										jetstreamPath: candidate.jetstreamPath,

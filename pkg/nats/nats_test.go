@@ -6110,3 +6110,286 @@ func TestReserveStoreResettingBindMountRecreatedBetweenStats(t *testing.T) {
 	}
 	defer rel()
 }
+
+// Regression (CodeRabbit 6526749260 Minor 5070999150): if a resetting
+// owner replaces its jetstream directory after a live probe opens the
+// first identity handle (returning same=false while both paths exist),
+// resetRev invalidates the stale probe in both admission and
+// publication so the competing start waits or returns errStoreBusy and
+// never steals publication from the resetting owner.
+func TestResettingLiveProbeRevalidatesResetRevision(t *testing.T) {
+	// Not parallel: swaps process-wide identityLookupProbe and
+	// sameReservationTargetFn hooks and mutates reservation maps.
+	setup := func(t *testing.T) (tmp, realStore, realJS, realKey, aliasStore string, resetRes *storeReservation, releaseReset func()) {
+		t.Helper()
+		tmp, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatalf("EvalSymlinks: %v", err)
+		}
+		realStore = filepath.Join(tmp, "real-store")
+		realJS = filepath.Join(realStore, "jetstream")
+		aliasStore = filepath.Join(tmp, "alias-store")
+		aliasJS := filepath.Join(aliasStore, "jetstream")
+		if err := os.MkdirAll(realJS, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(aliasStore, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realJS, aliasJS); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("symlink creation requires privilege on Windows: %v", err)
+			}
+			t.Fatal(err)
+		}
+		realKey = realJS + "\x00."
+		resetRes = &storeReservation{
+			done:          make(chan struct{}),
+			info:          nil,
+			tail:          ".",
+			resetting:     true,
+			resetRev:      1,
+			identity:      identityKey{},
+			root:          realJS,
+			storeDir:      realStore,
+			jetstreamPath: filepath.Join(tmp, "mount-spelling", "jetstream"),
+		}
+		storeReserveMu.Lock()
+		storeReservations[realKey] = resetRes
+		bumpReservationsRevLocked(realKey)
+		storeReserveMu.Unlock()
+		releaseReset = func() {
+			releaseReservation(realKey, resetRes)
+		}
+		t.Cleanup(releaseReset)
+		return tmp, realStore, realJS, realKey, aliasStore, resetRes, releaseReset
+	}
+
+	t.Run("Admission", func(t *testing.T) {
+		tmp, _, realJS, realKey, aliasStore, resetRes, releaseReset := setup(t)
+		aliasKey, aliasInfo := storeReservationKey(aliasStore)
+
+		var replaced atomic.Bool
+		var replaceErr atomic.Value
+		origProbe := identityLookupProbe
+		identityLookupProbe = func(path string) {
+			if path == realJS && replaced.CompareAndSwap(false, true) {
+				if err := os.Rename(realJS, filepath.Join(tmp, "retired-js")); err != nil {
+					replaceErr.Store(err)
+					return
+				}
+				bumpResetRev(realKey, resetRes)
+				if err := os.MkdirAll(realJS, 0o700); err != nil {
+					replaceErr.Store(err)
+					return
+				}
+				bumpResetRev(realKey, resetRes)
+			}
+		}
+		t.Cleanup(func() {
+			identityLookupProbe = origProbe
+		})
+
+		if _, rel, _, err := reserveStore(aliasKey, aliasInfo, 200*time.Millisecond, aliasStore); !errors.Is(err, errStoreBusy) {
+			if rel != nil {
+				rel()
+			}
+			t.Fatalf("reserveStore across mid-probe replacement err = %v, want errStoreBusy", err)
+		}
+		if err := replaceErr.Load(); err != nil {
+			t.Fatalf("mid-probe replacement failed: %v", err)
+		}
+		if !replaced.Load() {
+			t.Fatal("expected identityLookupProbe to replace realJS")
+		}
+
+		releaseReset()
+		aliasKeyAfter, aliasInfoAfter := storeReservationKey(aliasStore)
+		_, rel, _, err := reserveStore(aliasKeyAfter, aliasInfoAfter, time.Second, aliasStore)
+		if err != nil {
+			t.Fatalf("reserveStore after reset release failed: %v", err)
+		}
+		defer rel()
+	})
+
+	t.Run("Publication", func(t *testing.T) {
+		tmp, realStore, realJS, realKey, aliasStore, resetRes, releaseReset := setup(t)
+
+		var probeCalls atomic.Int64
+		var replaced atomic.Bool
+		var replaceErr atomic.Value
+		origProbe := identityLookupProbe
+		origResetFn := sameReservationTargetFn
+		identityLookupProbe = func(path string) {
+			if path == realJS && replaced.CompareAndSwap(false, true) {
+				if err := os.Rename(realJS, filepath.Join(tmp, "retired-js")); err != nil {
+					replaceErr.Store(err)
+					return
+				}
+				bumpResetRev(realKey, resetRes)
+				if err := os.MkdirAll(realJS, 0o700); err != nil {
+					replaceErr.Store(err)
+					return
+				}
+				bumpResetRev(realKey, resetRes)
+			}
+		}
+		sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+			if candidate.storeDir == realStore && storeDir == aliasStore {
+				// Calls 1–3: reserveStore, beginPublicationWatch,
+				// publicationSnapshotValidWithDeadline. Simulate the
+				// competing start reaching publication commit-prep.
+				// Call 4: Start publication resetCandidates scan,
+				// where identityLookupProbe replaces realJS mid-probe.
+				// Call 5+: retry triggered by resetRev mismatch.
+				if probeCalls.Add(1) <= 3 {
+					return false, nil
+				}
+			}
+			return sameReservationTargetE(candidate, storeDir, callLogicalJS)
+		}
+		t.Cleanup(func() {
+			identityLookupProbe = origProbe
+			sameReservationTargetFn = origResetFn
+		})
+
+		srv, serr := Start(Config{
+			StoreDir:     aliasStore,
+			ReadyTimeout: 400 * time.Millisecond,
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if !errors.Is(serr, errStoreBusy) {
+			t.Fatalf("competing Start across mid-probe replacement err = %v, want errStoreBusy", serr)
+		}
+		if err := replaceErr.Load(); err != nil {
+			t.Fatalf("mid-probe replacement failed: %v", err)
+		}
+		if !replaced.Load() {
+			t.Fatal("expected identityLookupProbe to replace realJS")
+		}
+		if got := probeCalls.Load(); got < 5 {
+			t.Fatalf("expected publication retry after resetRev change (probeCalls=%d, want >= 5)", got)
+		}
+		storeReserveMu.Lock()
+		ownerIntact := storeReservations[realKey] == resetRes
+		storeReserveMu.Unlock()
+		if !ownerIntact {
+			t.Fatal("resetting owner reservation was displaced during publication")
+		}
+
+		releaseReset()
+		ownerSrv, oerr := Start(Config{
+			StoreDir:     realStore,
+			ReadyTimeout: 2 * time.Second,
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if oerr != nil {
+			t.Fatalf("resetting owner Start after release failed: %v", oerr)
+		}
+		_ = ownerSrv.Close()
+	})
+}
+
+// Regression (CodeRabbit 6526749260 Minor 5070999150, opt-in Linux bind
+// mount): if a resetting owner replaces a bind-mounted store directory
+// after the first identity handle opens, resetRev invalidates the
+// stale negative comparison so the competing start stays busy until
+// release.
+func TestResettingBindMountLiveProbeRevalidatesResetRevision(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bind mount fixture is linux-only")
+	}
+	if os.Getenv("RITASTAR_NATS_MOUNT_TEST") == "" {
+		t.Skip("bind mount test requires RITASTAR_NATS_MOUNT_TEST opt-in (uses sudo mount --bind)")
+	}
+	tmp := t.TempDir()
+	src := filepath.Join(tmp, "src")
+	dst := filepath.Join(tmp, "dst")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if mountErr := exec.Command("sudo", "-n", "mount", "--bind", src, dst).Run(); mountErr != nil {
+		t.Skipf("bind mount unavailable: %v", mountErr)
+	}
+	defer func() {
+		if err := exec.Command("sudo", "-n", "umount", dst).Run(); err != nil {
+			t.Errorf("cleanup: umount %s: %v", dst, err)
+		}
+	}()
+
+	srcStore := filepath.Join(src, "store")
+	srcJS := filepath.Join(srcStore, "jetstream")
+	dstStore := filepath.Join(dst, "store")
+	if err := os.MkdirAll(srcJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srcKey := srcJS + "\x00."
+	resetRes := &storeReservation{
+		done:          make(chan struct{}),
+		info:          nil,
+		tail:          ".",
+		resetting:     true,
+		resetRev:      1,
+		identity:      identityKey{},
+		root:          srcJS,
+		storeDir:      srcStore,
+		jetstreamPath: filepath.Join(tmp, "other-spelling", "jetstream"),
+	}
+	storeReserveMu.Lock()
+	storeReservations[srcKey] = resetRes
+	bumpReservationsRevLocked(srcKey)
+	storeReserveMu.Unlock()
+	releaseReset := func() {
+		releaseReservation(srcKey, resetRes)
+	}
+	defer releaseReset()
+
+	dstKey, dstInfo := storeReservationKey(dstStore)
+	var replaced atomic.Bool
+	var replaceErr atomic.Value
+	origProbe := identityLookupProbe
+	identityLookupProbe = func(path string) {
+		if path == srcStore && replaced.CompareAndSwap(false, true) {
+			if err := os.Rename(srcStore, filepath.Join(tmp, "retired-store")); err != nil {
+				replaceErr.Store(err)
+				return
+			}
+			bumpResetRev(srcKey, resetRes)
+			if err := os.MkdirAll(srcJS, 0o700); err != nil {
+				replaceErr.Store(err)
+				return
+			}
+			bumpResetRev(srcKey, resetRes)
+		}
+	}
+	t.Cleanup(func() {
+		identityLookupProbe = origProbe
+	})
+
+	if _, rel, _, err := reserveStore(dstKey, dstInfo, 200*time.Millisecond, dstStore); !errors.Is(err, errStoreBusy) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("reserveStore on bind mount across mid-probe replacement err = %v, want errStoreBusy", err)
+	}
+	if err := replaceErr.Load(); err != nil {
+		t.Fatalf("mid-probe replacement failed: %v", err)
+	}
+	if !replaced.Load() {
+		t.Fatal("expected identityLookupProbe to replace srcStore")
+	}
+
+	releaseReset()
+	dstKeyAfter, dstInfoAfter := storeReservationKey(dstStore)
+	_, rel, _, err := reserveStore(dstKeyAfter, dstInfoAfter, time.Second, dstStore)
+	if err != nil {
+		t.Fatalf("reserveStore on bind mount after reset release failed: %v", err)
+	}
+	defer rel()
+}
