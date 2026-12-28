@@ -5503,3 +5503,216 @@ func TestCallerNilIdentityWrapperJetstreamSymlinkFailsClosed(t *testing.T) {
 		releaseO()
 	})
 }
+
+// Regression (CodeRabbit 6525498317 Major 5069974066): Start must fail
+// closed when identity lookup fails during symlink transfer or
+// publication instead of skipping publication watches and conflict checks.
+func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origStat := statDirForIdentityFn
+	t.Cleanup(func() {
+		statDirForIdentityFn = origStat
+	})
+
+	t.Run("DirectPublicationNilInfo", func(t *testing.T) {
+		var calls atomic.Int64
+		statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+			if p == storeJS && calls.Add(1) >= 3 {
+				// Call 1: initial storeReservationKey; Call 2: reserveStore
+				// freshRoot; Call 3+: publication storeReservationKey.
+				return nil, syscall.EMFILE
+			}
+			return statDirForIdentityGated(p)
+		}
+		srv, serr := Start(Config{
+			StoreDir:     store,
+			ReadyTimeout: time.Second,
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if !errors.Is(serr, errStoreBusy) {
+			t.Fatalf("Start with unavailable publication identity err = %v, want errStoreBusy", serr)
+		}
+	})
+
+	t.Run("SymlinkTransferLookupFailure", func(t *testing.T) {
+		alias := filepath.Join(tmp, "alias")
+		if err := os.Symlink(store, alias); err != nil {
+			if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+				t.Skipf("symlink creation requires privilege on Windows: %v", err)
+			}
+			t.Skipf("symlink unavailable: %v", err)
+		}
+		statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+			if p == storeJS {
+				return nil, syscall.EMFILE
+			}
+			return statDirForIdentityGated(p)
+		}
+		srv, serr := Start(Config{
+			StoreDir:     alias,
+			ReadyTimeout: time.Second,
+			Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if !errors.Is(serr, errStoreBusy) {
+			t.Fatalf("Start with unavailable symlink-transfer identity err = %v, want errStoreBusy", serr)
+		}
+	})
+}
+
+// Regression (CodeRabbit 6525498317 Major 5069974069): when freshRoot
+// lookup fails unexpectedly (e.g. EMFILE), reserveStore must discard
+// any previously captured info so an obsolete inode is never treated as
+// positively distinct from the live owner.
+func TestReserveStoreDiscardsCapturedIdentityOnFreshRootError(t *testing.T) {
+	// Not parallel: swaps process-wide statDirForIdentityFn hook and
+	// mutates reservation map.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kA, infoA := storeReservationKey(store)
+	if infoA == nil {
+		t.Skip("platform did not return handle-derived FileInfo")
+	}
+
+	// Replace store/jetstream so infoA is now obsolete (inode J vs K).
+	if err := os.RemoveAll(storeJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	kB, infoB := storeReservationKey(store)
+	if infoB == nil || kA != kB || os.SameFile(infoA, infoB) {
+		t.Fatalf("expected recreated store at same key with distinct identity (kA=%q kB=%q)", kA, kB)
+	}
+	_, releaseB, _, err := reserveStore(kB, infoB, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserve owner B: %v", err)
+	}
+	defer releaseB()
+
+	origStat := statDirForIdentityFn
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p == storeJS {
+			return nil, syscall.EMFILE
+		}
+		return statDirForIdentityGated(p)
+	}
+	t.Cleanup(func() {
+		statDirForIdentityFn = origStat
+	})
+
+	if _, rel, _, rerr := reserveStore(kA, infoA, 150*time.Millisecond, store); !errors.Is(rerr, errStoreBusy) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("reserveStore with EMFILE freshRoot and obsolete info err = %v, want errStoreBusy", rerr)
+	}
+}
+
+// Regression (CodeRabbit 6525498317 Minor 5069974071): the occupied-key
+// branch must admit a recreated directory when handle-derived FileInfo
+// values prove it distinct even if scalar identityKey is zero (Windows),
+// assigning unique displaced keys instead of colliding on 0:0.
+func TestOccupiedKeyAdmitsRecreatedDirectoryWithZeroScalarIdentity(t *testing.T) {
+	// Not parallel: mutates process-wide reservation map.
+	tmp := t.TempDir()
+	store := filepath.Join(tmp, "store")
+	storeJS := filepath.Join(store, "jetstream")
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key1, info1 := storeReservationKey(store)
+	if info1 == nil {
+		t.Skip("platform did not return handle-derived FileInfo")
+	}
+
+	res1 := &storeReservation{
+		done:          make(chan struct{}),
+		info:          info1,
+		tail:          ".",
+		identity:      identityKey{}, // simulates Windows zero scalar identity
+		root:          storeJS,
+		storeDir:      store,
+		jetstreamPath: storeJS,
+	}
+	storeReserveMu.Lock()
+	storeReservations[key1] = res1
+	storeReserveMu.Unlock()
+	defer releaseReservation(key1, res1)
+
+	if err := os.RemoveAll(storeJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(storeJS, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key2, info2 := storeReservationKey(store)
+	if info2 == nil || key2 != key1 || os.SameFile(info1, info2) {
+		t.Fatalf("expected recreated store at same key with distinct FileInfo (key1=%q key2=%q)", key1, key2)
+	}
+
+	_, rel2, grantedKey2, err := reserveStore(key1, info2, time.Second, store)
+	if err != nil {
+		t.Fatalf("reserveStore on recreated dir with zero candidate scalar identity: %v", err)
+	}
+	if grantedKey2 == key1 {
+		rel2()
+		t.Fatalf("expected distinct displaced key, got original key %q", grantedKey2)
+	}
+	storeReserveMu.Lock()
+	if storeReservations[key1] != res1 {
+		storeReserveMu.Unlock()
+		rel2()
+		t.Fatal("displaced reservation at original key was overwritten")
+	}
+	dKeyA := displacedReservationKeyLocked(key1, identityKey{})
+	dummyA := &storeReservation{done: make(chan struct{})}
+	storeReservations[dKeyA] = dummyA
+	dKeyB := displacedReservationKeyLocked(key1, identityKey{})
+	delete(storeReservations, dKeyA)
+	storeReserveMu.Unlock()
+	rel2()
+	if dKeyA == key1 || dKeyB == key1 || dKeyA == dKeyB {
+		t.Fatalf("displacedReservationKeyLocked returned colliding keys: key1=%q dKeyA=%q dKeyB=%q", key1, dKeyA, dKeyB)
+	}
+
+	// Resetting or identity-less owner at occupied key must still block.
+	storeReserveMu.Lock()
+	res1.resetting = true
+	storeReserveMu.Unlock()
+	if _, rel, _, rerr := reserveStore(key1, info2, 120*time.Millisecond, store); !errors.Is(rerr, errStoreBusy) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("resetting occupied key err = %v, want errStoreBusy", rerr)
+	}
+	storeReserveMu.Lock()
+	res1.resetting = false
+	res1.info = nil
+	storeReserveMu.Unlock()
+	if _, rel, _, rerr := reserveStore(key1, info2, 120*time.Millisecond, store); !errors.Is(rerr, errStoreBusy) {
+		if rel != nil {
+			rel()
+		}
+		t.Fatalf("nil-info occupied key err = %v, want errStoreBusy", rerr)
+	}
+}

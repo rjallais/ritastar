@@ -436,6 +436,10 @@ var (
 	// keys) and leave this counter untouched, so unrelated snapshots
 	// survive them.
 	storeAliasMutationRevUntied uint64
+	// storeDisplacedKeySeq assigns unique discriminators for displaced
+	// reservation map keys when scalar identityKey is zero (Windows) or
+	// collides. Guarded by storeReserveMu.
+	storeDisplacedKeySeq uint64
 	// storeReserveStatProbe, when non-nil, runs inside reserveStore
 	// after the freshRoot stat and before the mutex is reacquired.
 	// Test-only seam: it lets a test complete a concurrent reset inside
@@ -443,6 +447,26 @@ var (
 	// between-calls replacement cannot reach. Always nil in production.
 	storeReserveStatProbe func()
 )
+
+// displacedReservationKeyLocked returns an unused map key derived from
+// baseKey for storing a replacement reservation without overwriting a
+// displaced live reservation occupying baseKey (including on Windows
+// where scalar identityKey is zero). Callers must hold storeReserveMu.
+func displacedReservationKeyLocked(baseKey string, id identityKey) string {
+	if id != (identityKey{}) {
+		candidate := fmt.Sprintf("%s\x00%d:%d", baseKey, id.dev, id.ino)
+		if _, occupied := storeReservations[candidate]; !occupied {
+			return candidate
+		}
+	}
+	for {
+		storeDisplacedKeySeq++
+		candidate := fmt.Sprintf("%s\x00d%d", baseKey, storeDisplacedKeySeq)
+		if _, occupied := storeReservations[candidate]; !occupied {
+			return candidate
+		}
+	}
+}
 
 type watchedInfoState struct {
 	info        os.FileInfo
@@ -495,6 +519,7 @@ var (
 	// the real implementations in production.
 	sameLiveFilesystemTargetFn = sameLiveFilesystemTargetE
 	sameReservationTargetFn    = sameReservationTargetE
+	statDirForIdentityFn       = statDirForIdentityGated
 )
 
 // probeDeadlineFor returns the deadline bounding one identity probe phase:
@@ -1222,7 +1247,8 @@ func collectLateAliasReleaseLocked(key string) (direct []string, probes []lateAl
 			unresolved = true
 			continue
 		}
-		_, watchedTail, _ := strings.Cut(watchedKey, "\x00")
+		_, rest, _ := strings.Cut(watchedKey, "\x00")
+		watchedTail, _, _ := strings.Cut(rest, "\x00")
 		if !tailsMatch(released.tail, watchedTail) {
 			continue
 		}
@@ -2077,7 +2103,7 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 	// handle stat fails but os.Stat still proves a directory, keep the
 	// same key with nil info (the existing unresolvable-identity
 	// fallback) instead of returning a lazy FileInfo.
-	if info, err := statDirForIdentityGated(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
+	if info, err := statDirForIdentityFn(filepath.Join(clean, "jetstream")); err == nil && info.IsDir() {
 		return filepath.Join(clean, "jetstream") + "\x00.", info
 	} else if err == nil || !errors.Is(err, os.ErrNotExist) {
 		if plain, perr := os.Stat(filepath.Join(clean, "jetstream")); perr == nil && plain.IsDir() {
@@ -2085,7 +2111,7 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 		}
 	}
 	for dir := clean; ; dir = filepath.Dir(dir) {
-		if info, err := statDirForIdentityGated(dir); err == nil && info.IsDir() {
+		if info, err := statDirForIdentityFn(dir); err == nil && info.IsDir() {
 			child, relErr := filepath.Rel(dir, clean)
 			if relErr != nil {
 				return clean, nil
@@ -3417,10 +3443,17 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 		// existing ancestor can be a file only on a corrupt store path)
 		// falls back to os.Stat's outcome so freshRootErr keeps its
 		// previous meaning.
-		freshRoot, freshRootErr := statDirForIdentityGated(root)
+		freshRoot, freshRootErr := statDirForIdentityFn(root)
 		if freshRootErr != nil && !errors.Is(freshRootErr, os.ErrNotExist) {
 			if plain, perr := os.Stat(root); perr == nil && !plain.IsDir() {
 				freshRoot, freshRootErr = plain, nil
+			} else {
+				// Fresh handle-derived lookup failed unexpectedly (e.g.
+				// EMFILE, EACCES, errIdentityProbeBusy): the previously
+				// captured info may name a retired inode replaced before
+				// this scan began, so discard it before the identity
+				// scans below.
+				info = nil
 			}
 		}
 		if storeReserveStatProbe != nil {
@@ -3600,17 +3633,14 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if len(toProbe) == 0 {
 				mapKey := dir
 				if other, occupied := storeReservations[mapKey]; occupied && other != nil {
-					if want == (identityKey{}) || other.identity == (identityKey{}) || other.identity == want || other.resetting {
+					if other.resetting || !identitiesComparableInMemory(want, info, other) || !identityPositivelyDistinct(want, info, other) {
 						current, busy = other, true
 					} else {
-						// Keep the displaced reservation indexed under its original
+						// Keep the displaced live reservation indexed under its original
 						// key so backup-path starts still discover it until its
-						// owner releases it; store the replacement under a distinct
-						// identity-qualified key.
-						mapKey = fmt.Sprintf("%s\x00%d:%d", dir, want.dev, want.ino)
-						if qOther, qOccupied := storeReservations[mapKey]; qOccupied && qOther != nil {
-							current, busy = qOther, true
-						}
+						// owner releases it; store the replacement under a unique
+						// displaced key.
+						mapKey = displacedReservationKeyLocked(dir, want)
 					}
 				}
 				if !busy {
@@ -3767,7 +3797,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			if info != nil {
 				// Handle-derived (see statDirForIdentity): this info is
 				// compared under storeReserveMu on the next iteration.
-				if fresh, err := statDirForIdentityGated(path); err == nil {
+				if fresh, err := statDirForIdentityFn(path); err == nil {
 					info = fresh
 				}
 			}
@@ -4099,53 +4129,55 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		if resolvedDir != storeDir {
 			// Handle-derived (see statDirForIdentity): this info is
 			// assigned to the reservation under storeReserveMu below.
-			if info, statErr := statDirForIdentityGated(filepath.Join(resolvedDir, "jetstream")); statErr == nil {
-				newKey, newInfo := storeReservationKey(resolvedDir)
-				if newKey != reservationKey {
-					if releaseStore != nil {
-						releaseStore()
-					}
-					if reservation2, release2, grantedKey, rerr := reserveStore(newKey, newInfo, timeout, resolvedDir); rerr != nil {
-						return nil, rerr
-					} else {
-						reservation, releaseStore, reservationKey = reservation2, release2, grantedKey
-					}
-					// Re-run durability sync checks with a fresh cache under
-					// the resolved reservation in case a concurrent reset
-					// recreated directories while we waited to transfer.
-					clear(synced)
-					if err := syncChain(resolvedDir); err != nil {
-						return nil, err
-					}
-					jetstreamDir := filepath.Join(resolvedDir, "jetstream")
-					if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
-						return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
-					}
-					if err := syncDir(resolvedDir); err != nil {
-						return nil, err
-					}
-					resolvedJetstreamDir, err := syncIntermediateSymlinkParents(jetstreamDir, syncChain)
-					if err != nil {
-						return nil, err
-					}
-					if err := syncChain(resolvedJetstreamDir); err != nil {
-						return nil, err
-					}
-				} else {
-					// Same key but the symlink target changed: refresh the
-					// backing identity to the resolved inode.
-					// Resolve the logical JetStream path before taking the
-					// mutex so its symlink walk cannot stall unrelated stores.
-					resolvedJS := logicalJetstreamPath(resolvedDir)
-					storeReserveMu.Lock()
-					if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
-						existing.info = info
-						existing.identity = identityOf(info)
-						existing.storeDir = resolvedDir
-						existing.jetstreamPath = resolvedJS
-					}
-					storeReserveMu.Unlock()
+			info, statErr := statDirForIdentityFn(filepath.Join(resolvedDir, "jetstream"))
+			if statErr != nil {
+				return nil, fmt.Errorf("%w: %s", errStoreBusy, resolvedDir)
+			}
+			newKey, newInfo := storeReservationKey(resolvedDir)
+			if newKey != reservationKey {
+				if releaseStore != nil {
+					releaseStore()
 				}
+				if reservation2, release2, grantedKey, rerr := reserveStore(newKey, newInfo, timeout, resolvedDir); rerr != nil {
+					return nil, rerr
+				} else {
+					reservation, releaseStore, reservationKey = reservation2, release2, grantedKey
+				}
+				// Re-run durability sync checks with a fresh cache under
+				// the resolved reservation in case a concurrent reset
+				// recreated directories while we waited to transfer.
+				clear(synced)
+				if err := syncChain(resolvedDir); err != nil {
+					return nil, err
+				}
+				jetstreamDir := filepath.Join(resolvedDir, "jetstream")
+				if err := os.MkdirAll(jetstreamDir, 0o700); err != nil {
+					return nil, fmt.Errorf("create jetstream store dir %q: %w", jetstreamDir, err)
+				}
+				if err := syncDir(resolvedDir); err != nil {
+					return nil, err
+				}
+				resolvedJetstreamDir, err := syncIntermediateSymlinkParents(jetstreamDir, syncChain)
+				if err != nil {
+					return nil, err
+				}
+				if err := syncChain(resolvedJetstreamDir); err != nil {
+					return nil, err
+				}
+			} else {
+				// Same key but the symlink target changed: refresh the
+				// backing identity to the resolved inode.
+				// Resolve the logical JetStream path before taking the
+				// mutex so its symlink walk cannot stall unrelated stores.
+				resolvedJS := logicalJetstreamPath(resolvedDir)
+				storeReserveMu.Lock()
+				if existing, ok := storeReservations[reservationKey]; ok && existing == reservation {
+					existing.info = info
+					existing.identity = identityOf(info)
+					existing.storeDir = resolvedDir
+					existing.jetstreamPath = resolvedJS
+				}
+				storeReserveMu.Unlock()
 			}
 		}
 		storeDir = resolvedDir
@@ -4158,7 +4190,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 		// still running) contends with this owner instead of bypassing it.
 		if reservation != nil {
 			newKey, newInfo := storeReservationKey(storeDir)
-			if newInfo != nil {
+			if newInfo == nil {
+				return nil, fmt.Errorf("%w: %s", errStoreBusy, newKey)
+			}
+			{
 				// Resolve the logical JetStream path and re-stat the
 				// JetStream child before taking the mutex: both walk the
 				// filesystem, and holding the process-wide mutex across
@@ -4305,7 +4340,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// compared under storeReserveMu in the commit scan
 					// and stored on the reservation, so it must never be
 					// a lazy Windows os.Stat result.
-					freshJSInfo, freshJSErr = statDirForIdentityGated(filepath.Join(storeDir, "jetstream"))
+					freshJSInfo, freshJSErr = statDirForIdentityFn(filepath.Join(storeDir, "jetstream"))
 					if freshJSErr == nil {
 						if currentJS := logicalJetstreamPath(storeDir); currentJS != publishJS {
 							if attempt == 3 {
@@ -4548,16 +4583,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					if moveErr == nil && newKey != reservationKey {
 						targetKey := newKey
 						if other, occupied := storeReservations[targetKey]; occupied && other != existing {
-							if other.resetting || newID == (identityKey{}) || other.identity == (identityKey{}) || other.identity == newID {
+							if other.resetting || !identitiesComparableInMemory(newID, newInfo, other) || !identityPositivelyDistinct(newID, newInfo, other) {
 								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							} else {
 								// Keep the displaced live reservation discoverable
 								// under its original key by storing this reservation
-								// under a distinct identity-qualified map key.
-								targetKey = fmt.Sprintf("%s\x00%d:%d", newKey, newID.dev, newID.ino)
-								if qOther, qOccupied := storeReservations[targetKey]; qOccupied && qOther != existing {
-									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
-								}
+								// under a unique displaced key.
+								targetKey = displacedReservationKeyLocked(newKey, newID)
 							}
 						}
 						if moveErr == nil {
@@ -4588,7 +4620,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// bump this key's revision so a concurrent publisher that
 						// snapshotted the old identity retries instead of
 						// publishing its stale snapshot over the refresh.
-						if newID != existing.identity || (cfg.ClearData && explicitStoreDir && existing.resetting) {
+						identityChanged := newID != existing.identity || (existing.info == nil) != (newInfo == nil) || (existing.info != nil && newInfo != nil && !os.SameFile(newInfo, existing.info))
+						if identityChanged || (cfg.ClearData && explicitStoreDir && existing.resetting) {
 							bumpReservationsRevLocked(publishKey)
 							bumpAliasMutationRevForTargetLocked(publishJS)
 						}
