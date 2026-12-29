@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -13,6 +14,12 @@ import (
 // liveAliasPathsFn; a scoped caller with a fresh token must run its
 // own execution and observe the retargeted resolution, while an
 // unscoped caller coalesces onto the leader (historical behavior).
+// Review 6540701191 Minor 5082441738: the scoped call must start
+// while the leader is still blocked — after the leader completes,
+// its in-flight entry is gone and even a path-only key would execute
+// separately, so the counter assertion alone could not detect the
+// regression. The join hook proves coalescing positively: the scoped
+// call must never join, and its probe must enter independently.
 func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 	// Not parallel: swaps liveAliasPathsFn.
 	base := t.TempDir()
@@ -22,18 +29,40 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 	}
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
-	var calls int
+	var calls atomic.Int32
 	orig := liveAliasPathsFn
 	liveAliasPathsFn = func(dir string) (string, string) {
-		calls++
+		n := calls.Add(1)
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
-		return dir + "-resolved", dir + "/jetstream-resolved"
+		// Distinct resolution per execution so a joined caller is
+		// observable: execution 1 (leader) returns suffix-1, later
+		// executions return their own suffix.
+		suffix := "-resolved"
+		if n > 1 {
+			suffix = "-resolved-scoped"
+		}
+		return dir + suffix, dir + "/jetstream" + suffix[len("-resolved"):]
 	}
-	t.Cleanup(func() { liveAliasPathsFn = orig })
+	var joins atomic.Int32
+	origJoinHook := identityProbeJoinHook
+	identityProbeJoinHook = func() { joins.Add(1) }
+	var releaseOnce atomic.Bool
+	releaseLeader := func() {
+		if releaseOnce.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	t.Cleanup(func() {
+		// Release and drain any pending probes before restoring the
+		// seams so no goroutine observes a half-restored hook.
+		releaseLeader()
+		liveAliasPathsFn = orig
+		identityProbeJoinHook = origJoinHook
+	})
 
 	leaderDone := make(chan error, 1)
 	go func() {
@@ -41,13 +70,14 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 		leaderDone <- err
 	}()
 	<-entered
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("leader executions = %d, want 1 before scoped call", got)
+	}
 
-	// Fresh-scope capture runs its own execution: release the leader
-	// gate so both executions can complete, then verify the scoped
-	// call did not simply reuse the leader's in-flight call. We prove
-	// non-join by checking the scoped key differs: a second scoped
-	// call with a different token must execute again (calls >= 2
-	// executions beyond the leader).
+	// Fresh-scope capture while the leader is still blocked: it must
+	// enter its own probe execution (second entry) and never join the
+	// leader. entered is buffered-1 and already drained, so poll the
+	// counter with a bounded wait.
 	storeReserveMu.Lock()
 	scope1 := liveAliasPathsScopeLocked()
 	scope2 := liveAliasPathsScopeLocked()
@@ -55,20 +85,43 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 	if scope1 == scope2 {
 		t.Fatal("live alias scopes collide")
 	}
-	close(release)
+	type scopedResult struct {
+		liveStoreDir, liveJSPath string
+		err                      error
+	}
+	scopedDone := make(chan scopedResult, 1)
+	go func() {
+		ls, lj, err := liveAliasPathsBoundedScoped(storeDir, time.Now().Add(5*time.Second), scope1)
+		scopedDone <- scopedResult{ls, lj, err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for calls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("scoped call never entered its own probe while leader blocked (calls=%d, joins=%d)", calls.Load(), joins.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := joins.Load(); got != 0 {
+		t.Fatalf("scoped call joined the older leader (joins=%d)", got)
+	}
+	releaseLeader()
 	if err := <-leaderDone; err != nil {
 		t.Fatalf("leader: %v", err)
 	}
-	// After release, scoped calls complete quickly and return the
-	// (now unblocked) resolution.
-	if _, _, err := liveAliasPathsBoundedScoped(storeDir, time.Now().Add(2*time.Second), scope1); err != nil {
-		t.Fatalf("scoped1: %v", err)
+	scoped := <-scopedDone
+	if scoped.err != nil {
+		t.Fatalf("scoped1: %v", scoped.err)
 	}
+	if scoped.liveStoreDir != storeDir+"-resolved-scoped" {
+		t.Fatalf("scoped resolution = %q, want its own execution's %q (joined leader?)", scoped.liveStoreDir, storeDir+"-resolved-scoped")
+	}
+	// A second fresh scope executes again (distinct key), still
+	// without joining anything.
 	if _, _, err := liveAliasPathsBoundedScoped(storeDir, time.Now().Add(2*time.Second), scope2); err != nil {
 		t.Fatalf("scoped2: %v", err)
 	}
-	if calls < 3 {
-		t.Fatalf("expected leader + 2 scoped executions, got %d calls", calls)
+	if got := calls.Load(); got != 3 {
+		t.Fatalf("expected leader + 2 scoped executions, got %d calls", got)
 	}
 }
 
@@ -157,5 +210,137 @@ func TestPublicationProvenSnapshotMatchesRevOnly(t *testing.T) {
 	}
 	if !strings.Contains(otherKey, "\x00") {
 		t.Fatal("test key malformed")
+	}
+}
+
+// Review 6540701191 Major 5082441742: a fresh-scope logical-path
+// recheck must not join an older same-path leader that captured its
+// resolution before a retarget. The leader blocks inside
+// logicalJetstreamPathFn returning the stale path; the scoped caller
+// must execute independently and observe the retargeted path.
+func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
+	// Not parallel: swaps logicalJetstreamPathFn.
+	base := t.TempDir()
+	storeDir := filepath.Join(base, "store")
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleJS := filepath.Join(base, "j1")
+	freshJS := filepath.Join(base, "j2")
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+	orig := logicalJetstreamPathFn
+	logicalJetstreamPathFn = func(dir string) string {
+		n := calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		if n == 1 {
+			return staleJS
+		}
+		return freshJS
+	}
+	var joins atomic.Int32
+	origJoinHook := identityProbeJoinHook
+	identityProbeJoinHook = func() { joins.Add(1) }
+	var releaseOnce atomic.Bool
+	releaseLeader := func() {
+		if releaseOnce.CompareAndSwap(false, true) {
+			close(release)
+		}
+	}
+	t.Cleanup(func() {
+		releaseLeader()
+		logicalJetstreamPathFn = orig
+		identityProbeJoinHook = origJoinHook
+	})
+
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
+		leaderDone <- err
+	}()
+	<-entered
+
+	scopedDone := make(chan string, 1)
+	go func() {
+		got, err := logicalJetstreamPathBoundedScoped(storeDir, time.Now().Add(5*time.Second), logicalJetstreamPathScope())
+		if err != nil {
+			scopedDone <- "err:" + err.Error()
+			return
+		}
+		scopedDone <- got
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for calls.Load() < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("scoped logical call never entered its own probe while leader blocked (calls=%d, joins=%d)", calls.Load(), joins.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if got := joins.Load(); got != 0 {
+		t.Fatalf("scoped logical call joined the older leader (joins=%d)", got)
+	}
+	releaseLeader()
+	if err := <-leaderDone; err != nil {
+		t.Fatalf("leader: %v", err)
+	}
+	if got := <-scopedDone; got != freshJS {
+		t.Fatalf("scoped resolution = %q, want retargeted %q (joined stale leader?)", got, freshJS)
+	}
+	// Distinct scopes never collide, and the unscoped path-only key
+	// still coalesces by storeDir (historical behavior preserved).
+	if logicalJetstreamPathScope() == logicalJetstreamPathScope() {
+		t.Fatal("logical path scopes collide")
+	}
+}
+
+// Review 6540701191 Major 5082441748 (gate level): the post-proof
+// rescan must collect a candidate that newly entered resetting
+// during the unlocked proof instead of passing it — the collected
+// candidate is proven before publication. At the helper level this
+// pins the rescan gate: a resetting candidate absent from
+// probedReset fails the gate (so the commit collects it), while the
+// probed snapshot still passes.
+func TestPublicationRescanCollectsNewlyResetting(t *testing.T) {
+	// Not parallel: asserts process-wide reservation state under lock.
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherStore := filepath.Join(base, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := &storeReservation{
+		tail: ".", resetting: true, resetRev: 3,
+		root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
+	}
+	res.gen = 424242
+	key, _ := storeReservationKey(otherStore)
+	probedReset := map[*storeReservation]targetProbeState{}
+	seen := map[*storeReservation]publicationSeenState{}
+	storeReserveMu.Lock()
+	defer storeReserveMu.Unlock()
+	if publicationResettingRescanPassesLocked(res, key, probedReset, seen, otherJS) {
+		t.Fatal("newly resetting candidate passed rescan gate; commit would publish without proving it")
+	}
+	probedReset[res] = targetProbeState{
+		tail: res.tail, resetting: true, resetRev: res.resetRev, gen: res.gen,
+		root: res.root, storeDir: res.storeDir, jetstreamPath: res.jetstreamPath,
+		hasInfo: false, callLogicalJS: otherJS,
+	}
+	if !publicationResettingRescanPassesLocked(res, key, probedReset, seen, otherJS) {
+		t.Fatal("probed resetting snapshot rejected by rescan gate")
+	}
+	// A rev advance after the probe must fail the gate again so the
+	// candidate is re-collected and re-proven, not published over.
+	res.resetRev++
+	if publicationResettingRescanPassesLocked(res, key, probedReset, seen, otherJS) {
+		t.Fatal("rev-advanced resetting candidate passed rescan gate without re-prove")
 	}
 }
