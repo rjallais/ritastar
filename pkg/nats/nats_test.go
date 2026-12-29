@@ -4208,29 +4208,37 @@ func TestAliasMutationRevRetiresAfterLastHoldAndUnrelatedBump(t *testing.T) {
 	// Unwatch while the admission hold is active: the entry must stay.
 	storeReserveMu.Lock()
 	unwatchPublicationAliasesLocked([]string{publishKey})
-	if _, ok := storeAliasMutationRevByTarget[target]; !ok {
+	_, pinnedByHold := storeAliasMutationRevByTarget[target]
+	storeReserveMu.Unlock()
+	if !pinnedByHold {
 		t.Fatal("scoped rev retired while admission hold still pins it")
 	}
 	// Releasing the last hold retires it now.
+	storeReserveMu.Lock()
 	releaseAliasMutationAdmissionHoldLocked(target)
-	if _, ok := storeAliasMutationRevByTarget[target]; ok {
+	_, retainedAfterHold := storeAliasMutationRevByTarget[target]
+	storeReserveMu.Unlock()
+	if retainedAfterHold {
 		t.Fatal("scoped rev retained after last watcher and last hold ended")
 	}
-	storeReserveMu.Unlock()
 	// A live watcher pins the entry past hold release.
 	storeReserveMu.Lock()
 	holdAliasMutationAdmissionLocked(target)
 	bumpAliasMutationRevForTargetLocked(target)
 	watchPublicationAliasesLocked([]string{publishKey}, target)
 	releaseAliasMutationAdmissionHoldLocked(target)
-	if _, ok := storeAliasMutationRevByTarget[target]; !ok {
+	_, pinnedByWatcher := storeAliasMutationRevByTarget[target]
+	if pinnedByWatcher {
+		unwatchPublicationAliasesLocked([]string{publishKey})
+	}
+	_, retainedAfterUnwatch := storeAliasMutationRevByTarget[target]
+	storeReserveMu.Unlock()
+	if !pinnedByWatcher {
 		t.Fatal("scoped rev retired while a watcher still records the target")
 	}
-	unwatchPublicationAliasesLocked([]string{publishKey})
-	if _, ok := storeAliasMutationRevByTarget[target]; ok {
+	if retainedAfterUnwatch {
 		t.Fatal("scoped rev retained after last watcher unwatched")
 	}
-	storeReserveMu.Unlock()
 	// A resetting release that matched a watcher by a different
 	// spelling bumps the released reservation's own target string;
 	// with no watcher recording it, the entry retires at once.
@@ -4247,15 +4255,17 @@ func TestAliasMutationRevRetiresAfterLastHoldAndUnrelatedBump(t *testing.T) {
 	}
 	storeReservations[relKey] = rel
 	commitReservationReleaseLocked(relKey, []string{publishKey}, false)
-	if _, ok := storeAliasMutationRevByTarget[jsB]; ok {
-		t.Fatal("scoped rev retained for bumped target no watcher records")
-	}
-	if _, ok := storeAliasMutationRevByTarget[jsA]; ok {
-		t.Fatal("unrelated watcher target rev entry created by release bump")
-	}
+	_, retainedB := storeAliasMutationRevByTarget[jsB]
+	_, retainedA := storeAliasMutationRevByTarget[jsA]
 	unwatchPublicationAliasesLocked([]string{publishKey})
 	delete(storeReservations, relKey)
 	storeReserveMu.Unlock()
+	if retainedB {
+		t.Fatal("scoped rev retained for bumped target no watcher records")
+	}
+	if retainedA {
+		t.Fatal("unrelated watcher target rev entry created by release bump")
+	}
 }
 
 // Regression (CodeRabbit 6519643563 Minor 5064853054): a negative
@@ -5238,13 +5248,18 @@ func TestSameLiveStoreTargetBoundedExcludesProbeKindFromAccounting(t *testing.T)
 		}
 		return sameLiveFilesystemTargetE(pathA, pathB)
 	}
+	var stallWG sync.WaitGroup
 	t.Cleanup(func() {
 		close(release)
+		stallWG.Wait()
+		waitIdentityProbePathsDrained(t, 2*time.Second)
 		sameLiveFilesystemTargetFn = origFn
 	})
 	for i := 0; i < identityProbeMaxPerPath; i++ {
 		a, b := mkPair(fmt.Sprintf("stall%d", i))
+		stallWG.Add(1)
 		go func() {
+			defer stallWG.Done()
 			_, _ = sameLiveStoreTargetBounded(a, b, time.Now().Add(10*time.Second))
 		}()
 	}
@@ -7920,6 +7935,77 @@ func TestPublicationAliasTargetsNestedResetRemovalNotUnrelated(t *testing.T) {
 	}
 }
 
+// Regression (CodeRabbit 6544026695 Major 5085135339): clearResetIdentity
+// must record the directory ClearData removes (storeDir itself), not its
+// JetStream child. A nested reset whose storeDir is another publisher's
+// JetStream directory (W/jetstream) removes W/jetstream and publishes
+// W/jetstream/jetstream; recording the child as removedTarget let the
+// independence proof pass against W/jetstream. The captured removal
+// target must equal the logical storeDir, and the proof against the
+// removed publisher directory must fail closed.
+func TestClearResetIdentityRecordsRemovedStoreDirNotJetStreamChild(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe seams.
+	tmp := t.TempDir()
+	w := filepath.Join(tmp, "W")
+	aJS := filepath.Join(w, "jetstream")
+	if err := os.MkdirAll(aJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// B is nested on A's JetStream directory: B's storeDir is aJS, so
+	// ClearData RemoveAll(aJS) removes A's directory and B publishes
+	// aJS/jetstream beneath the recreation.
+	bStore := aJS
+	bJS := filepath.Join(bStore, "jetstream")
+	kB, infoB := storeReservationKey(bStore)
+	rB, releaseB, _, err := reserveStore(kB, infoB, time.Second, bStore)
+	if err != nil {
+		t.Fatalf("nested reserve: %v", err)
+	}
+	defer releaseB()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kB]; existing == rB {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	if err := clearResetIdentity(kB, rB); err != nil {
+		t.Fatalf("clearResetIdentity: %v", err)
+	}
+	storeReserveMu.Lock()
+	capturedRemoved := ""
+	capturedJS := ""
+	if existing := storeReservations[kB]; existing == rB {
+		capturedRemoved = existing.resetRemovedStorePath
+		capturedJS = existing.jetstreamPath
+	}
+	storeReserveMu.Unlock()
+	if capturedRemoved != aJS {
+		t.Fatalf("resetRemovedStorePath = %q, want removed storeDir %q (jetstreamPath=%q)", capturedRemoved, aJS, capturedJS)
+	}
+	if capturedJS != bJS {
+		t.Fatalf("jetstreamPath = %q, want %q", capturedJS, bJS)
+	}
+	// Simulate the removal/recreation and require the recorded bump to
+	// fail the independence proof against the removed publisher dir.
+	if err := os.RemoveAll(aJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	bump := []aliasMutationLogEntry{{target: bJS, removedTarget: capturedRemoved}}
+	if publicationAliasTargetsProvenUnrelated(bump, aJS, deadline) {
+		t.Fatal("nested storeDir removal proven unrelated to the removed publisher directory")
+	}
+	// Control: a genuinely unrelated publisher still proves unrelated.
+	otherJS := filepath.Join(tmp, "other", "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !publicationAliasTargetsProvenUnrelated(bump, otherJS, deadline) {
+		t.Fatal("nested removal not proven unrelated to a genuinely unrelated directory")
+	}
+}
 func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	// Not parallel: swaps process-wide stat hook and counters.
 	tmp := t.TempDir()
@@ -8053,10 +8139,11 @@ func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	recordPublicationAliasRevLocked([]string{publishKey}, capture)
 	bumpAliasMutationRevForTargetLocked(otherJS)
 	pruneAliasMutationLogLocked()
-	if _, ok := publicationAliasMutationLogTailLocked(capture); !ok {
+	_, tailRetained := publicationAliasMutationLogTailLocked(capture)
+	storeReserveMu.Unlock()
+	if !tailRetained {
 		t.Fatal("pruning dropped log entries a live capture still needs")
 	}
-	storeReserveMu.Unlock()
 	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); !ok {
 		t.Fatal("retained tail not proven unrelated after pruning")
 	}

@@ -557,6 +557,7 @@ var (
 	sameReservationTargetFn          = sameReservationTargetE
 	statDirForIdentityFn             = statDirForIdentityGated
 	logicalJetstreamPathFn           = logicalJetstreamPath
+	logicalStorePathFn               = logicalStorePath
 	sameAbsentResetStatFn            = os.Stat
 )
 
@@ -1019,8 +1020,8 @@ func bumpAliasMutationRevForTargetLocked(target string) {
 // bumpAliasMutationRevForTargetWithRemovedLocked is
 // bumpAliasMutationRevForTargetLocked for a publication that
 // completed a ClearData reset: removedTarget names the directory
-// the reset removed (the publisher's pre-reset logical JetStream
-// path). It still advances the global counter exactly once, so
+// the reset removed (the publisher's pre-reset logical store path,
+// i.e. the storeDir ClearData's RemoveAll deleted). It still advances the global counter exactly once, so
 // proven-revision arithmetic over the log tail is unchanged; the
 // removal target rides the same entry for the independence proof.
 // Callers must hold storeReserveMu.
@@ -1043,7 +1044,7 @@ func bumpAliasMutationRevForTargetWithRemovedLocked(target, removedTarget string
 //
 // removedTarget, when set, names the directory the bump's reset
 // removed before recreating it (the removed store's own logical
-// JetStream path), distinct from target, the newly published
+// storeDir path), distinct from target, the newly published
 // JetStream child. A nested reset removes its parent directory
 // (the publisher's JetStream directory itself) while publishing a
 // different child beneath the recreation, so proving only the new
@@ -2964,6 +2965,14 @@ type storeReservation struct {
 	// so a resetting store still excludes JetStream-child symlink aliases
 	// without retaining the retired inode.
 	jetstreamPath string
+	// resetRemovedStorePath is the resolved logical path of storeDir
+	// itself captured by clearResetIdentity before ClearData's
+	// os.RemoveAll(storeDir). The publication bump records this (not
+	// jetstreamPath, which names storeDir/jetstream) as removedTarget:
+	// a nested reset whose storeDir is another publisher's JetStream
+	// directory removes that directory, while its jetstreamPath names
+	// the child beneath the recreation (CodeRabbit 6544026695 Major).
+	resetRemovedStorePath string
 }
 
 // plainStatDirBounded reports whether path is a directory via a
@@ -3222,6 +3231,29 @@ func sameStoreDir(storedDir, storeDir string) bool {
 // storeDir from the live filesystem so a wait that coincided with the
 // directory being created observes the new representation rather than a
 // stale ancestor key.
+// logicalStorePath resolves the logical backing path of storeDir
+// itself, following any symlink on storeDir (including dangling
+// symlinks or a missing suffix during ClearData removal). It is the
+// storeDir analogue of logicalJetstreamPath: walkSymlinkPath on the
+// cleaned absolute store path rather than its jetstream child.
+// Non-absolute synthetic keys return "".
+func logicalStorePath(storeDir string) string {
+	if storeDir == "" {
+		return ""
+	}
+	path, _, _ := strings.Cut(storeDir, "\x00")
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	if resolved, err := walkSymlinkPath(clean, nil, true); err == nil && resolved != "" {
+		canonical, missing := splitExistingPrefix(resolved)
+		return filepath.Clean(canonical + missing)
+	}
+	prefix, missing := splitExistingPrefix(clean)
+	return filepath.Clean(prefix + missing)
+}
+
 // logicalJetstreamPath resolves the logical backing path of "<storeDir>/jetstream",
 // following any symlink on storeDir or its jetstream child (including dangling
 // symlinks or missing suffixes during ClearData removal). Non-absolute synthetic
@@ -3512,6 +3544,23 @@ func logicalJetstreamPathBoundedScoped(storeDir string, deadline time.Time, scop
 		return "", err
 	}
 	return res.liveJSPath, nil
+}
+
+// logicalStorePathBounded resolves logicalStorePathFn inside the
+// bounded identity-probe pool under deadline (see
+// logicalJetstreamPathBounded): clearResetIdentity must capture the
+// removal target without an unbounded symlink walk stranding the
+// reset. A timeout or budget exhaustion returns that error so the
+// caller fails closed instead of recording no removal target.
+func logicalStorePathBounded(storeDir string, deadline time.Time) (string, error) {
+	resolveFn := logicalStorePathFn
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("logicalstore", storeDir, ""), dedupeProbePaths([]string{storeDir}), deadline, func() (identityProbeResult, error) {
+		return identityProbeResult{liveStoreDir: resolveFn(storeDir)}, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return res.liveStoreDir, nil
 }
 
 // isIdentityProbeBudgetErr reports whether err is a bounded-probe
@@ -4598,6 +4647,7 @@ func clearResetIdentity(key string, res *storeReservation) error {
 	// Callers pass a non-nil reservation and only the owning Start
 	// goroutine writes its storeDir, so this unlocked read is safe here.
 	var jsPath string
+	var removedStorePath string
 	if res != nil {
 		var err error
 		jsPath, err = logicalJetstreamPathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
@@ -4607,10 +4657,22 @@ func clearResetIdentity(key string, res *storeReservation) error {
 		if jsPath == "" {
 			return fmt.Errorf("resolve logical JetStream path before reset: empty path for %q", res.storeDir)
 		}
+		// Capture the directory ClearData removes (storeDir itself),
+		// not its JetStream child: a nested reset removes a parent
+		// directory another publisher owns as its JetStream dir
+		// (CodeRabbit 6544026695 Major).
+		removedStorePath, err = logicalStorePathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
+		if err != nil {
+			return fmt.Errorf("resolve logical store path before reset: %w", err)
+		}
+		if removedStorePath == "" {
+			return fmt.Errorf("resolve logical store path before reset: empty path for %q", res.storeDir)
+		}
 	}
 	storeReserveMu.Lock()
 	if existing, ok := storeReservations[key]; ok && existing == res && existing.resetting {
 		existing.jetstreamPath = jsPath
+		existing.resetRemovedStorePath = removedStorePath
 		existing.resetRev++
 		existing.wasReset = true
 		existing.info = nil
@@ -6719,7 +6781,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							// alone (CodeRabbit 6543157831 Major).
 							removedTarget := ""
 							if cfg.ClearData && explicitStoreDir && (existing.resetting || existing.wasReset) {
-								removedTarget = existing.jetstreamPath
+								removedTarget = existing.resetRemovedStorePath
+								if removedTarget == "" {
+									removedTarget = existing.jetstreamPath
+								}
 							}
 							bumpAliasMutationRevForTargetWithRemovedLocked(publishJS, removedTarget)
 							bumpReservationMembershipRevLocked()
@@ -6751,7 +6816,10 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							// publisher of the removed directory.
 							removedTarget := ""
 							if cfg.ClearData && explicitStoreDir && (existing.resetting || existing.wasReset) {
-								removedTarget = existing.jetstreamPath
+								removedTarget = existing.resetRemovedStorePath
+								if removedTarget == "" {
+									removedTarget = existing.jetstreamPath
+								}
 							}
 							bumpAliasMutationRevForTargetWithRemovedLocked(publishJS, removedTarget)
 						}
