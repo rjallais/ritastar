@@ -3166,22 +3166,28 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 		enterOnce.Do(func() { close(entered) })
 		<-resume
 	}
-	t.Cleanup(func() {
-		storeReserveStatProbe = origStatProbe
-		probeMu.Lock()
-		if !probeDone {
-			probeDone = true
-			close(resume)
-		}
-		probeMu.Unlock()
-	})
-
 	type reserveOutcome struct {
 		release func()
 		key     string
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var resumeOnce sync.Once
+	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(func() {
+		// Unblock and join the paused admission before restoring
+		// the seam (CodeRabbit 6541344989 Minor): probeDone is
+		// already true once the hook pauses, so the old guard left
+		// resume never closed and the goroutine blocked holding its
+		// admission hold/capture (e.g. a Windows symlink skip).
+		resumeFn()
+		select {
+		case <-outcome:
+		case <-time.After(2 * time.Second):
+		}
+		storeReserveStatProbe = origStatProbe
+	})
+
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(key, infoJ, 150*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
@@ -3214,7 +3220,7 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	bumpReservationsRevLocked(key)
 	storeReserveMu.Unlock()
 
-	close(resume)
+	resumeFn()
 
 	// A starts with the retired identity J. The stale freshRoot (J) would
 	// miss B's K in both scans and grant an identity-qualified key; the
@@ -3531,22 +3537,28 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 		enterOnce.Do(func() { close(entered) })
 		<-resume
 	}
-	t.Cleanup(func() {
-		storeReserveStatProbe = origStatProbe
-		probeMu.Lock()
-		if !probeDone {
-			probeDone = true
-			close(resume)
-		}
-		probeMu.Unlock()
-	})
-
 	type reserveOutcome struct {
 		release func()
 		key     string
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var resumeOnce sync.Once
+	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(func() {
+		// Unblock and join the paused admission before restoring
+		// the seam (CodeRabbit 6541344989 Minor): probeDone is
+		// already true once the hook pauses, so the old guard left
+		// resume never closed and the goroutine blocked holding its
+		// admission hold/capture (e.g. a Windows symlink skip).
+		resumeFn()
+		select {
+		case <-outcome:
+		case <-time.After(2 * time.Second):
+		}
+		storeReserveStatProbe = origStatProbe
+	})
+
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(keyK1, infoJ, 150*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
@@ -3583,7 +3595,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 	storeReserveMu.Unlock()
 	_ = rootK1
 
-	close(resume)
+	resumeFn()
 
 	select {
 	case out := <-outcome:
@@ -3666,22 +3678,28 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 		enterOnce.Do(func() { close(entered) })
 		<-resume
 	}
-	t.Cleanup(func() {
-		storeReserveStatProbe = origStatProbe
-		probeMu.Lock()
-		if !probeDone {
-			probeDone = true
-			close(resume)
-		}
-		probeMu.Unlock()
-	})
-
 	type reserveOutcome struct {
 		release func()
 		key     string
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var resumeOnce sync.Once
+	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(func() {
+		// Unblock and join the paused admission before restoring
+		// the seam (CodeRabbit 6541344989 Minor): probeDone is
+		// already true once the hook pauses, so the old guard left
+		// resume never closed and the goroutine blocked holding its
+		// admission hold/capture (e.g. a Windows symlink skip).
+		resumeFn()
+		select {
+		case <-outcome:
+		case <-time.After(2 * time.Second):
+		}
+		storeReserveStatProbe = origStatProbe
+	})
+
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(keyK1, infoJ, 300*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
@@ -3721,7 +3739,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 	defer releaseC()
 	_ = resC
 
-	close(resume)
+	resumeFn()
 
 	select {
 	case out := <-outcome:
@@ -7684,20 +7702,27 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 		enterOnce.Do(func() { close(entered) })
 		<-resume
 	}
-	t.Cleanup(func() {
-		storeReserveStatProbe = origStatProbe
-		probeMu.Lock()
-		if !probeDone {
-			probeDone = true
-			close(resume)
-		}
-		probeMu.Unlock()
-	})
 	type reserveOutcome struct {
 		release func()
+		key     string
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var resumeOnce sync.Once
+	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
+	t.Cleanup(func() {
+		// Unblock and join the paused admission before restoring
+		// the seam (CodeRabbit 6541344989 Minor): probeDone is
+		// already true once the hook pauses, so the old guard left
+		// resume never closed and the goroutine blocked holding its
+		// admission hold/capture (e.g. a Windows symlink skip).
+		resumeFn()
+		select {
+		case <-outcome:
+		case <-time.After(2 * time.Second):
+		}
+		storeReserveStatProbe = origStatProbe
+	})
 	go func() {
 		_, rel, _, rerr := reserveStore(key, infoJ, 300*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, err: rerr}
@@ -7728,7 +7753,7 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 		t.Fatalf("reserve wrapper owner of K: %v", err)
 	}
 	defer releaseW()
-	close(resume)
+	resumeFn()
 	select {
 	case out := <-outcome:
 		if out.release != nil {

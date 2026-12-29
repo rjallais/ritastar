@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,6 +350,8 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 	// the follower provably overlaps the leader.
 	{
 		release2 := make(chan struct{})
+		var release2Once sync.Once
+		release2Fn := func() { release2Once.Do(func() { close(release2) }) }
 		var calls2 atomic.Int32
 		entered2 := make(chan struct{}, 1)
 		prevFn := logicalJetstreamPathFn
@@ -376,21 +379,37 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 			}
 			followerDone <- err
 		}()
+		// Drain both unscoped callers before restoring the hook on
+		// every exit path (CodeRabbit 6541344989 Minor): the outer
+		// cleanup drains only the initial pair, so register this
+		// pair's cleanup before any assertion can fail.
+		t.Cleanup(func() {
+			release2Fn()
+			select {
+			case <-leader2Done:
+			case <-time.After(2 * time.Second):
+			}
+			select {
+			case <-followerDone:
+			case <-time.After(2 * time.Second):
+			}
+			logicalJetstreamPathFn = prevFn
+		})
 		joinDeadline := time.Now().Add(3 * time.Second)
 		for joins.Load() < 1 {
 			if time.Now().After(joinDeadline) {
-				close(release2)
+				release2Fn()
 				logicalJetstreamPathFn = prevFn
 				t.Fatalf("unscoped follower never joined the blocked leader (joins=%d, calls=%d)", joins.Load(), calls2.Load())
 			}
 			time.Sleep(time.Millisecond)
 		}
 		if got := calls2.Load(); got != 1 {
-			close(release2)
+			release2Fn()
 			logicalJetstreamPathFn = prevFn
 			t.Fatalf("unscoped follower started its own probe (calls=%d, want 1 coalesced)", got)
 		}
-		close(release2)
+		release2Fn()
 		if err := <-leader2Done; err != nil {
 			t.Fatalf("unscoped leader: %v", err)
 		}
