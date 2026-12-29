@@ -2379,9 +2379,13 @@ func publicationGlobalRevProvenUnrelated(captured aliasMutationCapture, publishJ
 		storeReserveMu.Unlock()
 		return false, 0
 	}
+	// Copy the tail before unlocking: pruning rewrites the shared
+	// log's backing array in place, so reading the slice after
+	// release could observe rewritten entries (or race compaction).
+	tailCopy := append([]aliasMutationLogEntry(nil), tail...)
 	provenRev := storeAliasMutationRev
 	storeReserveMu.Unlock()
-	if !publicationAliasTargetsProvenUnrelated(tail, publishJS, deadline) {
+	if !publicationAliasTargetsProvenUnrelated(tailCopy, publishJS, deadline) {
 		return false, 0
 	}
 	return true, provenRev
@@ -2416,10 +2420,13 @@ func publicationGlobalRevProvenUnrelatedSince(captured aliasMutationCapture, pro
 		storeReserveMu.Unlock()
 		return false, 0
 	}
-	tail := storeAliasMutationLog[len(storeAliasMutationLog)-int(advance):]
+	// Copy the tail before unlocking: pruning rewrites the shared
+	// log's backing array in place, so reading the slice after
+	// release could observe rewritten entries (or race compaction).
+	tailCopy := append([]aliasMutationLogEntry(nil), storeAliasMutationLog[len(storeAliasMutationLog)-int(advance):]...)
 	newRev := storeAliasMutationRev
 	storeReserveMu.Unlock()
-	if !publicationAliasTargetsProvenUnrelated(tail, publishJS, deadline) {
+	if !publicationAliasTargetsProvenUnrelated(tailCopy, publishJS, deadline) {
 		return false, 0
 	}
 	return true, newRev
@@ -5473,6 +5480,13 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						storeReserveMu.Unlock()
 					}
 				}()
+				// provenGlobalRev is the global revision the last successful
+				// unrelated-bump proof covered for the current watch.
+				// reregisterWatch resets it to each new capture's revision: a
+				// stale proven revision whose log tail pruning already dropped
+				// would fail every incremental proof and trap this commit path
+				// in retries (Cubic 6538330503 P1).
+				var provenGlobalRev uint64
 				reregisterWatch := func() bool {
 					storeReserveMu.Lock()
 					unwatchPublicationAliasesLocked(aliasKeys)
@@ -5485,6 +5499,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						return false
 					}
 					watchActive = true
+					provenGlobalRev = publishAliasCapture.globalRev
 					return true
 				}
 				// Re-resolve and re-stat until the watched alias
@@ -5502,6 +5517,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					res   *storeReservation
 					state targetProbeState
 				}
+			attemptLoop:
 				for attempt := 0; attempt < 4; attempt++ {
 					// The revision check alone cannot see a reservation
 					// created through an alias spelling after the watch
@@ -5631,7 +5647,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// not invalidate it when every bumped target is
 					// proven unrelated; prove that outside the lock,
 					// then re-check the scoped counters under it.
-					provenUnrelated, provenGlobalRev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
+					provenUnrelated, provenRev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
+					provenGlobalRev = provenRev
 					if !provenUnrelated {
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -5663,7 +5680,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							if !reregisterWatch() {
 								break
 							}
-							continue
+							continue attemptLoop
 						}
 						if publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
 							break
@@ -5678,7 +5695,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							if !reregisterWatch() {
 								break
 							}
-							continue
+							continue attemptLoop
 						}
 						provenGlobalRev = newerRev
 					}
@@ -5810,9 +5827,18 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							}
 						}
 						if resetProven {
+							// Advance the proven revision incrementally until the
+							// commit-lock recheck passes. Track lock ownership
+							// exactly: each iteration leaves the lock held (success)
+							// or released (failure), so validation below re-locks only
+							// when released and never double-locks. A rejected
+							// incremental proof routes through the bounded retry
+							// instead of exiting the attempt loop with moveErr nil.
+							lockHeld := false
 							for {
 								storeReserveMu.Lock()
 								if publicationGlobalRevProvenThroughLocked(resetProvenGlobalRev) {
+									lockHeld = true
 									break
 								}
 								storeReserveMu.Unlock()
@@ -5824,10 +5850,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								resetProvenGlobalRev = newerRev
 							}
 							if !resetProven {
-								break
+								if attempt == 3 {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									break
+								}
+								if !reregisterWatch() {
+									break
+								}
+								continue attemptLoop
 							}
+							if !lockHeld {
+								storeReserveMu.Lock()
+							}
+						} else {
+							storeReserveMu.Lock()
 						}
-						storeReserveMu.Lock()
 						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || (resetProven && !publicationGlobalRevProvenThroughLocked(resetProvenGlobalRev)) {
 							resetProven = false
 						}
@@ -5925,7 +5962,6 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// with a fresh snapshot (or fails busy).
 						storeReserveMu.Unlock()
 						proven := wasResetCandidatesProvenUnrelated(changedWasReset, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline))
-						var provenGlobalRev uint64
 						if proven {
 							ok, rev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
 							if !ok {
@@ -5935,9 +5971,15 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							}
 						}
 						if proven {
+							// As in the resetting branch above: track lock ownership
+							// so success reaches validation with exactly one lock
+							// hold, and a rejected incremental proof routes through
+							// the bounded retry instead of exiting with moveErr nil.
+							lockHeld := false
 							for {
 								storeReserveMu.Lock()
 								if publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
+									lockHeld = true
 									break
 								}
 								storeReserveMu.Unlock()
@@ -5949,10 +5991,21 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								provenGlobalRev = newerRev
 							}
 							if !proven {
-								break
+								if attempt == 3 {
+									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+									break
+								}
+								if !reregisterWatch() {
+									break
+								}
+								continue attemptLoop
 							}
+							if !lockHeld {
+								storeReserveMu.Lock()
+							}
+						} else {
+							storeReserveMu.Lock()
 						}
-						storeReserveMu.Lock()
 						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || (proven && !publicationGlobalRevProvenThroughLocked(provenGlobalRev)) {
 							proven = false
 						}

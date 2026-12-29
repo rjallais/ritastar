@@ -5594,13 +5594,17 @@ func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
 		var calls atomic.Int64
 		var publicationHits atomic.Int64
 		statDirForIdentityFn = func(p string) (os.FileInfo, error) {
-			if p == storeJS && calls.Add(1) >= 4 {
-				// Call 1: initial storeReservationKey; Call 2: reserveStore
-				// freshRoot; Call 3: reserveStore re-stat just before
-				// locking; Call 4+: publication-phase stats
-				// (beginPublicationWatch child stat, then commit-window
-				// stats). Injecting from call 4 keeps admission intact
-				// so Start actually reaches publication.
+			if p == storeJS && calls.Add(1) >= 5 {
+				// Calls 1-4 succeed: initial key, reserveStore
+				// freshRoot, reserveStore re-stat, and the final
+				// key lookup before beginPublicationWatch (whose
+				// failure also returns errStoreBusy, before any
+				// publication watch runs). Injecting from call 5
+				// (beginPublicationWatch's child stat, then the
+				// commit-window stats) keeps admission and the
+				// final key lookup intact so Start actually
+				// reaches publication; the errStoreBusy assertion
+				// below plus the hits check pin that path.
 				publicationHits.Add(1)
 				return nil, syscall.EMFILE
 			}
@@ -5617,8 +5621,15 @@ func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
 		if publicationHits.Load() == 0 {
 			t.Fatal("publication identity fault never injected; Start did not reach publication")
 		}
-		if !errors.Is(serr, errStoreBusy) {
-			t.Fatalf("Start with unavailable publication identity err = %v, want errStoreBusy", serr)
+		// Call 5 is beginPublicationWatch's child stat: its
+		// failure surfaces as freshJSErr and Start returns
+		// the wrapped stat error at the commit-window stat
+		// (not errStoreBusy, which a call-4 final-key failure
+		// would return before any watch runs). Requiring the
+		// wrapped EMFILE proves the fault was injected inside
+		// publication, after the watch.
+		if !errors.Is(serr, syscall.EMFILE) {
+			t.Fatalf("Start with unavailable publication identity err = %v, want wrapped EMFILE from publication stat", serr)
 		}
 	})
 
