@@ -3233,9 +3233,9 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	// miss B's K in both scans and grant an identity-qualified key; the
 	// revalidation must instead retry, re-stat K, and wait for B (busy
 	// within A's short timeout) rather than granting.
-	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
+		outcomeDrained.Store(true)
 		if !errors.Is(out.err, errStoreBusy) {
 			if out.release != nil {
 				out.release()
@@ -3612,9 +3612,9 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 
 	resumeFn()
 
-	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
+		outcomeDrained.Store(true)
 		if !errors.Is(out.err, errStoreBusy) {
 			if out.release != nil {
 				out.release()
@@ -3764,9 +3764,9 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 
 	resumeFn()
 
-	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
+		outcomeDrained.Store(true)
 		if !errors.Is(out.err, errStoreBusy) {
 			if out.release != nil {
 				out.release()
@@ -7785,9 +7785,9 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 	}
 	defer releaseW()
 	resumeFn()
-	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
+		outcomeDrained.Store(true)
 		if out.release != nil {
 			out.release()
 		}

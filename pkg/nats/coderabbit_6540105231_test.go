@@ -539,11 +539,19 @@ func TestPublicationUnrelatedProofScopedDoesNotJoinOlderLeader(t *testing.T) {
 	}
 	leaderDone := make(chan bool, 1)
 	var leaderDrained atomic.Bool
+	var provenDrained atomic.Bool
+	provenDone := make(chan bool, 1)
 	t.Cleanup(func() {
 		releaseLeader()
 		if !leaderDrained.Load() {
 			select {
 			case <-leaderDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if !provenDrained.Load() {
+			select {
+			case <-provenDone:
 			case <-time.After(2 * time.Second):
 			}
 		}
@@ -561,9 +569,9 @@ func TestPublicationUnrelatedProofScopedDoesNotJoinOlderLeader(t *testing.T) {
 	// Newer proof while the leader is still paused: with its own
 	// scope it runs a fresh execution (second entry) instead of
 	// joining the leader.
-	provenDone := make(chan bool, 1)
 	go func() {
 		provenDone <- wasResetCandidatesProvenUnrelated([]reservationSnapshot{snap}, publishKey, ".", pubStore, pubJS, pubInfo, deadline)
+		close(provenDone)
 	}()
 	joinDeadline := time.Now().Add(3 * time.Second)
 	for calls.Load() < 2 {
@@ -575,6 +583,7 @@ func TestPublicationUnrelatedProofScopedDoesNotJoinOlderLeader(t *testing.T) {
 	releaseLeader()
 	select {
 	case proven := <-provenDone:
+		provenDrained.Store(true)
 		if !proven {
 			t.Fatal("newer proof failed; fresh comparison should prove unrelated")
 		}
