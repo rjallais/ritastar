@@ -875,8 +875,12 @@ func sameReservationTargetBoundedLive(candidate *storeReservation, storeDir, cal
 	fn := sameReservationTargetFn
 	// Only this variant captures live paths, so it cannot share the
 	// single-flight result of a non-Live target probe.
+	// candidate.gen separates reservations: a successor with equal
+	// stored fields/resetRev must never join a released owner's
+	// in-flight live probe and reuse its live alias capture (the
+	// non-live variant already keys on gen).
 	key := identityProbeKey("target-live",
-		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10)}, "\x00"),
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10), strconv.FormatUint(candidate.gen, 10)}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
 	paths := dedupeProbePaths([]string{
 		candidate.root,
@@ -1264,6 +1268,20 @@ func publicationMembershipUnchangedLocked(captured aliasMutationCapture, candida
 	return true
 }
 
+// publicationMembershipStillCurrentLocked reports whether no
+// reservation inserted since the capture denotes this publication's
+// target, re-deriving candidates from the live reservation map.
+// Validation probes candidates outside storeReserveMu, so a
+// same-target insertion during those probes is invisible to the
+// captured slice; the commit lock must re-snapshot and re-derive
+// instead of trusting that slice. Insertions denoting a different
+// target (gen newer than the capture but key absent from
+// sameTarget) leave the snapshot valid. Callers must hold
+// storeReserveMu.
+func publicationMembershipStillCurrentLocked(captured aliasMutationCapture, sameTarget map[string]struct{}) bool {
+	return publicationMembershipUnchangedLocked(captured, snapshotAliasCandidatesLocked(), sameTarget)
+}
+
 // deleteReservationsRevLocked retires key's revision entry. Callers must
 // hold storeReserveMu. Retirement is deferred while publication
 // snapshots still watch the key (see storePublicationWatchers): the
@@ -1589,6 +1607,7 @@ func publicationSeenStateMatches(seen publicationSeenState, candKey string, cand
 func snapshotPublicationCandidateLocked(candKey string, candidate *storeReservation) reservationSnapshot {
 	return reservationSnapshot{
 		res:           candidate,
+		gen:           candidate.gen,
 		key:           candKey,
 		tail:          candidate.tail,
 		resetting:     candidate.resetting,
@@ -1612,7 +1631,7 @@ func publicationCandidateSnapshotMatches(snap reservationSnapshot, candidate *st
 	if candidate == nil || snap.res != candidate {
 		return false
 	}
-	if snap.tail != candidate.tail || snap.resetting != candidate.resetting ||
+	if snap.gen != candidate.gen || snap.tail != candidate.tail || snap.resetting != candidate.resetting ||
 		snap.resetRev != candidate.resetRev ||
 		snap.wasReset != candidate.wasReset || snap.identity != candidate.identity ||
 		snap.root != candidate.root || snap.storeDir != candidate.storeDir ||
@@ -2684,6 +2703,33 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 	if !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || !publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
 		storeReserveMu.Unlock()
 		return false, nil
+	}
+	// The alias probes above ran unlocked: a same-target reservation
+	// inserted during them is absent from candidates, so neither the
+	// watched-key check nor the membership check on the stale slice
+	// can see it. Re-snapshot under this lock hold and re-derive:
+	// any key denoting this target that was not watched, and any
+	// post-capture insertion denoting this target, invalidates the
+	// snapshot. The returned seen state is built from this fresh
+	// snapshot so the commit lock never trusts pre-probe membership.
+	candidates = snapshotAliasCandidatesLocked()
+	for _, c := range candidates {
+		if _, same := sameTargetKeys[c.key]; same && c.gen > publishAliasCapture.genSeq {
+			storeReserveMu.Unlock()
+			return false, nil
+		}
+	}
+	// Refresh the same-target set from the fresh snapshot's stored
+	// paths: an insertion whose stored JetStream path equals
+	// publishJS denotes this target even if the pre-probe resolution
+	// never saw it. Live re-derivation happens at the commit lock;
+	// here the stored-path test covers the common alias spelling
+	// without filesystem I/O under the mutex.
+	for _, c := range candidates {
+		if _, watchedKey := watched[c.key]; !watchedKey && publishJS != "" && c.jetstreamPath != "" && c.jetstreamPath == publishJS {
+			storeReserveMu.Unlock()
+			return false, nil
+		}
 	}
 	changedResetting := changedResettingSnapshotsLocked(candidates)
 	storeReserveMu.Unlock()
@@ -5798,6 +5844,53 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						break
 					}
 					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || !publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
+						storeReserveMu.Unlock()
+						if attempt == 3 {
+							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+							break
+						}
+						if !reregisterWatch() {
+							break
+						}
+						continue
+					}
+					// Membership revalidation under the commit lock:
+					// a same-target reservation inserted after the
+					// watch began (gen newer than the capture) whose
+					// stored JetStream path denotes publishJS, or
+					// whose key was never watched while its stored
+					// identity matches the fresh stat, invalidates
+					// this snapshot. The scan below handles
+					// resetting/wasReset candidates via their probe
+					// proofs; this check covers settled insertions
+					// that arrived during the unlocked validation
+					// probes and are absent from seenCandidates.
+					// Unrelated insertions (different stored path and
+					// different identity) leave the snapshot valid.
+					for candKey, candidate := range storeReservations {
+						if candidate == nil || candidate == reservation {
+							continue
+						}
+						if candidate.gen <= publishAliasCapture.genSeq {
+							continue
+						}
+						if candidate.resetting {
+							continue
+						}
+						if publishJS != "" && candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
+							if _, watched := watchedSet[candKey]; !watched {
+								needsRetry = true
+								break
+							}
+						}
+						if tailsMatch(candidate.tail, publishTail) && ((newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && newInfo != nil && os.SameFile(newInfo, candidate.info))) {
+							if _, watched := watchedSet[candKey]; !watched {
+								needsRetry = true
+								break
+							}
+						}
+					}
+					if needsRetry {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
