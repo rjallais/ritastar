@@ -1,6 +1,7 @@
 package nats
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,15 +57,42 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 			close(release)
 		}
 	}
+	leaderDone := make(chan error, 1)
+	var leaderDrained atomic.Bool
+	var scopedDrained atomic.Bool
+	type scopedResult struct {
+		liveStoreDir, liveJSPath string
+		err                      error
+	}
+	scopedDone := make(chan scopedResult, 1)
 	t.Cleanup(func() {
 		// Release and drain any pending probes before restoring the
-		// seams so no goroutine observes a half-restored hook.
+		// seams so no goroutine observes a half-restored hook
+		// (Cubic 6540781101 P2): on a failure path the goroutines may
+		// still be in flight when this cleanup runs; restoring the
+		// process-wide seams first would let them race the restore
+		// and contaminate subsequent tests. Drain both result
+		// channels (bounded) before restoring. The channels are
+		// buffered-1 and each goroutine sends at most once, so a
+		// completed goroutine drains immediately; the timeout only
+		// bounds a wedged probe.
 		releaseLeader()
+		if !leaderDrained.Load() {
+			select {
+			case <-leaderDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if !scopedDrained.Load() {
+			select {
+			case <-scopedDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		liveAliasPathsFn = orig
 		identityProbeJoinHook = origJoinHook
 	})
 
-	leaderDone := make(chan error, 1)
 	go func() {
 		_, _, err := liveAliasPathsBounded(storeDir, time.Now().Add(5*time.Second))
 		leaderDone <- err
@@ -85,11 +113,6 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 	if scope1 == scope2 {
 		t.Fatal("live alias scopes collide")
 	}
-	type scopedResult struct {
-		liveStoreDir, liveJSPath string
-		err                      error
-	}
-	scopedDone := make(chan scopedResult, 1)
 	go func() {
 		ls, lj, err := liveAliasPathsBoundedScoped(storeDir, time.Now().Add(5*time.Second), scope1)
 		scopedDone <- scopedResult{ls, lj, err}
@@ -106,9 +129,12 @@ func TestLiveAliasPathsScopedDoesNotJoinOlderLeader(t *testing.T) {
 	}
 	releaseLeader()
 	if err := <-leaderDone; err != nil {
+		leaderDrained.Store(true)
 		t.Fatalf("leader: %v", err)
 	}
+	leaderDrained.Store(true)
 	scoped := <-scopedDone
+	scopedDrained.Store(true)
 	if scoped.err != nil {
 		t.Fatalf("scoped1: %v", scoped.err)
 	}
@@ -252,20 +278,35 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 			close(release)
 		}
 	}
+	leaderDone := make(chan error, 1)
+	scopedDone := make(chan string, 1)
+	var leaderDrained atomic.Bool
+	var scopedDrained atomic.Bool
 	t.Cleanup(func() {
+		// Drain in-flight probes before restoring the seams
+		// (Cubic 6540781101 P2), as in the live-alias test above.
 		releaseLeader()
+		if !leaderDrained.Load() {
+			select {
+			case <-leaderDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if !scopedDrained.Load() {
+			select {
+			case <-scopedDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		logicalJetstreamPathFn = orig
 		identityProbeJoinHook = origJoinHook
 	})
 
-	leaderDone := make(chan error, 1)
 	go func() {
 		_, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
 		leaderDone <- err
 	}()
 	<-entered
-
-	scopedDone := make(chan string, 1)
 	go func() {
 		got, err := logicalJetstreamPathBoundedScoped(storeDir, time.Now().Add(5*time.Second), logicalJetstreamPathScope())
 		if err != nil {
@@ -286,15 +327,80 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 	}
 	releaseLeader()
 	if err := <-leaderDone; err != nil {
+		leaderDrained.Store(true)
 		t.Fatalf("leader: %v", err)
 	}
-	if got := <-scopedDone; got != freshJS {
+	leaderDrained.Store(true)
+	scopedGot := <-scopedDone
+	scopedDrained.Store(true)
+	if got := scopedGot; got != freshJS {
 		t.Fatalf("scoped resolution = %q, want retargeted %q (joined stale leader?)", got, freshJS)
 	}
-	// Distinct scopes never collide, and the unscoped path-only key
-	// still coalesces by storeDir (historical behavior preserved).
+	// Distinct scopes never collide.
 	if logicalJetstreamPathScope() == logicalJetstreamPathScope() {
 		t.Fatal("logical path scopes collide")
+	}
+	// The unscoped path-only key still coalesces by storeDir
+	// (historical behavior preserved, Cubic 6540781101 P3): a
+	// second unscoped caller started while an unscoped leader is
+	// blocked must join it (join hook fires, no second probe
+	// execution) and observe the leader's resolution. The stub
+	// blocks on release2, which only this sub-check closes, so
+	// the follower provably overlaps the leader.
+	{
+		release2 := make(chan struct{})
+		var calls2 atomic.Int32
+		entered2 := make(chan struct{}, 1)
+		prevFn := logicalJetstreamPathFn
+		logicalJetstreamPathFn = func(dir string) string {
+			calls2.Add(1)
+			select {
+			case entered2 <- struct{}{}:
+			default:
+			}
+			<-release2
+			return freshJS
+		}
+		joins.Store(0)
+		leader2Done := make(chan error, 1)
+		go func() {
+			_, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
+			leader2Done <- err
+		}()
+		<-entered2
+		followerDone := make(chan error, 1)
+		go func() {
+			got, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
+			if err == nil && got != freshJS {
+				err = errors.New("unscoped follower resolution mismatch")
+			}
+			followerDone <- err
+		}()
+		joinDeadline := time.Now().Add(3 * time.Second)
+		for joins.Load() < 1 {
+			if time.Now().After(joinDeadline) {
+				close(release2)
+				logicalJetstreamPathFn = prevFn
+				t.Fatalf("unscoped follower never joined the blocked leader (joins=%d, calls=%d)", joins.Load(), calls2.Load())
+			}
+			time.Sleep(time.Millisecond)
+		}
+		if got := calls2.Load(); got != 1 {
+			close(release2)
+			logicalJetstreamPathFn = prevFn
+			t.Fatalf("unscoped follower started its own probe (calls=%d, want 1 coalesced)", got)
+		}
+		close(release2)
+		if err := <-leader2Done; err != nil {
+			t.Fatalf("unscoped leader: %v", err)
+		}
+		if err := <-followerDone; err != nil {
+			t.Fatalf("unscoped follower: %v", err)
+		}
+		if got := calls2.Load(); got != 1 {
+			t.Fatalf("unscoped executions = %d, want 1 coalesced leader", got)
+		}
+		logicalJetstreamPathFn = prevFn
 	}
 }
 

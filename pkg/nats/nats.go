@@ -6379,29 +6379,54 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								}
 							}
 							if newlyProven {
+								// Repeat the complete candidate conflict scan after
+								// the re-proof (Cubic 6540781101 P1): a settled alias
+								// reservation admitted during the unlocked proof does
+								// not enter changedWasReset (that set is collected
+								// before this branch) and is not resetting, so a
+								// resetting-only rescan would let this publisher commit
+								// over the same store. Exempt only candidates proven
+								// unrelated here or in the first proof (revalidated
+								// unchanged above); every other candidate must pass
+								// the late-alias and backing-identity checks exactly
+								// as in the first pass, plus the resetting/wasReset
+								// rescan gate. Any doubt retries with a fresh snapshot.
 								for candKey, candidate := range storeReservations {
-									if candidate == existing || candidate == nil || !candidate.resetting {
+									if candidate == existing || candidate == nil {
 										continue
 									}
-									proven := false
+									provenSnap := false
 									for _, snap := range changedResettingCommit {
-										if publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
-											proven = true
+										if snap.res == candidate && snap.key == candKey && publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
+											provenSnap = true
 											break
 										}
 									}
-									if !proven {
+									if !provenSnap {
 										for _, snap := range newlyResettingAfterProof {
-											if publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
-												proven = true
+											if snap.res == candidate && snap.key == candKey && publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
+												provenSnap = true
 												break
 											}
 										}
 									}
-									if proven {
+									if provenSnap {
 										continue
 									}
 									if !publicationResettingRescanPassesLocked(candidate, candKey, probedReset, seenCandidates, publishJS) {
+										newlyProven = false
+										break
+									}
+									if candidate.jetstreamPath != "" && candidate.jetstreamPath == publishJS {
+										if _, watched := watchedSet[candKey]; !watched {
+											newlyProven = false
+											break
+										}
+									}
+									if !tailsMatch(candidate.tail, publishTail) {
+										continue
+									}
+									if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && os.SameFile(newInfo, candidate.info)) {
 										newlyProven = false
 										break
 									}
