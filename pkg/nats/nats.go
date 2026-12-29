@@ -5867,6 +5867,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// probes and are absent from seenCandidates.
 					// Unrelated insertions (different stored path and
 					// different identity) leave the snapshot valid.
+					// A post-capture same-tail insertion with no
+					// comparable cached identity cannot be proven
+					// unrelated in memory (Cubic review 6540013761
+					// P1): retry conservatively with a fresh watch,
+					// whose validation probes it live, rather than
+					// publishing over a possible alias. Unrelated
+					// stores carry comparable identities (handle-
+					// derived info on both sides) and stay valid.
 					for candKey, candidate := range storeReservations {
 						if candidate == nil || candidate == reservation {
 							continue
@@ -5883,10 +5891,16 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								break
 							}
 						}
-						if tailsMatch(candidate.tail, publishTail) && ((newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && newInfo != nil && os.SameFile(newInfo, candidate.info))) {
+						if tailsMatch(candidate.tail, publishTail) {
 							if _, watched := watchedSet[candKey]; !watched {
-								needsRetry = true
-								break
+								if (newID != (identityKey{}) && candidate.identity == newID) || (candidate.info != nil && newInfo != nil && os.SameFile(newInfo, candidate.info)) {
+									needsRetry = true
+									break
+								}
+								if !identitiesComparableInMemory(newID, newInfo, candidate) {
+									needsRetry = true
+									break
+								}
 							}
 						}
 					}

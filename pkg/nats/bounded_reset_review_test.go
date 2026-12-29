@@ -312,6 +312,9 @@ func TestPublicationMembershipStillCurrentLocked(t *testing.T) {
 	storeReserveMu.Lock()
 	storeReservations[sameKey] = sameRes
 	storeReservations[otherKey] = otherRes
+	// Unlock via defer so a failing assertion cannot leave the mutex
+	// held and deadlock cleanup (Cubic review 6540013761 P2).
+	defer storeReserveMu.Unlock()
 	sameTarget := map[string]struct{}{sameKey: {}}
 	if publicationMembershipStillCurrentLocked(captured, sameTarget) {
 		t.Fatal("post-capture same-target insertion must invalidate the snapshot")
@@ -324,5 +327,4 @@ func TestPublicationMembershipStillCurrentLocked(t *testing.T) {
 	if !publicationMembershipStillCurrentLocked(captured, sameTarget) {
 		t.Fatal("pre-capture same-target reservation must leave the snapshot valid")
 	}
-	storeReserveMu.Unlock()
 }
