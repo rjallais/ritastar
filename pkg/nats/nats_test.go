@@ -5603,8 +5603,8 @@ func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
 				// (beginPublicationWatch's child stat, then the
 				// commit-window stats) keeps admission and the
 				// final key lookup intact so Start actually
-				// reaches publication; the errStoreBusy assertion
-				// below plus the hits check pin that path.
+				// reaches publication; the wrapped EMFILE
+				// assertion below plus the hits check pin that path.
 				publicationHits.Add(1)
 				return nil, syscall.EMFILE
 			}
