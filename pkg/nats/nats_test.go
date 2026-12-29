@@ -3172,6 +3172,7 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var outcomeDrained atomic.Bool
 	var resumeOnce sync.Once
 	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
 	t.Cleanup(func() {
@@ -3181,9 +3182,14 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 		// resume never closed and the goroutine blocked holding its
 		// admission hold/capture (e.g. a Windows symlink skip).
 		resumeFn()
-		select {
-		case <-outcome:
-		case <-time.After(2 * time.Second):
+		if !outcomeDrained.Load() {
+			select {
+			case drained := <-outcome:
+				if drained.release != nil {
+					drained.release()
+				}
+			case <-time.After(2 * time.Second):
+			}
 		}
 		storeReserveStatProbe = origStatProbe
 	})
@@ -3191,6 +3197,7 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(key, infoJ, 150*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
+		close(outcome)
 	}()
 
 	// Wait until A has taken its (soon-stale) freshRoot stat of J.
@@ -3226,6 +3233,7 @@ func TestReserveStoreRevalidatesFreshRootAfterConcurrentReset(t *testing.T) {
 	// miss B's K in both scans and grant an identity-qualified key; the
 	// revalidation must instead retry, re-stat K, and wait for B (busy
 	// within A's short timeout) rather than granting.
+	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
 		if !errors.Is(out.err, errStoreBusy) {
@@ -3543,6 +3551,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var outcomeDrained atomic.Bool
 	var resumeOnce sync.Once
 	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
 	t.Cleanup(func() {
@@ -3552,9 +3561,14 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 		// resume never closed and the goroutine blocked holding its
 		// admission hold/capture (e.g. a Windows symlink skip).
 		resumeFn()
-		select {
-		case <-outcome:
-		case <-time.After(2 * time.Second):
+		if !outcomeDrained.Load() {
+			select {
+			case drained := <-outcome:
+				if drained.release != nil {
+					drained.release()
+				}
+			case <-time.After(2 * time.Second):
+			}
 		}
 		storeReserveStatProbe = origStatProbe
 	})
@@ -3562,6 +3576,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(keyK1, infoJ, 150*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
+		close(outcome)
 	}()
 
 	// Wait until A has taken its (soon-stale) freshRoot stat of J.
@@ -3597,6 +3612,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossAliasReset(t *testing.T) {
 
 	resumeFn()
 
+	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
 		if !errors.Is(out.err, errStoreBusy) {
@@ -3684,6 +3700,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var outcomeDrained atomic.Bool
 	var resumeOnce sync.Once
 	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
 	t.Cleanup(func() {
@@ -3693,9 +3710,14 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 		// resume never closed and the goroutine blocked holding its
 		// admission hold/capture (e.g. a Windows symlink skip).
 		resumeFn()
-		select {
-		case <-outcome:
-		case <-time.After(2 * time.Second):
+		if !outcomeDrained.Load() {
+			select {
+			case drained := <-outcome:
+				if drained.release != nil {
+					drained.release()
+				}
+			case <-time.After(2 * time.Second):
+			}
 		}
 		storeReserveStatProbe = origStatProbe
 	})
@@ -3703,6 +3725,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 	go func() {
 		_, rel, grantedKey, rerr := reserveStore(keyK1, infoJ, 300*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, key: grantedKey, err: rerr}
+		close(outcome)
 	}()
 
 	// A has taken its (soon-stale) freshRoot stat of J.
@@ -3741,6 +3764,7 @@ func TestReserveStoreRevalidatesFreshRootAcrossFailedResetRelease(t *testing.T) 
 
 	resumeFn()
 
+	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
 		if !errors.Is(out.err, errStoreBusy) {
@@ -7708,6 +7732,7 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 		err     error
 	}
 	outcome := make(chan reserveOutcome, 1)
+	var outcomeDrained atomic.Bool
 	var resumeOnce sync.Once
 	resumeFn := func() { resumeOnce.Do(func() { close(resume) }) }
 	t.Cleanup(func() {
@@ -7717,15 +7742,21 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 		// resume never closed and the goroutine blocked holding its
 		// admission hold/capture (e.g. a Windows symlink skip).
 		resumeFn()
-		select {
-		case <-outcome:
-		case <-time.After(2 * time.Second):
+		if !outcomeDrained.Load() {
+			select {
+			case drained := <-outcome:
+				if drained.release != nil {
+					drained.release()
+				}
+			case <-time.After(2 * time.Second):
+			}
 		}
 		storeReserveStatProbe = origStatProbe
 	})
 	go func() {
 		_, rel, _, rerr := reserveStore(key, infoJ, 300*time.Millisecond, store)
 		outcome <- reserveOutcome{release: rel, err: rerr}
+		close(outcome)
 	}()
 	select {
 	case <-entered:
@@ -7754,6 +7785,7 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 	}
 	defer releaseW()
 	resumeFn()
+	outcomeDrained.Store(true)
 	select {
 	case out := <-outcome:
 		if out.release != nil {

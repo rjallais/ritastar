@@ -366,18 +366,22 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 		}
 		joins.Store(0)
 		leader2Done := make(chan error, 1)
+		var leader2Drained atomic.Bool
 		go func() {
 			_, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
 			leader2Done <- err
+			close(leader2Done)
 		}()
 		<-entered2
 		followerDone := make(chan error, 1)
+		var followerDrained atomic.Bool
 		go func() {
 			got, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(5*time.Second))
 			if err == nil && got != freshJS {
 				err = errors.New("unscoped follower resolution mismatch")
 			}
 			followerDone <- err
+			close(followerDone)
 		}()
 		// Drain both unscoped callers before restoring the hook on
 		// every exit path (CodeRabbit 6541344989 Minor): the outer
@@ -385,13 +389,17 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 		// pair's cleanup before any assertion can fail.
 		t.Cleanup(func() {
 			release2Fn()
-			select {
-			case <-leader2Done:
-			case <-time.After(2 * time.Second):
+			if !leader2Drained.Load() {
+				select {
+				case <-leader2Done:
+				case <-time.After(2 * time.Second):
+				}
 			}
-			select {
-			case <-followerDone:
-			case <-time.After(2 * time.Second):
+			if !followerDrained.Load() {
+				select {
+				case <-followerDone:
+				case <-time.After(2 * time.Second):
+				}
 			}
 			logicalJetstreamPathFn = prevFn
 		})
@@ -410,9 +418,11 @@ func TestLogicalJetstreamPathScopedDoesNotJoinOlderLeader(t *testing.T) {
 			t.Fatalf("unscoped follower started its own probe (calls=%d, want 1 coalesced)", got)
 		}
 		release2Fn()
+		leader2Drained.Store(true)
 		if err := <-leader2Done; err != nil {
 			t.Fatalf("unscoped leader: %v", err)
 		}
+		followerDrained.Store(true)
 		if err := <-followerDone; err != nil {
 			t.Fatalf("unscoped follower: %v", err)
 		}
@@ -467,5 +477,117 @@ func TestPublicationRescanCollectsNewlyResetting(t *testing.T) {
 	res.resetRev++
 	if publicationResettingRescanPassesLocked(res, key, probedReset, seen, otherJS) {
 		t.Fatal("rev-advanced resetting candidate passed rescan gate without re-prove")
+	}
+}
+
+// Review 6542176080 Minor 5083631730: each independence proof must
+// carry its own coalescing scope. A proof that starts after a target
+// change must not join a still-running older leader and consume its
+// pre-change verdict. The leader pauses inside the status seam; the
+// first (pre-change) execution will report "same" once released,
+// while a fresh execution after the change reports "different".
+// The newer proof must run its own execution and prove unrelated.
+func TestPublicationUnrelatedProofScopedDoesNotJoinOlderLeader(t *testing.T) {
+	// Not parallel: swaps the process-wide status seam.
+	tmp := t.TempDir()
+	pubStore := filepath.Join(tmp, "pub")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	otherStore := filepath.Join(tmp, "other")
+	otherJS := filepath.Join(otherStore, "jetstream")
+	for _, js := range []string{pubJS, otherJS} {
+		if err := os.MkdirAll(js, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publishKey := pubJS + "\x00."
+	pubInfo, err := statDirForIdentity(pubJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherInfo, err := statDirForIdentity(otherJS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := reservationSnapshot{
+		key:           otherJS + "\x00.",
+		tail:          ".",
+		wasReset:      true,
+		hasInfo:       true,
+		info:          otherInfo,
+		root:          otherJS,
+		storeDir:      otherStore,
+		jetstreamPath: otherJS,
+	}
+	origStatus := sameLiveFilesystemTargetStatusFn
+	var calls atomic.Int32
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseLeader := func() { releaseOnce.Do(func() { close(release) }) }
+	sameLiveFilesystemTargetStatusFn = func(a, b string) (bool, bool, error) {
+		n := calls.Add(1)
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		if n == 1 {
+			// Pre-change verdict: the targets compared equal.
+			return true, true, nil
+		}
+		return false, true, nil
+	}
+	leaderDone := make(chan bool, 1)
+	var leaderDrained atomic.Bool
+	t.Cleanup(func() {
+		releaseLeader()
+		if !leaderDrained.Load() {
+			select {
+			case <-leaderDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		sameLiveFilesystemTargetStatusFn = origStatus
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	go func() {
+		leaderDone <- wasResetCandidatesProvenUnrelated([]reservationSnapshot{snap}, publishKey, ".", pubStore, pubJS, pubInfo, deadline)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader proof never entered the status comparison")
+	}
+	// Newer proof while the leader is still paused: with its own
+	// scope it runs a fresh execution (second entry) instead of
+	// joining the leader.
+	provenDone := make(chan bool, 1)
+	go func() {
+		provenDone <- wasResetCandidatesProvenUnrelated([]reservationSnapshot{snap}, publishKey, ".", pubStore, pubJS, pubInfo, deadline)
+	}()
+	joinDeadline := time.Now().Add(3 * time.Second)
+	for calls.Load() < 2 {
+		if time.Now().After(joinDeadline) {
+			t.Fatalf("newer proof never started its own comparison (calls=%d); it joined the paused leader", calls.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	releaseLeader()
+	select {
+	case proven := <-provenDone:
+		if !proven {
+			t.Fatal("newer proof failed; fresh comparison should prove unrelated")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("newer proof never returned")
+	}
+	leaderDrained.Store(true)
+	select {
+	case proven := <-leaderDone:
+		if proven {
+			t.Fatal("paused leader proof unexpectedly proven; its pre-change verdict was same-target")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("leader proof never returned")
 	}
 }

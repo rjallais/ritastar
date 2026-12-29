@@ -1719,7 +1719,12 @@ func wasResetCandidatesProvenUnrelated(snaps []reservationSnapshot, publishKey, 
 			continue
 		}
 		fn := sameLiveFilesystemTargetStatusFn
-		key := identityProbeKey("publication-unrelated", snap.jetstreamPath, publishJS)
+		// Unique scope per independence proof (CodeRabbit 6542176080 Minor
+		// 5083631730): the freshness window opens at this proof, so it must
+		// never join a still-running leader started earlier and consume
+		// its pre-change verdict. The token rides in the coalescing key
+		// only; explicit paths keep per-path budgets unchanged.
+		key := identityProbeKey("publication-unrelated", snap.jetstreamPath+"\x00"+logicalJetstreamPathScope(), publishJS)
 		paths := dedupeProbePaths([]string{snap.jetstreamPath, publishJS})
 		same, perr := runBoundedIdentityProbePaths(key, paths, probeDeadline, func() (bool, error) {
 			// Both targets must currently exist as directories: a
@@ -2572,7 +2577,11 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 	probeDeadline := probeDeadlineFor(deadline)
 	for _, target := range targets {
 		_, res, err := runBoundedIdentityProbeResult(
-			identityProbeKey("publication-globalrev", target, publishJS),
+			// Unique scope per proof, as in
+			// wasResetCandidatesProvenUnrelated (CodeRabbit 6542176080 Minor
+			// 5083631730): never join an older leader and consume a verdict
+			// captured before this proof's window opened.
+			identityProbeKey("publication-globalrev", target+"\x00"+logicalJetstreamPathScope(), publishJS),
 			dedupeProbePaths([]string{target, publishJS}),
 			probeDeadline,
 			func() (identityProbeResult, error) {
