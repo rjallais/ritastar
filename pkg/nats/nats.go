@@ -903,16 +903,45 @@ func sameReservationTargetBoundedLive(candidate *storeReservation, storeDir, cal
 	return same, res.liveStoreDir, res.liveJSPath, nil
 }
 
+// liveAliasPathsSeq issues a unique freshness token per
+// live-alias capture so a caller can never join a leader that began
+// before its capture window opened (review 6540105231 Minor
+// 5081936931): coalescing by storeDir alone could hand a caller a
+// pre-retarget resolution captured before an external symlink
+// retarget, and reserveStore's probedTargets revalidation would
+// then wrongly retain a cached negative. Guarded by storeReserveMu
+// via liveAliasPathsScopeLocked; per-path accounting is unchanged
+// because the token rides outside the accounted paths.
+var liveAliasPathsSeq uint64
+
+// liveAliasPathsScopeLocked returns the coalescing scope for one
+// live-alias capture. Callers must hold storeReserveMu.
+func liveAliasPathsScopeLocked() string {
+	liveAliasPathsSeq++
+	return "livepaths-" + strconv.FormatUint(liveAliasPathsSeq, 10)
+}
+
 // liveAliasPathsBounded resolves storeDir's live alias paths inside a
 // deadline-bounded, coalesced probe execution, so a stalled symlink
 // walk cannot wait past deadline. A timeout or probe-budget exhaustion
 // returns errIdentityProbeTimeout/errIdentityProbeBusy with empty
 // resolutions; callers fail closed (busy) on either.
 func liveAliasPathsBounded(storeDir string, deadline time.Time) (string, string, error) {
+	return liveAliasPathsBoundedScoped(storeDir, deadline, "")
+}
+
+// liveAliasPathsBoundedScoped is liveAliasPathsBounded with an extra
+// coalescing scope: the probe key includes scope, so a caller whose
+// freshness window began after an older same-path leader started
+// cannot join that leader and consume resolutions captured before
+// its window opened. An empty scope preserves the historical
+// path-only coalescing. Per-path probe accounting is unchanged:
+// scope rides outside the accounted paths.
+func liveAliasPathsBoundedScoped(storeDir string, deadline time.Time, scope string) (string, string, error) {
 	if storeDir == "" {
 		return "", "", nil
 	}
-	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("livepaths", storeDir, ""), dedupeProbePaths([]string{storeDir, filepath.Join(storeDir, "jetstream")}), deadline, func() (identityProbeResult, error) {
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("livepaths", storeDir, scope), dedupeProbePaths([]string{storeDir, filepath.Join(storeDir, "jetstream")}), deadline, func() (identityProbeResult, error) {
 		liveStoreDir, liveJSPath := liveAliasPathsFn(storeDir)
 		return identityProbeResult{liveStoreDir: liveStoreDir, liveJSPath: liveJSPath}, nil
 	})
@@ -2585,6 +2614,36 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 // its seen state from snapshot validation (absence fails closed); a
 // candidate probed resetting that left that state without either
 // fails closed. Callers must hold storeReserveMu.
+// publicationProvenSnapshotMatchesLocked reports whether candidate,
+// still stored under candKey, matches a proven-unrelated snapshot
+// snap, allowing a resetRev-only advance (review 6540105231 Minor
+// 5081936940). The unrelatedness proof rejects the publish key and
+// any candidate recorded against publishJS outright and compares
+// live identity against the candidate's logical path, so a
+// revision-only advance during the proof still denotes the
+// different store the proof established; requiring the exact proof
+// snapshot would let continuous unrelated reset churn exhaust the
+// publication attempts. Every other field (gen, tail, resetting,
+// wasReset, identity, root, storeDir, jetstreamPath, info, key)
+// must still match exactly. A candidate that left the resetting
+// state (reset completed) does not match here: snap.resetting is
+// true while the live candidate is not, so it fails closed to a
+// fresh snapshot. Callers must hold storeReserveMu.
+func publicationProvenSnapshotMatchesLocked(snap reservationSnapshot, candKey string, candidate *storeReservation) bool {
+	if publicationCandidateSnapshotMatches(snap, candidate) {
+		return candKey == snap.key
+	}
+	if candidate == nil || snap.res != candidate || candKey != snap.key {
+		return false
+	}
+	if !candidate.resetting || !snap.resetting {
+		return false
+	}
+	advanced := snap
+	advanced.resetRev = candidate.resetRev
+	return publicationCandidateSnapshotMatches(advanced, candidate)
+}
+
 func publicationResettingRescanPassesLocked(candidate *storeReservation, candKey string, probedReset map[*storeReservation]targetProbeState, seenCandidates map[*storeReservation]publicationSeenState, publishJS string) bool {
 	if candidate.resetting {
 		curState := targetProbeState{
@@ -2856,6 +2915,37 @@ type storeReservation struct {
 	jetstreamPath string
 }
 
+// plainStatDirBounded reports whether path is a directory via a
+// plain os.Stat executed inside the bounded identity-probe pool
+// under deadline (review 6540105231 Minor 5081936935). The fallback
+// plain stats that follow an unexpected handle-derived failure
+// (EMFILE/EACCES) previously ran synchronously with no deadline, so
+// a stall there was not bounded by the caller's ReadyTimeout. A
+// probe timeout/budget exhaustion returns that error so callers
+// fail closed (busy) instead of reaching a plain stat past the
+// stall. Only the IsDir verdict crosses the probe boundary: the
+// plain FileInfo never escapes to callers, so no lazy Windows
+// os.Stat result can reach a locked comparison or a reservation
+// info field. Per-path accounting uses path alone; the probe key
+// carries a distinct "plainstat" kind so it cannot coalesce with
+// the handle-derived "stat" probe for the same path.
+func plainStatDirBounded(path string, deadline time.Time) (bool, error) {
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("plainstat", path, ""), dedupeProbePaths([]string{path}), deadline, func() (identityProbeResult, error) {
+		info, serr := os.Stat(path)
+		if serr != nil {
+			return identityProbeResult{}, serr
+		}
+		return identityProbeResult{info: info}, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if res.info == nil {
+		return false, nil
+	}
+	return res.info.IsDir(), nil
+}
+
 // storeReservationKeyBounded is storeReservationKey with every
 // identity open/stat executed inside the bounded identity-probe pool
 // (see statDirForIdentityBounded) under deadline. A probe timeout or
@@ -2878,8 +2968,10 @@ func storeReservationKeyBounded(storeDir string, deadline time.Time) (string, os
 	} else if err != nil && isIdentityProbeBudgetErr(err) {
 		return "", nil, err
 	} else if err == nil || !errors.Is(err, os.ErrNotExist) {
-		if plain, perr := os.Stat(filepath.Join(clean, "jetstream")); perr == nil && plain.IsDir() {
+		if plain, perr := plainStatDirBounded(filepath.Join(clean, "jetstream"), deadline); perr == nil && plain {
 			return filepath.Join(clean, "jetstream") + "\x00.", nil, nil
+		} else if isIdentityProbeBudgetErr(perr) {
+			return "", nil, perr
 		}
 	}
 	for dir := clean; ; dir = filepath.Dir(dir) {
@@ -2892,12 +2984,14 @@ func storeReservationKeyBounded(storeDir string, deadline time.Time) (string, os
 		} else if err != nil && isIdentityProbeBudgetErr(err) {
 			return "", nil, err
 		} else if err == nil || !errors.Is(err, os.ErrNotExist) {
-			if plain, perr := os.Stat(dir); perr == nil && plain.IsDir() {
+			if plain, perr := plainStatDirBounded(dir, deadline); perr == nil && plain {
 				child, relErr := filepath.Rel(dir, clean)
 				if relErr != nil {
 					return clean, nil, nil
 				}
 				return filepath.Clean(dir) + "\x00" + child, nil, nil
+			} else if isIdentityProbeBudgetErr(perr) {
+				return "", nil, perr
 			}
 		}
 		parent := filepath.Dir(dir)
@@ -4625,7 +4719,13 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					revalDeadline = time.Now().Add(identityProbeTimeout)
 				}
 				for res, st := range probedTargets {
-					liveStoreDir, liveJSPath, lerr := liveAliasPathsBounded(st.storeDir, revalDeadline)
+					// Freshness-scoped capture: never join a leader that
+					// began before this window opened (review 6540105231
+					// Minor 5081936931).
+					storeReserveMu.Lock()
+					revalScope := liveAliasPathsScopeLocked()
+					storeReserveMu.Unlock()
+					liveStoreDir, liveJSPath, lerr := liveAliasPathsBoundedScoped(st.storeDir, revalDeadline, revalScope)
 					if lerr != nil {
 						return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 					}
@@ -4688,7 +4788,12 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 			return nil, nil, "", fmt.Errorf("%w: %s", errStoreBusy, dir)
 		}
 		if freshRootErr != nil && !errors.Is(freshRootErr, os.ErrNotExist) {
-			if plain, perr := os.Stat(root); perr == nil && !plain.IsDir() {
+			// Bounded plain-stat verdict (review 6540105231 Minor
+			// 5081936935): only IsDir crosses the probe boundary; the
+			// plain FileInfo is never promoted into freshRoot. A probe
+			// budget error proves nothing about the root type, so it
+			// falls through to the discard-info path below.
+			if plainIsDir, perr := plainStatDirBounded(root, freshRootDeadline); perr == nil && !plainIsDir {
 				// The reservation root is a regular file (corrupt or
 				// replaced store path). Fail closed instead of
 				// promoting the lazy os.Stat result into freshRoot:
@@ -5988,6 +6093,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						continue
 					}
+					var newlyResettingAfterProof []reservationSnapshot
 					if moveErr == nil && len(changedResettingCommit) > 0 {
 						// A resetting candidate changed state (resetRev advanced
 						// or a field moved) after its negative probe. Prove its
@@ -6053,6 +6159,102 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								}
 								resetProvenGlobalRev = newerRev
 							}
+							if resetProven && len(newlyResettingAfterProof) > 0 {
+								// Bounded re-prove for candidates that newly entered
+								// (or changed) resetting during the first proof
+								// (review 6540105231 Minor 5081936940): prove them
+								// unrelated outside the lock, then revalidate under
+								// it that each is unchanged (rev-only advances
+								// accepted via publicationProvenSnapshotMatchesLocked)
+								// and that no further resetting doubt appeared. Any
+								// doubt retries with a fresh snapshot.
+								storeReserveMu.Unlock()
+								newlyProven := resettingCandidatesProvenUnrelated(newlyResettingAfterProof, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline))
+								if newlyProven {
+									for _, snap := range newlyResettingAfterProof {
+										same, targetErr := sameReservationTargetBounded(&storeReservation{
+											tail:          snap.tail,
+											resetting:     snap.resetting,
+											resetRev:      snap.resetRev,
+											gen:           snap.gen,
+											root:          snap.root,
+											storeDir:      snap.storeDir,
+											jetstreamPath: snap.jetstreamPath,
+										}, storeDir, publishJS, probeDeadlineFor(pubDeadline))
+										if targetErr != nil || same {
+											newlyProven = false
+											break
+										}
+									}
+								}
+								if !newlyProven {
+									if attempt == 3 {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+									if !reregisterWatch() {
+										break
+									}
+									continue attemptLoop
+								}
+								storeReserveMu.Lock()
+								if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+									newlyProven = false
+								}
+								if current, stillOurs := storeReservations[reservationKey]; !stillOurs || current != existing {
+									newlyProven = false
+								}
+								if newlyProven {
+									for _, snap := range newlyResettingAfterProof {
+										current, ok := storeReservations[snap.key]
+										if !ok || !publicationProvenSnapshotMatchesLocked(snap, snap.key, current) {
+											newlyProven = false
+											break
+										}
+									}
+								}
+								if newlyProven {
+									for candKey, candidate := range storeReservations {
+										if candidate == existing || candidate == nil || !candidate.resetting {
+											continue
+										}
+										proven := false
+										for _, snap := range changedResettingCommit {
+											if publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
+												proven = true
+												break
+											}
+										}
+										if !proven {
+											for _, snap := range newlyResettingAfterProof {
+												if publicationProvenSnapshotMatchesLocked(snap, candKey, candidate) {
+													proven = true
+													break
+												}
+											}
+										}
+										if proven {
+											continue
+										}
+										if !publicationResettingRescanPassesLocked(candidate, candKey, probedReset, seenCandidates, publishJS) {
+											newlyProven = false
+											break
+										}
+									}
+								}
+								if !newlyProven {
+									storeReserveMu.Unlock()
+									if attempt == 3 {
+										moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+										break
+									}
+									if !reregisterWatch() {
+										break
+									}
+									continue attemptLoop
+								}
+							}
+
 							if !resetProven {
 								if attempt == 3 {
 									moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -6078,7 +6280,12 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						if resetProven {
 							for _, snap := range changedResettingCommit {
 								current, ok := storeReservations[snap.key]
-								if !ok || !publicationCandidateSnapshotMatches(snap, current) {
+								// Rev-only acceptance (review 6540105231 Minor
+								// 5081936940): a proven candidate whose resetRev
+								// advanced during the unlocked proof still denotes
+								// the different store the proof established; every
+								// other field must still match exactly.
+								if !ok || !publicationProvenSnapshotMatchesLocked(snap, snap.key, current) {
 									resetProven = false
 									break
 								}
@@ -6113,8 +6320,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 										continue
 									}
 									if !publicationResettingRescanPassesLocked(candidate, candKey, probedReset, seenCandidates, publishJS) {
-										resetProven = false
-										break
+										// Newly-resetting or changed candidate not in
+										// the proven set (review 6540105231 Minor
+										// 5081936940): collect it for a bounded
+										// re-prove below instead of failing the
+										// attempt. Conflicting aliases still fail
+										// closed in that re-prove.
+										newlyResettingAfterProof = append(newlyResettingAfterProof, snapshotPublicationCandidateLocked(candKey, candidate))
+										continue
 									}
 								} else if !publicationResettingRescanPassesLocked(candidate, candKey, probedReset, seenCandidates, publishJS) {
 									resetProven = false
