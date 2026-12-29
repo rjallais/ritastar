@@ -2858,6 +2858,12 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 			}
 			return sameReservationTargetE(candidate, storeDir, callLogicalJS)
 		}
+		type resOutcome struct {
+			release func()
+			err     error
+		}
+		done := make(chan resOutcome, 1)
+		var doneDrained atomic.Bool
 		defer func() {
 			mu.Lock()
 			if !closed {
@@ -2866,17 +2872,27 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 			}
 			mu.Unlock()
 			wg.Wait()
+			// Join the outer reserveStore on every exit (CodeRabbit
+			// 6543157831 Minor): on an early Goexit the buffered
+			// result was never consumed, so a granted reservation
+			// stayed live in storeReservations. Drain it here and
+			// release before the parent restores the probe seam.
+			if !doneDrained.Load() {
+				select {
+				case out := <-done:
+					if out.release != nil {
+						out.release()
+					}
+				case <-time.After(2 * time.Second):
+				}
+			}
 		}()
 
 		kB, iB := storeReservationKey(storeB)
-		type resOutcome struct {
-			release func()
-			err     error
-		}
-		done := make(chan resOutcome, 1)
 		go func() {
 			_, rel, _, rerr := reserveStore(kB, iB, 5*time.Second, storeB)
 			done <- resOutcome{release: rel, err: rerr}
+			close(done)
 		}()
 
 		select {
@@ -2900,6 +2916,7 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 		mu.Unlock()
 		select {
 		case out := <-done:
+			doneDrained.Store(true)
 			if out.err != nil {
 				t.Fatalf("reserveStore(storeB): %v", out.err)
 			}
@@ -2939,6 +2956,12 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 			}
 			return sameReservationTargetE(candidate, storeDir, callLogicalJS)
 		}
+		type startOutcome struct {
+			srv *EmbeddedServer
+			err error
+		}
+		done := make(chan startOutcome, 1)
+		var doneDrained atomic.Bool
 		defer func() {
 			mu.Lock()
 			if !closed {
@@ -2947,13 +2970,22 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 			}
 			mu.Unlock()
 			wg.Wait()
+			// Join the outer Start on every exit (CodeRabbit
+			// 6543157831 Minor): on an early Goexit the buffered
+			// result was never consumed, so a started server
+			// stayed live. Drain it here and close it before the
+			// parent restores the probe seam.
+			if !doneDrained.Load() {
+				select {
+				case out := <-done:
+					if out.srv != nil {
+						_ = out.srv.Close()
+					}
+				case <-time.After(2 * time.Second):
+				}
+			}
 		}()
 
-		type startOutcome struct {
-			srv *EmbeddedServer
-			err error
-		}
-		done := make(chan startOutcome, 1)
 		go func() {
 			srv, serr := Start(Config{
 				StoreDir:     storeB,
@@ -2961,6 +2993,7 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
 			})
 			done <- startOutcome{srv: srv, err: serr}
+			close(done)
 		}()
 
 		select {
@@ -2984,6 +3017,7 @@ func TestResettingTargetProbeRunsOutsideReservationMutex(t *testing.T) {
 		mu.Unlock()
 		select {
 		case out := <-done:
+			doneDrained.Store(true)
 			if out.err != nil {
 				t.Fatalf("Start(storeB): %v", out.err)
 			}
@@ -7816,6 +7850,76 @@ func TestReserveStoreProbesSameTailDistinctAfterExternalReplacement(t *testing.T
 // observe the process-wide counter so a replacement published
 // through an alias spelling (advancing only its own target revision
 // and the global counter) invalidates the snapshot.
+// Regression (CodeRabbit 6543157831 Major): a nested ClearData reset
+// removes its parent directory — a concurrent publisher's JetStream
+// directory — and publishes a different child beneath the recreation.
+// Proving only the new child unrelated to the publisher's directory
+// misses the removal, so the publisher commits a retired identity
+// over the recreation. The bump now records the removal target, and
+// the independence proof must clear it as well.
+func TestPublicationAliasTargetsNestedResetRemovalNotUnrelated(t *testing.T) {
+	// Not parallel: exercises process-wide alias-mutation state.
+	tmp := t.TempDir()
+	w := filepath.Join(tmp, "W")
+	aJS := filepath.Join(w, "jetstream")
+	if err := os.MkdirAll(aJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// B resets nested on aJS: removes aJS, recreates it, and creates
+	// its own jetstream child beneath the recreation.
+	bJS := filepath.Join(aJS, "jetstream")
+	if err := os.RemoveAll(aJS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(bJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	// The recorded bump: published child bJS, removal target aJS.
+	// Against publisher aJS the removal target is string-equal, so
+	// independence must fail closed (retry/busy), never proven.
+	nested := []aliasMutationLogEntry{{target: bJS, removedTarget: aJS}}
+	if publicationAliasTargetsProvenUnrelated(nested, aJS, deadline) {
+		t.Fatal("nested reset removal proven unrelated to the removed publisher directory")
+	}
+	// Same bump spelled through a symlink alias of aJS: the removal
+	// target resolves to the publisher's live directory, so the
+	// live comparison must fail closed as well.
+	aliasRoot := filepath.Join(tmp, "alias")
+	if err := os.MkdirAll(aliasRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aliasJS := filepath.Join(aliasRoot, "jetstream")
+	if err := os.Symlink(aJS, aliasJS); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	aliased := []aliasMutationLogEntry{{target: bJS, removedTarget: aliasJS}}
+	if publicationAliasTargetsProvenUnrelated(aliased, aJS, deadline) {
+		t.Fatal("nested reset removal through an alias proven unrelated to the removed directory")
+	}
+	// Control: a genuinely unrelated store's reset bump (its own
+	// removal target included) still proves unrelated, preserving
+	// the fast path.
+	otherJS := filepath.Join(tmp, "other", "jetstream")
+	if err := os.MkdirAll(otherJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	control := []aliasMutationLogEntry{{target: otherJS, removedTarget: otherJS}}
+	if !publicationAliasTargetsProvenUnrelated(control, aJS, deadline) {
+		t.Fatal("unrelated reset bump not proven unrelated; fast path broken")
+	}
+	// End-to-end through the global-revision proof: capture, bump
+	// with the removal target via the production helper, and require
+	// the proof to fail closed.
+	storeReserveMu.Lock()
+	capture := captureAliasMutationLocked(aJS)
+	bumpAliasMutationRevForTargetWithRemovedLocked(bJS, aJS)
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, aJS, deadline); ok {
+		t.Fatal("global proof accepted a nested reset that removed the publisher directory")
+	}
+}
+
 func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	// Not parallel: swaps process-wide stat hook and counters.
 	tmp := t.TempDir()

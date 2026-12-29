@@ -1013,8 +1013,20 @@ func bumpAliasMutationRevLocked() {
 // back to the process-wide counter alone. Callers must hold
 // storeReserveMu.
 func bumpAliasMutationRevForTargetLocked(target string) {
+	bumpAliasMutationRevForTargetWithRemovedLocked(target, "")
+}
+
+// bumpAliasMutationRevForTargetWithRemovedLocked is
+// bumpAliasMutationRevForTargetLocked for a publication that
+// completed a ClearData reset: removedTarget names the directory
+// the reset removed (the publisher's pre-reset logical JetStream
+// path). It still advances the global counter exactly once, so
+// proven-revision arithmetic over the log tail is unchanged; the
+// removal target rides the same entry for the independence proof.
+// Callers must hold storeReserveMu.
+func bumpAliasMutationRevForTargetWithRemovedLocked(target, removedTarget string) {
 	bumpAliasMutationRevLocked()
-	storeAliasMutationLog = append(storeAliasMutationLog, aliasMutationLogEntry{target: target})
+	storeAliasMutationLog = append(storeAliasMutationLog, aliasMutationLogEntry{target: target, removedTarget: removedTarget})
 	if target == "" {
 		storeAliasMutationRevUntied++
 		return
@@ -1028,8 +1040,19 @@ func bumpAliasMutationRevForTargetLocked(target string) {
 // aliasMutationLogEntry records one alias-mutation bump: the logical
 // target it was scoped to ("" for an untied bump, which invalidates
 // every snapshot conservatively).
+//
+// removedTarget, when set, names the directory the bump's reset
+// removed before recreating it (the removed store's own logical
+// JetStream path), distinct from target, the newly published
+// JetStream child. A nested reset removes its parent directory
+// (the publisher's JetStream directory itself) while publishing a
+// different child beneath the recreation, so proving only the new
+// child unrelated to a publisher's directory would miss that the
+// publisher's directory was removed and recreated (CodeRabbit
+// 6543157831 Major). Independence proofs must clear both targets.
 type aliasMutationLogEntry struct {
-	target string
+	target        string
+	removedTarget string
 }
 
 // aliasMutationRevForTargetLocked returns the current alias-mutation
@@ -2561,18 +2584,36 @@ func publicationGlobalRevProvenUnrelatedSince(captured aliasMutationCapture, pro
 func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publishJS string, deadline time.Time) bool {
 	seen := map[string]struct{}{}
 	var targets []string
+	// appendTarget queues one bumped directory for the live
+	// comparison below. A target string-equal to publishJS is
+	// skipped only for the published child itself: the scoped
+	// revision check has already failed closed for that bump
+	// (publicationAliasRevUnchangedLocked), so it needs no live
+	// proof. A removal target string-equal to publishJS is the
+	// opposite: the reset removed the publisher's own directory,
+	// so independence can never be proven for that entry and the
+	// caller retries (or fails busy) instead of publishing a
+	// stale identity over the recreation.
+	appendTarget := func(target string) {
+		if _, dup := seen[target]; dup {
+			return
+		}
+		seen[target] = struct{}{}
+		targets = append(targets, target)
+	}
 	for _, entry := range tail {
 		if entry.target == "" {
 			return false
 		}
-		if entry.target == publishJS {
-			continue
+		if entry.removedTarget == publishJS {
+			return false
 		}
-		if _, dup := seen[entry.target]; dup {
-			continue
+		if entry.target != publishJS {
+			appendTarget(entry.target)
 		}
-		seen[entry.target] = struct{}{}
-		targets = append(targets, entry.target)
+		if entry.removedTarget != "" {
+			appendTarget(entry.removedTarget)
+		}
 	}
 	probeDeadline := probeDeadlineFor(deadline)
 	for _, target := range targets {
@@ -6670,7 +6711,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								deleteReservationsRevLocked(sourceKey)
 							}
 							bumpReservationsRevLocked(publishKey)
-							bumpAliasMutationRevForTargetLocked(publishJS)
+							// A moved-key publication that completed a ClearData
+							// reset removed the publisher's pre-reset directory:
+							// record it alongside the new child so a nested
+							// publisher whose directory was the removal target
+							// cannot prove this bump unrelated from the child
+							// alone (CodeRabbit 6543157831 Major).
+							removedTarget := ""
+							if cfg.ClearData && explicitStoreDir && (existing.resetting || existing.wasReset) {
+								removedTarget = existing.jetstreamPath
+							}
+							bumpAliasMutationRevForTargetWithRemovedLocked(publishJS, removedTarget)
 							bumpReservationMembershipRevLocked()
 							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 							movedKey := reservationKey
@@ -6692,7 +6743,17 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						identityChanged := newID != existing.identity || (existing.info == nil) != (newInfo == nil) || (existing.info != nil && newInfo != nil && !os.SameFile(newInfo, existing.info))
 						if identityChanged || (cfg.ClearData && explicitStoreDir && existing.resetting) {
 							bumpReservationsRevLocked(publishKey)
-							bumpAliasMutationRevForTargetLocked(publishJS)
+							// Record the removal target when this publication
+							// completes a ClearData reset (see the moved-key
+							// bump above): a nested reset removes its parent
+							// directory while publishing a different child, so
+							// the child alone cannot prove independence to a
+							// publisher of the removed directory.
+							removedTarget := ""
+							if cfg.ClearData && explicitStoreDir && (existing.resetting || existing.wasReset) {
+								removedTarget = existing.jetstreamPath
+							}
+							bumpAliasMutationRevForTargetWithRemovedLocked(publishJS, removedTarget)
 						}
 						existing.info = newInfo
 						existing.identity = newID
