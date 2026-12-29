@@ -557,7 +557,7 @@ var (
 	sameReservationTargetFn          = sameReservationTargetE
 	statDirForIdentityFn             = statDirForIdentityGated
 	logicalJetstreamPathFn           = logicalJetstreamPath
-	logicalStorePathFn               = logicalStorePath
+	logicalStorePathFn               = logicalRemovedStorePath
 	sameAbsentResetStatFn            = os.Stat
 )
 
@@ -2965,9 +2965,12 @@ type storeReservation struct {
 	// so a resetting store still excludes JetStream-child symlink aliases
 	// without retaining the retired inode.
 	jetstreamPath string
-	// resetRemovedStorePath is the resolved logical path of storeDir
-	// itself captured by clearResetIdentity before ClearData's
-	// os.RemoveAll(storeDir). The publication bump records this (not
+	// resetRemovedStorePath is the logical path of the directory entry
+	// ClearData's os.RemoveAll(storeDir) actually unlinks, captured by
+	// clearResetIdentity: storeDir with intermediate symlinks resolved
+	// but a final-component symlink NOT followed (RemoveAll on a final
+	// symlink unlinks the link itself and leaves its target untouched,
+	// Cubic 6544114232). The publication bump records this (not
 	// jetstreamPath, which names storeDir/jetstream) as removedTarget:
 	// a nested reset whose storeDir is another publisher's JetStream
 	// directory removes that directory, while its jetstreamPath names
@@ -3252,6 +3255,35 @@ func logicalStorePath(storeDir string) string {
 	}
 	prefix, missing := splitExistingPrefix(clean)
 	return filepath.Clean(prefix + missing)
+}
+
+// logicalRemovedStorePath resolves the path entry ClearData's
+// os.RemoveAll(storeDir) actually removes: intermediate components
+// of storeDir are followed, but a symlink in the final component
+// is not, because RemoveAll unlinks a final symlink itself rather
+// than its target (Cubic 6544114232). Recording the followed target
+// would falsely reject valid nested resets whose publisher owns
+// that target. A missing final component resolves like
+// logicalStorePath (parent resolved, base appended). Non-absolute
+// synthetic keys return "".
+func logicalRemovedStorePath(storeDir string) string {
+	if storeDir == "" {
+		return ""
+	}
+	path, _, _ := strings.Cut(storeDir, "\x00")
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		return clean
+	}
+	resolvedParent := logicalStorePath(parent)
+	if resolvedParent == "" {
+		return ""
+	}
+	return filepath.Join(resolvedParent, filepath.Base(clean))
 }
 
 // logicalJetstreamPath resolves the logical backing path of "<storeDir>/jetstream",
@@ -3546,8 +3578,9 @@ func logicalJetstreamPathBoundedScoped(storeDir string, deadline time.Time, scop
 	return res.liveJSPath, nil
 }
 
-// logicalStorePathBounded resolves logicalStorePathFn inside the
-// bounded identity-probe pool under deadline (see
+// logicalStorePathBounded resolves logicalStorePathFn (the
+// no-final-follow removal-target resolver) inside the bounded
+// identity-probe pool under deadline (see
 // logicalJetstreamPathBounded): clearResetIdentity must capture the
 // removal target without an unbounded symlink walk stranding the
 // reset. A timeout or budget exhaustion returns that error so the
@@ -4657,10 +4690,11 @@ func clearResetIdentity(key string, res *storeReservation) error {
 		if jsPath == "" {
 			return fmt.Errorf("resolve logical JetStream path before reset: empty path for %q", res.storeDir)
 		}
-		// Capture the directory ClearData removes (storeDir itself),
-		// not its JetStream child: a nested reset removes a parent
-		// directory another publisher owns as its JetStream dir
-		// (CodeRabbit 6544026695 Major).
+		// Capture the directory entry ClearData removes (storeDir
+		// itself, final symlink unfollowed), not its JetStream child:
+		// a nested reset removes a parent directory another publisher
+		// owns as its JetStream dir (CodeRabbit 6544026695 Major;
+		// Cubic 6544114232 for the final-symlink case).
 		removedStorePath, err = logicalStorePathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
 		if err != nil {
 			return fmt.Errorf("resolve logical store path before reset: %w", err)

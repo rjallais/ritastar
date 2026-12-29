@@ -8006,6 +8006,81 @@ func TestClearResetIdentityRecordsRemovedStoreDirNotJetStreamChild(t *testing.T)
 		t.Fatal("nested removal not proven unrelated to a genuinely unrelated directory")
 	}
 }
+func TestClearResetIdentityRemovedPathSkipsFinalSymlink(t *testing.T) {
+	// Not parallel: mutates process-wide reservation maps and probe seams.
+	// Cubic 6544114232: logicalStorePath follows a final symlink on
+	// storeDir, but os.RemoveAll(storeDir) unlinks the symlink itself
+	// and leaves its target untouched. The recorded removal target
+	// must name the link entry (intermediates resolved), so a valid
+	// reset through a final symlink is not falsely rejected when a
+	// publisher owns the symlink target.
+	tmp := t.TempDir()
+	// Publisher target directory W with a JetStream child; W itself
+	// stands in for a publisher directory a proof compares against.
+	w := filepath.Join(tmp, "W")
+	if err := os.MkdirAll(filepath.Join(w, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// B's storeDir is a final-component symlink L -> W.
+	link := filepath.Join(tmp, "L")
+	if err := os.Symlink(w, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	bJS := filepath.Join(link, "jetstream")
+	kB, infoB := storeReservationKey(link)
+	rB, releaseB, _, err := reserveStore(kB, infoB, time.Second, link)
+	if err != nil {
+		t.Fatalf("reserve via final symlink: %v", err)
+	}
+	defer releaseB()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kB]; existing == rB {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	if err := clearResetIdentity(kB, rB); err != nil {
+		t.Fatalf("clearResetIdentity: %v", err)
+	}
+	storeReserveMu.Lock()
+	capturedRemoved := ""
+	if existing := storeReservations[kB]; existing == rB {
+		capturedRemoved = existing.resetRemovedStorePath
+	}
+	storeReserveMu.Unlock()
+	if capturedRemoved != link {
+		t.Fatalf("resetRemovedStorePath = %q, want unlinked entry %q (followed target %q)", capturedRemoved, link, w)
+	}
+	// RemoveAll unlinks only the symlink; W and its child survive.
+	if err := os.RemoveAll(link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(link); !os.IsNotExist(err) {
+		t.Fatalf("RemoveAll(final symlink) should unlink the link, lstat err = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(w, "jetstream")); err != nil {
+		t.Fatalf("symlink target must survive RemoveAll(final symlink): %v", err)
+	}
+	// Recreation at the link path creates a real directory.
+	if err := os.MkdirAll(bJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	bump := []aliasMutationLogEntry{{target: bJS, removedTarget: capturedRemoved}}
+	// The untouched target owner still proves unrelated (the reset
+	// removed only the link), against both W and its JetStream child.
+	if !publicationAliasTargetsProvenUnrelated(bump, w, deadline) {
+		t.Fatal("final-symlink reset falsely rejected against untouched target W")
+	}
+	if !publicationAliasTargetsProvenUnrelated(bump, filepath.Join(w, "jetstream"), deadline) {
+		t.Fatal("final-symlink reset falsely rejected against untouched W/jetstream")
+	}
+	// Control: recording the followed target W would falsely reject
+	// against a publisher at W (removedTarget == publishJS).
+	buggy := []aliasMutationLogEntry{{target: bJS, removedTarget: w}}
+	if publicationAliasTargetsProvenUnrelated(buggy, w, deadline) {
+		t.Fatal("control: followed removedTarget == publishJS should fail the proof")
+	}
+}
 func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	// Not parallel: swaps process-wide stat hook and counters.
 	tmp := t.TempDir()
