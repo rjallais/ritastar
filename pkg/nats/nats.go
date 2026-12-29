@@ -3584,10 +3584,35 @@ func logicalJetstreamPathBoundedScoped(storeDir string, deadline time.Time, scop
 // logicalJetstreamPathBounded): clearResetIdentity must capture the
 // removal target without an unbounded symlink walk stranding the
 // reset. A timeout or budget exhaustion returns that error so the
-// caller fails closed instead of recording no removal target.
+// caller fails closed instead of recording no removal target. A
+// timed-out leader can stay in flight past its caller, so a later
+// capture that coalesced by storeDir alone could join it and record
+// a removal target resolved before an intermediate symlink retarget
+// (CodeRabbit 6544968234 Minor 5085896564): clearResetIdentity
+// therefore uses the scoped variant with a fresh scope per capture.
 func logicalStorePathBounded(storeDir string, deadline time.Time) (string, error) {
+	return logicalStorePathBoundedScoped(storeDir, deadline, "")
+}
+
+// logicalRemovedStorePathSeq issues unique coalescing scopes for
+// reset-removal captures. It is atomic because captures run outside
+// storeReserveMu; the token only needs to be distinct per capture.
+var logicalRemovedStorePathSeq atomic.Uint64
+
+func logicalRemovedStorePathScope() string {
+	return "logicalremoved-" + strconv.FormatUint(logicalRemovedStorePathSeq.Add(1), 10)
+}
+
+// logicalStorePathBoundedScoped is logicalStorePathBounded with an
+// extra coalescing scope: the probe key includes scope, so a capture
+// cannot join an older same-path leader that began before its reset
+// and consume a resolution from before an intermediate retarget. An
+// empty scope preserves the historical path-only coalescing. The
+// scope rides outside the accounted paths, so per-path budget is
+// unchanged.
+func logicalStorePathBoundedScoped(storeDir string, deadline time.Time, scope string) (string, error) {
 	resolveFn := logicalStorePathFn
-	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("logicalstore", storeDir, ""), dedupeProbePaths([]string{storeDir}), deadline, func() (identityProbeResult, error) {
+	_, res, err := runBoundedIdentityProbeResult(identityProbeKey("logicalstore", storeDir, scope), dedupeProbePaths([]string{storeDir}), deadline, func() (identityProbeResult, error) {
 		return identityProbeResult{liveStoreDir: resolveFn(storeDir)}, nil
 	})
 	if err != nil {
@@ -4695,7 +4720,7 @@ func clearResetIdentity(key string, res *storeReservation) error {
 		// a nested reset removes a parent directory another publisher
 		// owns as its JetStream dir (CodeRabbit 6544026695 Major;
 		// Cubic 6544114232 for the final-symlink case).
-		removedStorePath, err = logicalStorePathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
+		removedStorePath, err = logicalStorePathBoundedScoped(res.storeDir, time.Now().Add(identityProbeTimeout), logicalRemovedStorePathScope())
 		if err != nil {
 			return fmt.Errorf("resolve logical store path before reset: %w", err)
 		}

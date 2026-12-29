@@ -6159,9 +6159,37 @@ func TestReserveStoreResettingRecreatedBetweenAbsentStats(t *testing.T) {
 			done <- resOutcome{rel: rel, err: err}
 		}()
 
+		// Drain the reservation result on every early exit
+		// (CodeRabbit 6544968234 Minor 5085896550): t.Fatal runs Goexit
+		// without receiving from done, and setup cleanup then releases
+		// the resetting owner, letting the goroutine acquire and send
+		// its rel callback to nobody — the reservation would leak in
+		// the package-wide map. Release the owner first so a blocked
+		// reserveStore can finish, join it, and invoke any unconsumed
+		// rel exactly once. The successful path consumes the outcome
+		// below and sets relConsumed so this cleanup stays a no-op for
+		// it; the select-default early exits leave relConsumed false
+		// but have already drained done, so the cleanup's non-blocking
+		// receive finds nothing.
+		relConsumed := false
+		t.Cleanup(func() {
+			if relConsumed {
+				return
+			}
+			releaseReset()
+			select {
+			case out := <-done:
+				if out.rel != nil {
+					out.rel()
+				}
+			default:
+			}
+		})
+
 		select {
 		case <-waiting:
 		case out := <-done:
+			relConsumed = true
 			if out.rel != nil {
 				out.rel()
 			}
@@ -6172,6 +6200,7 @@ func TestReserveStoreResettingRecreatedBetweenAbsentStats(t *testing.T) {
 
 		select {
 		case out := <-done:
+			relConsumed = true
 			if out.rel != nil {
 				out.rel()
 			}
@@ -6183,6 +6212,7 @@ func TestReserveStoreResettingRecreatedBetweenAbsentStats(t *testing.T) {
 
 		select {
 		case out := <-done:
+			relConsumed = true
 			if out.err != nil {
 				t.Fatalf("reserveStore after reset release failed: %v", out.err)
 			}
@@ -8080,6 +8110,96 @@ func TestClearResetIdentityRemovedPathSkipsFinalSymlink(t *testing.T) {
 	if publicationAliasTargetsProvenUnrelated(buggy, w, deadline) {
 		t.Fatal("control: followed removedTarget == publishJS should fail the proof")
 	}
+}
+func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
+	// Not parallel: swaps the logicalStorePathFn seam.
+	// CodeRabbit 6544968234 Minor 5085896564: a timed-out removal-target
+	// resolver can stay in flight after its caller fails closed. If an
+	// intermediate parent symlink then retargets, the next
+	// clearResetIdentity must not join that stale leader through the
+	// path-only probe key and record the previous removal path; each
+	// capture carries a fresh scope.
+	tmp := t.TempDir()
+	oldDir := filepath.Join(tmp, "old")
+	nowDir := filepath.Join(tmp, "now")
+	if err := os.MkdirAll(oldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nowDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(tmp, "link")
+	if err := os.Symlink(oldDir, linkParent); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	storeDir := filepath.Join(linkParent, "slot")
+	origFn := logicalStorePathFn
+	entered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var calls atomic.Int64
+	logicalStorePathFn = func(dir string) string {
+		if calls.Add(1) == 1 {
+			close(entered)
+			// Leader captured the pre-retarget resolution, then stalls.
+			stale := filepath.Join(oldDir, "slot")
+			<-releaseLeader
+			return stale
+		}
+		return origFn(dir)
+	}
+	t.Cleanup(func() { logicalStorePathFn = origFn })
+	// Leader times out but stays in flight inside the resolver.
+	leaderDone := make(chan error, 1)
+	go func() {
+		_, err := logicalStorePathBounded(storeDir, time.Now().Add(150*time.Millisecond))
+		leaderDone <- err
+	}()
+	<-entered
+	if err := <-leaderDone; err == nil {
+		t.Fatal("leader capture should have timed out")
+	}
+	// Retarget the intermediate symlink while the leader is in flight.
+	if err := os.Remove(linkParent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nowDir, linkParent); err != nil {
+		t.Fatal(err)
+	}
+	wantNow := filepath.Join(nowDir, "slot")
+	// The production capture (fresh scope) resolves the current path
+	// instead of joining the stale leader.
+	kB, infoB := storeReservationKey(storeDir)
+	rB, releaseB, _, err := reserveStore(kB, infoB, time.Second, storeDir)
+	if err != nil {
+		t.Fatalf("reserve via retargeted parent: %v", err)
+	}
+	defer releaseB()
+	storeReserveMu.Lock()
+	if existing := storeReservations[kB]; existing == rB {
+		existing.resetting = true
+	}
+	storeReserveMu.Unlock()
+	captureDone := make(chan error, 1)
+	go func() { captureDone <- clearResetIdentity(kB, rB) }()
+	select {
+	case cerr := <-captureDone:
+		if cerr != nil {
+			t.Fatalf("clearResetIdentity: %v", cerr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("scoped capture joined the stale leader instead of resolving freshly")
+	}
+	storeReserveMu.Lock()
+	capturedRemoved := ""
+	if existing := storeReservations[kB]; existing == rB {
+		capturedRemoved = existing.resetRemovedStorePath
+	}
+	storeReserveMu.Unlock()
+	if capturedRemoved != wantNow {
+		t.Fatalf("resetRemovedStorePath = %q, want current removal path %q", capturedRemoved, wantNow)
+	}
+	// Unblock the stale leader so no probe goroutine outlives the test.
+	close(releaseLeader)
 }
 func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	// Not parallel: swaps process-wide stat hook and counters.
