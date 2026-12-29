@@ -6686,11 +6686,19 @@ func TestStartFailsClosedWhenPublicationStatStalls(t *testing.T) {
 			return statDirForIdentityGated(p)
 		}
 		defer wg.Done()
-		// Stall only the publication-phase stats: the initial key
-		// discovery (call 1), reserveStore freshRoot (call 2), and
-		// the reserveStore re-stat just before locking (call 3)
-		// proceed so Start reaches publication. Later stats stall.
-		if n >= 4 {
+		// Stall only the watched publication stats: the initial key
+		// discovery (call 1), reserveStore freshRoot (call 2),
+		// the reserveStore re-stat (call 3), the final publication
+		// key lookup in storeReservationKeyBounded (call 4), and
+		// beginPublicationWatch's child stat (call 5) proceed so
+		// Start reaches the commit-window stat. Call 6 is that
+		// watched commit stat (the statDirForIdentityBoundedScoped
+		// call in the publication attempt loop); stalling from
+		// call 6 onward proves the bound on the watched stat
+		// itself, not on the earlier key lookup (call 4), whose
+		// probe-budget error would return errStoreBusy before any
+		// watch runs.
+		if n >= 6 {
 			select {
 			case entered <- struct{}{}:
 			default:
@@ -8080,7 +8088,7 @@ func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
 	seen := map[*storeReservation]publicationSeenState{}
 	probedReset := map[*storeReservation]targetProbeState{
 		otherRes: {
-			tail: ".", resetting: true, resetRev: 1,
+			tail: ".", resetting: true, resetRev: 1, gen: otherRes.gen,
 			root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
 			hasInfo: true, callLogicalJS: pubJS,
 		},
@@ -8124,7 +8132,7 @@ func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
 		t.Fatal("production rescan gate passed for a probed-reset candidate that left resetting state")
 	}
 	if !resettingCandidatesProvenUnrelated([]reservationSnapshot{{
-		res: otherRes, key: otherKey, tail: ".", resetting: true, resetRev: 1,
+		res: otherRes, gen: otherRes.gen, key: otherKey, tail: ".", resetting: true, resetRev: 1,
 		wasReset: true, hasInfo: true, info: otherInfo, identity: identityOf(otherInfo),
 		root: otherJS, storeDir: otherStore, jetstreamPath: otherJS,
 	}}, publishKey, ".", pubStore, pubJS, pubInfo, deadline) {

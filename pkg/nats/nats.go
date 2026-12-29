@@ -452,6 +452,24 @@ var (
 	// keys) and leave this counter untouched, so unrelated snapshots
 	// survive them.
 	storeAliasMutationRevUntied uint64
+	// storeReservationGenSeq assigns per-reservation generations (see
+	// storeReservation.gen). Guarded by storeReserveMu; monotonic and
+	// never reset, so no two reservation objects share a generation.
+	storeReservationGenSeq uint64
+	// storeReservationMembershipRev is a process-wide, never-retired
+	// counter bumped under storeReserveMu whenever a reservation is
+	// inserted into storeReservations (ordinary admission or a displaced
+	// re-key). Admission and publication snapshots capture it before
+	// their final stat and revalidate it under the mutex: a replacement
+	// reserved through another alias spelling during the stat-to-lock
+	// window advances it even though the newcomer's key revision and
+	// alias-mutation counters are untouched, so the stale snapshot
+	// retries with a fresh identity instead of admitting or publishing
+	// over the replacement's live owner. Like the alias-mutation
+	// counter it is monotonic (no delete/reinsert cycle can alias a
+	// stale capture), and unrelated insertions cost at most one retry
+	// bounded by the caller's deadline/attempts.
+	storeReservationMembershipRev uint64
 	// storeDisplacedKeySeq assigns unique discriminators for displaced
 	// reservation map keys when scalar identityKey is zero (Windows) or
 	// collides. Guarded by storeReserveMu.
@@ -822,7 +840,7 @@ func sameLiveAliasBounded(pathA, pathB, tailA, tailB string, deadline time.Time)
 func sameReservationTargetBounded(candidate *storeReservation, storeDir, callLogicalJS string, deadline time.Time) (bool, error) {
 	fn := sameReservationTargetFn
 	key := identityProbeKey("target",
-		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10)}, "\x00"),
+		strings.Join([]string{candidate.tail, candidate.root, candidate.storeDir, candidate.jetstreamPath, storeDir, callLogicalJS, strconv.FormatUint(candidate.resetRev, 10), strconv.FormatUint(candidate.gen, 10)}, "\x00"),
 		strconv.FormatBool(candidate.resetting))
 	// Bound only the actual filesystem paths this comparison touches.
 	// The tail and reset flag stay in the coalescing key above but must
@@ -930,6 +948,19 @@ func reservationsRevForKey(key string) uint64 {
 	return storeReservationsRev[key]
 }
 
+// nextReservationGenLocked returns a fresh per-reservation generation.
+// Callers must hold storeReserveMu.
+func nextReservationGenLocked() uint64 {
+	storeReservationGenSeq++
+	return storeReservationGenSeq
+}
+
+// bumpReservationMembershipRevLocked records a reservation-map
+// insertion. Callers must hold storeReserveMu.
+func bumpReservationMembershipRevLocked() {
+	storeReservationMembershipRev++
+}
+
 // bumpAliasMutationRevLocked records a backing-identity publication
 // for any store. Callers must hold storeReserveMu. The target-scoped
 // overload (bumpAliasMutationRevForTargetLocked) is preferred: the
@@ -989,6 +1020,14 @@ type aliasMutationCapture struct {
 	targetRev uint64
 	untiedRev uint64
 	globalRev uint64
+	// membershipRev is the reservation-membership generation at
+	// capture (see storeReservationMembershipRev), validated by
+	// admission captures. genSeq is the per-reservation generation
+	// sequence at capture; publication validation uses it to spot
+	// candidates inserted after the watch began (gen > genSeq)
+	// that denote the same target.
+	membershipRev uint64
+	genSeq        uint64
 	// admissionWindow is the unique per-admission token issued by
 	// captureAdmissionAliasMutationLocked; zero for publication-watch
 	// captures, which never scope a coalesced stat.
@@ -1148,9 +1187,11 @@ func capturePreWatchAliasMutationLocked(target string) aliasMutationCapture {
 
 func captureAliasMutationLocked(target string) aliasMutationCapture {
 	return aliasMutationCapture{
-		targetRev: aliasMutationRevForTargetLocked(target),
-		untiedRev: storeAliasMutationRevUntied,
-		globalRev: storeAliasMutationRev,
+		targetRev:     aliasMutationRevForTargetLocked(target),
+		untiedRev:     storeAliasMutationRevUntied,
+		globalRev:     storeAliasMutationRev,
+		membershipRev: storeReservationMembershipRev,
+		genSeq:        storeReservationGenSeq,
 	}
 }
 
@@ -1197,7 +1238,30 @@ func aliasMutationUnchangedLocked(captured aliasMutationCapture, target string) 
 // make a stale snapshot read as current. Callers must hold
 // storeReserveMu.
 func admissionAliasMutationUnchangedLocked(captured aliasMutationCapture, target string) bool {
-	return aliasMutationUnchangedLocked(captured, target) && storeAliasMutationRev == captured.globalRev
+	return aliasMutationUnchangedLocked(captured, target) && storeAliasMutationRev == captured.globalRev && storeReservationMembershipRev == captured.membershipRev
+}
+
+// publicationMembershipUnchangedLocked reports whether no reservation
+// inserted since the watch captured its generation sequence denotes
+// this publication's target. A late alias insertion under a
+// never-watched key is invisible to the revision/epoch checks, and
+// its key only joins the re-derived alias set once the candidate
+// snapshot resolves it; comparing generations against the captured
+// sequence catches the insertion even when the candidate's stored
+// identity still differs from the publisher's snapshot (the
+// replacement was reserved after the snapshot stat). Unrelated
+// insertions carry a newer generation too but denote a different
+// target, so they leave the snapshot valid. Callers must hold
+// storeReserveMu.
+func publicationMembershipUnchangedLocked(captured aliasMutationCapture, candidates []reservationSnapshot, sameTarget map[string]struct{}) bool {
+	for _, c := range candidates {
+		if c.gen > captured.genSeq {
+			if _, same := sameTarget[c.key]; same {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // deleteReservationsRevLocked retires key's revision entry. Callers must
@@ -1462,6 +1526,7 @@ func watchPublicationRevLocked(key string) uint64 {
 // outside the mutex.
 type reservationSnapshot struct {
 	res           *storeReservation
+	gen           uint64
 	key           string
 	tail          string
 	resetting     bool
@@ -1737,7 +1802,7 @@ func currentChangedResettingSnapshotsLocked(candidates []reservationSnapshot) []
 // revalidated by the pre-lock sweep in reserveStore, so the under-lock
 // cache comparison must not require them.
 func sameStoredTargetProbeState(a, b targetProbeState) bool {
-	return a.tail == b.tail && a.resetting == b.resetting && a.resetRev == b.resetRev &&
+	return a.tail == b.tail && a.resetting == b.resetting && a.resetRev == b.resetRev && a.gen == b.gen &&
 		a.root == b.root &&
 		a.storeDir == b.storeDir && a.jetstreamPath == b.jetstreamPath &&
 		a.hasInfo == b.hasInfo && a.callLogicalJS == b.callLogicalJS
@@ -1750,6 +1815,7 @@ type targetProbeState struct {
 	tail          string
 	resetting     bool
 	resetRev      uint64
+	gen           uint64
 	root          string
 	storeDir      string
 	jetstreamPath string
@@ -1773,6 +1839,7 @@ func snapshotAliasCandidatesLocked() []reservationSnapshot {
 		}
 		candidates = append(candidates, reservationSnapshot{
 			res:           candidate,
+			gen:           candidate.gen,
 			key:           key,
 			tail:          candidate.tail,
 			resetting:     candidate.resetting,
@@ -1823,6 +1890,7 @@ func resolvePublicationAliasKeys(candidates []reservationSnapshot, publishKey, p
 				tail:          candidate.tail,
 				resetting:     candidate.resetting,
 				resetRev:      candidate.resetRev,
+				gen:           candidate.gen,
 				root:          candidate.root,
 				storeDir:      candidate.storeDir,
 				jetstreamPath: candidate.jetstreamPath,
@@ -2504,6 +2572,7 @@ func publicationResettingRescanPassesLocked(candidate *storeReservation, candKey
 			tail:          candidate.tail,
 			resetting:     true,
 			resetRev:      candidate.resetRev,
+			gen:           candidate.gen,
 			root:          candidate.root,
 			storeDir:      candidate.storeDir,
 			jetstreamPath: candidate.jetstreamPath,
@@ -2599,6 +2668,18 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 			return false, nil
 		}
 	}
+	// Scoped membership check: a candidate inserted after the watch
+	// began (generation newer than the capture) that denotes this
+	// target invalidates the snapshot even when its key was never
+	// watched. Unrelated insertions denote a different target and
+	// are ignored, so their churn cannot exhaust the retries.
+	sameTargetKeys := make(map[string]struct{}, len(currentKeys))
+	for _, key := range currentKeys {
+		sameTargetKeys[key] = struct{}{}
+	}
+	if !publicationMembershipUnchangedLocked(publishAliasCapture, candidates, sameTargetKeys) {
+		return false, nil
+	}
 	storeReserveMu.Lock()
 	if !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || !publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
 		storeReserveMu.Unlock()
@@ -2682,8 +2763,17 @@ func reserveWaitNotify(dir string, fn func()) func() {
 type storeReservation struct {
 	done      chan struct{}
 	closeOnce sync.Once
-	info      os.FileInfo
-	tail      string
+	// gen is a per-reservation generation assigned at creation under
+	// storeReserveMu from a process-wide sequence. It distinguishes
+	// two reservation objects whose stored fields and resetRev compare
+	// equal (a released owner and a successor with the same key/target)
+	// so their target probes never coalesce (see
+	// sameReservationTargetBounded). Snapshot copies carry the owner's
+	// gen so a probe built from a snapshot shares only with probes for
+	// that same reservation object.
+	gen  uint64
+	info os.FileInfo
+	tail string
 	// identity is the backing identity (device+inode) the reservation was
 	// acquired for. A recreated directory keeps the reservation's key but
 	// gains a new identity, so a later start on the new inode is not
@@ -4822,6 +4912,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					tail:          candidate.tail,
 					resetting:     candidate.resetting,
 					resetRev:      candidate.resetRev,
+					gen:           candidate.gen,
 					root:          candidate.root,
 					storeDir:      candidate.storeDir,
 					jetstreamPath: candidate.jetstreamPath,
@@ -4847,9 +4938,10 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					}
 				}
 				if !busy {
-					reservation := &storeReservation{done: make(chan struct{}), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
+					reservation := &storeReservation{done: make(chan struct{}), gen: nextReservationGenLocked(), info: info, tail: tail, identity: want, root: root, storeDir: storeDir, jetstreamPath: logicalJS}
 					storeReservations[mapKey] = reservation
 					bumpReservationsRevLocked(mapKey)
+					bumpReservationMembershipRevLocked()
 					storeReserveMu.Unlock()
 					return reservation, func() {
 						releaseReservation(mapKey, reservation)
@@ -4931,6 +5023,7 @@ func reserveStore(dir string, info os.FileInfo, timeout time.Duration, storeDir 
 					tail:          item.state.tail,
 					resetting:     item.state.resetting,
 					resetRev:      item.state.resetRev,
+					gen:           item.state.gen,
 					root:          item.state.root,
 					storeDir:      item.state.storeDir,
 					jetstreamPath: item.state.jetstreamPath,
@@ -5554,6 +5647,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								tail:          candidate.tail,
 								resetting:     true,
 								resetRev:      candidate.resetRev,
+								gen:           candidate.gen,
 								root:          candidate.root,
 								storeDir:      candidate.storeDir,
 								jetstreamPath: candidate.jetstreamPath,
@@ -5570,6 +5664,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							tail:          rc.state.tail,
 							resetting:     true,
 							resetRev:      rc.state.resetRev,
+							gen:           rc.state.gen,
 							root:          rc.state.root,
 							storeDir:      rc.state.storeDir,
 							jetstreamPath: rc.state.jetstreamPath,
@@ -5740,6 +5835,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								tail:          candidate.tail,
 								resetting:     true,
 								resetRev:      candidate.resetRev,
+								gen:           candidate.gen,
 								root:          candidate.root,
 								storeDir:      candidate.storeDir,
 								jetstreamPath: candidate.jetstreamPath,
@@ -5816,6 +5912,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 									tail:          snap.tail,
 									resetting:     snap.resetting,
 									resetRev:      snap.resetRev,
+									gen:           snap.gen,
 									root:          snap.root,
 									storeDir:      snap.storeDir,
 									jetstreamPath: snap.jetstreamPath,
@@ -6072,6 +6169,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 										tail:          candidate.tail,
 										resetting:     true,
 										resetRev:      candidate.resetRev,
+										gen:           candidate.gen,
 										root:          candidate.root,
 										storeDir:      candidate.storeDir,
 										jetstreamPath: candidate.jetstreamPath,
@@ -6153,6 +6251,7 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 							}
 							bumpReservationsRevLocked(publishKey)
 							bumpAliasMutationRevForTargetLocked(publishJS)
+							bumpReservationMembershipRevLocked()
 							existing.root, existing.tail, _ = strings.Cut(newKey, "\x00")
 							movedKey := reservationKey
 							prevRelease := releaseStore
