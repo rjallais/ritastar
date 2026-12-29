@@ -422,6 +422,12 @@ var (
 	// once no in-flight capture can still observe them (see
 	// pruneAliasMutationLogLocked).
 	storeAliasMutationLog []aliasMutationLogEntry
+	// storeAliasMutationLogBaseRev is the global revision the log's
+	// first retained entry belongs to (the entry for revision
+	// baseRev+1 sits at index 0); it advances with pruning so a
+	// capture's tail is the entries after its globalRev, and a
+	// capture older than the base fails closed.
+	storeAliasMutationLogBaseRev uint64
 	// storeAliasMutationAdmissionHolds counts in-flight reserveStore
 	// admission snapshots per logical JetStream target. Admission
 	// captures a target revision before its unlocked freshRoot stat
@@ -1056,6 +1062,14 @@ func retireAliasMutationRevIfUnusedLocked(target string) {
 // Guarded by storeReserveMu.
 var storePublicationAliasRev = map[string]uint64{}
 
+// storePreWatchAliasRev records the globalRev of each in-flight
+// beginPublicationWatch pre-watch window, keyed by its capture token
+// (see aliasMutationCapture.admissionWindow), so log pruning retains
+// the entries the pre-watch capture may still need to prove unrelated
+// before registration records storePublicationAliasRev.
+// Guarded by storeReserveMu.
+var storePreWatchAliasRev = map[uint64]uint64{}
+
 // storeAdmissionAliasCaptures holds the in-flight reserveStore admission
 // captures whose globalRev still bounds log retention, keyed by
 // admissionWindow. Guarded by storeReserveMu.
@@ -1084,12 +1098,26 @@ func pruneAliasMutationLogLocked() {
 			oldest = capture.globalRev
 		}
 	}
-	drop := storeAliasMutationRev - oldest
+	for _, rev := range storePreWatchAliasRev {
+		if rev < oldest {
+			oldest = rev
+		}
+	}
+	// Entries at or before oldest are unobservable: every live
+	// capture sits at or after oldest, so its tail starts after
+	// oldest. With no live captures oldest is the current global
+	// revision and the whole log drops. The base revision advances
+	// past the dropped entries so tail lookups stay exact.
+	if oldest < storeAliasMutationLogBaseRev {
+		oldest = storeAliasMutationLogBaseRev
+	}
+	drop := oldest - storeAliasMutationLogBaseRev
 	if drop > uint64(len(storeAliasMutationLog)) {
 		drop = uint64(len(storeAliasMutationLog))
 	}
 	if drop > 0 {
 		storeAliasMutationLog = append(storeAliasMutationLog[:0], storeAliasMutationLog[drop:]...)
+		storeAliasMutationLogBaseRev += drop
 	}
 }
 
@@ -1106,6 +1134,16 @@ func recordPublicationAliasRevLocked(keys []string, captured aliasMutationCaptur
 			storePublicationAliasRev[key] = captured.globalRev
 		}
 	}
+}
+
+// capturePreWatchAliasMutationLocked captures a beginPublicationWatch
+// pre-watch window with a unique retention token (see
+// storePreWatchAliasRev). Callers must hold storeReserveMu.
+func capturePreWatchAliasMutationLocked(target string) aliasMutationCapture {
+	capture := captureAliasMutationLocked(target)
+	admissionWindowSeq++
+	capture.admissionWindow = admissionWindowSeq
+	return capture
 }
 
 func captureAliasMutationLocked(target string) aliasMutationCapture {
@@ -1886,8 +1924,8 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		return nil, "", nil, nil, aliasMutationCapture{}, nil, nil, errStoreBusy
 	}
 	storeReserveMu.Lock()
-	preRevs, preEpochs := watchPublicationPreWatchLocked(publishKey, publishJS)
-	preAliasCapture := captureAliasMutationLocked(publishJS)
+	preAliasCapture := capturePreWatchAliasMutationLocked(publishJS)
+	preRevs, preEpochs := watchPublicationPreWatchLocked(publishKey, publishJS, preAliasCapture)
 	statScope := publicationStatScopeLocked()
 	storeReserveMu.Unlock()
 	// Handle-derived (see statDirForIdentity): watchInfo is retained in
@@ -1901,7 +1939,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 	for attempt := 0; attempt < 4; attempt++ {
 		if !time.Now().Before(deadline) {
 			storeReserveMu.Lock()
-			unwatchPublicationPreWatchLocked(publishKey)
+			unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 			storeReserveMu.Unlock()
 			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
 		}
@@ -1911,7 +1949,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		resolved, resolveErr := resolvePublicationAliasKeys(candidates, publishKey, publishTail, storeDir, publishJS, watchInfo, deadline)
 		if resolveErr != nil {
 			storeReserveMu.Lock()
-			unwatchPublicationPreWatchLocked(publishKey)
+			unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 			storeReserveMu.Unlock()
 			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, resolveErr
 		}
@@ -1926,7 +1964,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			// End the pre-watch: the full registration above now
 			// holds the publish key (watcher count drops back to
 			// the registered set only).
-			unwatchPublicationPreWatchLocked(publishKey)
+			unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 			recordPublicationAliasRevLocked(resolved, preAliasCapture)
 			storeReserveMu.Unlock()
 			return resolved, publishJS, revs, epochs, preAliasCapture, freshInfo, freshErr, nil
@@ -2021,7 +2059,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 			}
 			if revalidated {
 				revs, epochs = watchPublicationAliasesWithInfoLocked(resolved, publishJS, watchInfo)
-				unwatchPublicationPreWatchLocked(publishKey)
+				unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 				recordPublicationAliasRevLocked(resolved, preAliasCapture)
 				storeReserveMu.Unlock()
 				return resolved, publishJS, revs, epochs, preAliasCapture, freshInfo, freshErr, nil
@@ -2039,15 +2077,15 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		currentJS, jsErr := logicalJetstreamPathBounded(storeDir, deadline)
 		if jsErr != nil {
 			storeReserveMu.Lock()
-			unwatchPublicationPreWatchLocked(publishKey)
+			unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 			storeReserveMu.Unlock()
 			return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
 		}
 		publishJS = currentJS
 		storeReserveMu.Lock()
-		unwatchPublicationPreWatchLocked(publishKey)
-		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS)
-		preAliasCapture = captureAliasMutationLocked(publishJS)
+		unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
+		preAliasCapture = capturePreWatchAliasMutationLocked(publishJS)
+		preRevs, preEpochs = watchPublicationPreWatchLocked(publishKey, publishJS, preAliasCapture)
 		statScope = publicationStatScopeLocked()
 		storeReserveMu.Unlock()
 		freshInfo, freshErr = statDirForIdentityBoundedScoped(filepath.Join(storeDir, "jetstream"), deadline, statScope)
@@ -2057,7 +2095,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		}
 	}
 	storeReserveMu.Lock()
-	unwatchPublicationPreWatchLocked(publishKey)
+	unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
 	storeReserveMu.Unlock()
 	return nil, publishJS, nil, nil, aliasMutationCapture{}, freshInfo, freshErr, errStoreBusy
 }
@@ -2067,7 +2105,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 // with nil FileInfo, it records preWatchers separately so it forces
 // live probes while active without permanently invalidating cached
 // watcher identity once upgraded (or when another watcher exists).
-func watchPublicationPreWatchLocked(key, publishJS string) (map[string]uint64, map[string]uint64) {
+func watchPublicationPreWatchLocked(key, publishJS string, preAliasCapture aliasMutationCapture) (map[string]uint64, map[string]uint64) {
 	if storePublicationAliases == nil {
 		storePublicationAliases = map[string]map[string]struct{}{}
 	}
@@ -2095,12 +2133,21 @@ func watchPublicationPreWatchLocked(key, publishJS string) (map[string]uint64, m
 		storePublicationWatcherInfo[key] = st
 	}
 	st.preWatchers++
+	if preAliasCapture.admissionWindow != 0 {
+		if storePreWatchAliasRev == nil {
+			storePreWatchAliasRev = map[uint64]uint64{}
+		}
+		storePreWatchAliasRev[preAliasCapture.admissionWindow] = preAliasCapture.globalRev
+	}
 	return map[string]uint64{key: rev}, map[string]uint64{key: epoch}
 }
 
-func unwatchPublicationPreWatchLocked(key string) {
+func unwatchPublicationPreWatchLocked(key string, preAliasCapture aliasMutationCapture) {
 	if st := storePublicationWatcherInfo[key]; st != nil && st.preWatchers > 0 {
 		st.preWatchers--
+	}
+	if preAliasCapture.admissionWindow != 0 {
+		delete(storePreWatchAliasRev, preAliasCapture.admissionWindow)
 	}
 	unwatchPublicationAliasesLocked([]string{key})
 }
@@ -2278,6 +2325,17 @@ func publicationGlobalRevAdvancedLocked(captured aliasMutationCapture) bool {
 	return storeAliasMutationRev != captured.globalRev
 }
 
+// publicationGlobalRevProvenThroughLocked reports whether the
+// process-wide counter still equals provenGlobalRev, the revision a
+// successful publicationGlobalRevProvenUnrelated proof covered.
+// Callers must hold storeReserveMu and must already have rechecked
+// the scoped counters: any bump after the proof — including one
+// scoped to a different string naming the same live directory —
+// advances the counter and fails closed here.
+func publicationGlobalRevProvenThroughLocked(provenGlobalRev uint64) bool {
+	return storeAliasMutationRev == provenGlobalRev
+}
+
 // publicationAliasMutationLogTailLocked returns the log entries bumped
 // after captured.globalRev. A short log (pruned past the capture) is
 // reported via ok=false so callers fail closed. Callers must hold
@@ -2285,6 +2343,9 @@ func publicationGlobalRevAdvancedLocked(captured aliasMutationCapture) bool {
 func publicationAliasMutationLogTailLocked(captured aliasMutationCapture) (tail []aliasMutationLogEntry, ok bool) {
 	if storeAliasMutationRev == captured.globalRev {
 		return nil, true
+	}
+	if captured.globalRev < storeAliasMutationLogBaseRev {
+		return nil, false
 	}
 	advance := storeAliasMutationRev - captured.globalRev
 	if advance > uint64(len(storeAliasMutationLog)) {
@@ -2302,26 +2363,77 @@ func publicationAliasMutationLogTailLocked(captured aliasMutationCapture) (tail 
 // bumps, a bump scoped to publishJS itself, a pruned log tail, and any
 // unresolved comparison fail closed (false). Filesystem probes run
 // outside storeReserveMu; callers must not hold it.
-func publicationGlobalRevProvenUnrelated(captured aliasMutationCapture, publishJS string, deadline time.Time) bool {
+func publicationGlobalRevProvenUnrelated(captured aliasMutationCapture, publishJS string, deadline time.Time) (bool, uint64) {
 	storeReserveMu.Lock()
 	if !publicationGlobalRevAdvancedLocked(captured) {
+		provenRev := storeAliasMutationRev
 		storeReserveMu.Unlock()
-		return true
+		return true, provenRev
 	}
 	if !publicationAliasRevUnchangedLocked(captured, publishJS) {
 		storeReserveMu.Unlock()
-		return false
+		return false, 0
 	}
 	tail, ok := publicationAliasMutationLogTailLocked(captured)
 	if !ok {
 		storeReserveMu.Unlock()
-		return false
+		return false, 0
 	}
+	provenRev := storeAliasMutationRev
+	storeReserveMu.Unlock()
+	if !publicationAliasTargetsProvenUnrelated(tail, publishJS, deadline) {
+		return false, 0
+	}
+	return true, provenRev
+}
+
+// publicationGlobalRevProvenUnrelatedSince reports whether every
+// alias-mutation bump after provenGlobalRev (the revision an earlier
+// proof already covered) is proven unrelated to publishJS, returning
+// the newest proven revision. Bumps at or before provenGlobalRev were
+// proven by the earlier proof and are not re-examined; the scoped and
+// untied counters are still rechecked against the original capture.
+// A pruned newer tail, an untied or publishJS-scoped newer bump, and
+// any unresolved comparison fail closed. Filesystem probes run
+// outside storeReserveMu; callers must not hold it.
+func publicationGlobalRevProvenUnrelatedSince(captured aliasMutationCapture, provenGlobalRev uint64, publishJS string, deadline time.Time) (bool, uint64) {
+	storeReserveMu.Lock()
+	if !publicationAliasRevUnchangedLocked(captured, publishJS) {
+		storeReserveMu.Unlock()
+		return false, 0
+	}
+	if storeAliasMutationRev == provenGlobalRev {
+		newRev := storeAliasMutationRev
+		storeReserveMu.Unlock()
+		return true, newRev
+	}
+	if provenGlobalRev < storeAliasMutationLogBaseRev || provenGlobalRev > storeAliasMutationRev {
+		storeReserveMu.Unlock()
+		return false, 0
+	}
+	advance := storeAliasMutationRev - provenGlobalRev
+	if advance > uint64(len(storeAliasMutationLog)) {
+		storeReserveMu.Unlock()
+		return false, 0
+	}
+	tail := storeAliasMutationLog[len(storeAliasMutationLog)-int(advance):]
+	newRev := storeAliasMutationRev
+	storeReserveMu.Unlock()
+	if !publicationAliasTargetsProvenUnrelated(tail, publishJS, deadline) {
+		return false, 0
+	}
+	return true, newRev
+}
+
+// publicationAliasTargetsProvenUnrelated proves every distinct
+// non-publishJS target in tail denotes a different live directory or
+// a confirmed-absent one. Untied entries fail closed. Filesystem
+// probes run outside storeReserveMu; callers must not hold it.
+func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publishJS string, deadline time.Time) bool {
 	seen := map[string]struct{}{}
 	var targets []string
 	for _, entry := range tail {
 		if entry.target == "" {
-			storeReserveMu.Unlock()
 			return false
 		}
 		if entry.target == publishJS {
@@ -2333,7 +2445,6 @@ func publicationGlobalRevProvenUnrelated(captured aliasMutationCapture, publishJ
 		seen[entry.target] = struct{}{}
 		targets = append(targets, entry.target)
 	}
-	storeReserveMu.Unlock()
 	probeDeadline := probeDeadlineFor(deadline)
 	for _, target := range targets {
 		_, res, err := runBoundedIdentityProbeResult(
@@ -2353,13 +2464,22 @@ func publicationGlobalRevProvenUnrelated(captured aliasMutationCapture, publishJ
 		if res.bothExisted {
 			continue
 		}
-		// Different only because a target is missing. The bumped
-		// directory being gone proves unrelatedness; the bumped
-		// directory still existing beside a missing publishJS
-		// proves nothing and fails closed.
-		if info, serr := statDirForIdentityGated(target); serr == nil && info != nil && info.IsDir() {
+		// Different only because a target is missing or not a
+		// directory. The bumped directory being confirmed absent
+		// proves unrelatedness; the bumped directory still
+		// existing beside a missing publishJS proves nothing and
+		// fails closed. Every other outcome — a bounded-probe
+		// budget failure, a permission error, or a non-directory
+		// — also fails closed: only a confirmed os.ErrNotExist
+		// from the bounded stat proves absence.
+		info, serr := statDirForIdentityBounded(target, probeDeadline)
+		if serr != nil || info == nil || !info.IsDir() {
+			if serr != nil && errors.Is(serr, os.ErrNotExist) {
+				continue
+			}
 			return false
 		}
+		return false
 	}
 	return true
 }
@@ -2448,8 +2568,13 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 	}
 	globalAdvanced := publicationGlobalRevAdvancedLocked(publishAliasCapture)
 	storeReserveMu.Unlock()
-	if globalAdvanced && !publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, deadline) {
-		return false, nil
+	provenGlobalRev := publishAliasCapture.globalRev
+	if globalAdvanced {
+		proven, rev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, deadline)
+		if !proven {
+			return false, nil
+		}
+		provenGlobalRev = rev
 	}
 	storeReserveMu.Lock()
 	candidates := snapshotAliasCandidatesLocked()
@@ -2468,6 +2593,10 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 		}
 	}
 	storeReserveMu.Lock()
+	if !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || !publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
+		storeReserveMu.Unlock()
+		return false, nil
+	}
 	changedResetting := changedResettingSnapshotsLocked(candidates)
 	storeReserveMu.Unlock()
 	if len(changedResetting) > 0 && !resettingCandidatesProvenUnrelated(changedResetting, publishKey, publishTail, storeDir, publishJS, publishInfo, deadline) {
@@ -5502,7 +5631,8 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 					// not invalidate it when every bumped target is
 					// proven unrelated; prove that outside the lock,
 					// then re-check the scoped counters under it.
-					if !publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline)) {
+					provenUnrelated, provenGlobalRev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
+					if !provenUnrelated {
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
 							break
@@ -5512,13 +5642,50 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						}
 						continue
 					}
-					storeReserveMu.Lock()
 					// Re-check the captured revisions/epochs atomically
 					// with the publication below: a same-target release
 					// or publication between validation and this lock
 					// hold must retry with a fresh snapshot instead of
-					// publishing the stale one.
-					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+					// publishing the stale one. A global advance after
+					// the proof above (including one scoped to a
+					// different string naming this live directory) is
+					// proven incrementally outside the lock and only
+					// then accepted under it, so unrelated bumps do
+					// not retry solely for advancing the counter.
+					for {
+						storeReserveMu.Lock()
+						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+							storeReserveMu.Unlock()
+							if attempt == 3 {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+							if !reregisterWatch() {
+								break
+							}
+							continue
+						}
+						if publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
+							break
+						}
+						storeReserveMu.Unlock()
+						provenNewer, newerRev := publicationGlobalRevProvenUnrelatedSince(publishAliasCapture, provenGlobalRev, publishJS, probeDeadlineFor(pubDeadline))
+						if !provenNewer {
+							if attempt == 3 {
+								moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
+								break
+							}
+							if !reregisterWatch() {
+								break
+							}
+							continue
+						}
+						provenGlobalRev = newerRev
+					}
+					if moveErr != nil {
+						break
+					}
+					if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || !publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
 						storeReserveMu.Unlock()
 						if attempt == 3 {
 							moveErr = fmt.Errorf("%w: %s", errStoreBusy, newKey)
@@ -5613,8 +5780,14 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// through resettingCandidatesProvenUnrelated.
 						storeReserveMu.Unlock()
 						resetProven := resettingCandidatesProvenUnrelated(changedResettingCommit, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline))
-						if resetProven && !publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline)) {
-							resetProven = false
+						var resetProvenGlobalRev uint64
+						if resetProven {
+							proven, rev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
+							if !proven {
+								resetProven = false
+							} else {
+								resetProvenGlobalRev = rev
+							}
 						}
 						if resetProven {
 							// The snapshot proof reads stored fields; also require
@@ -5636,8 +5809,26 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 								}
 							}
 						}
+						if resetProven {
+							for {
+								storeReserveMu.Lock()
+								if publicationGlobalRevProvenThroughLocked(resetProvenGlobalRev) {
+									break
+								}
+								storeReserveMu.Unlock()
+								provenNewer, newerRev := publicationGlobalRevProvenUnrelatedSince(publishAliasCapture, resetProvenGlobalRev, publishJS, probeDeadlineFor(pubDeadline))
+								if !provenNewer {
+									resetProven = false
+									break
+								}
+								resetProvenGlobalRev = newerRev
+							}
+							if !resetProven {
+								break
+							}
+						}
 						storeReserveMu.Lock()
-						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || (resetProven && !publicationGlobalRevProvenThroughLocked(resetProvenGlobalRev)) {
 							resetProven = false
 						}
 						if current, stillOurs := storeReservations[reservationKey]; !stillOurs || current != existing {
@@ -5734,11 +5925,35 @@ func Start(cfg Config) (*EmbeddedServer, error) {
 						// with a fresh snapshot (or fails busy).
 						storeReserveMu.Unlock()
 						proven := wasResetCandidatesProvenUnrelated(changedWasReset, publishKey, publishTail, storeDir, publishJS, newInfo, probeDeadlineFor(pubDeadline))
-						if proven && !publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline)) {
-							proven = false
+						var provenGlobalRev uint64
+						if proven {
+							ok, rev := publicationGlobalRevProvenUnrelated(publishAliasCapture, publishJS, probeDeadlineFor(pubDeadline))
+							if !ok {
+								proven = false
+							} else {
+								provenGlobalRev = rev
+							}
+						}
+						if proven {
+							for {
+								storeReserveMu.Lock()
+								if publicationGlobalRevProvenThroughLocked(provenGlobalRev) {
+									break
+								}
+								storeReserveMu.Unlock()
+								provenNewer, newerRev := publicationGlobalRevProvenUnrelatedSince(publishAliasCapture, provenGlobalRev, publishJS, probeDeadlineFor(pubDeadline))
+								if !provenNewer {
+									proven = false
+									break
+								}
+								provenGlobalRev = newerRev
+							}
+							if !proven {
+								break
+							}
 						}
 						storeReserveMu.Lock()
-						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) {
+						if !publicationRevisionsUnchangedLocked(publishRevs) || !publicationEpochsUnchangedLocked(publishEpochs) || !publicationAliasRevUnchangedLocked(publishAliasCapture, publishJS) || (proven && !publicationGlobalRevProvenThroughLocked(provenGlobalRev)) {
 							proven = false
 						}
 						if current, stillOurs := storeReservations[reservationKey]; !stillOurs || current != existing {

@@ -5592,10 +5592,16 @@ func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
 
 	t.Run("DirectPublicationNilInfo", func(t *testing.T) {
 		var calls atomic.Int64
+		var publicationHits atomic.Int64
 		statDirForIdentityFn = func(p string) (os.FileInfo, error) {
-			if p == storeJS && calls.Add(1) >= 3 {
+			if p == storeJS && calls.Add(1) >= 4 {
 				// Call 1: initial storeReservationKey; Call 2: reserveStore
-				// freshRoot; Call 3+: publication storeReservationKey.
+				// freshRoot; Call 3: reserveStore re-stat just before
+				// locking; Call 4+: publication-phase stats
+				// (beginPublicationWatch child stat, then commit-window
+				// stats). Injecting from call 4 keeps admission intact
+				// so Start actually reaches publication.
+				publicationHits.Add(1)
 				return nil, syscall.EMFILE
 			}
 			return statDirForIdentityGated(p)
@@ -5607,6 +5613,9 @@ func TestStartPublicationFailsClosedWhenIdentityUnavailable(t *testing.T) {
 		})
 		if srv != nil {
 			_ = srv.Close()
+		}
+		if publicationHits.Load() == 0 {
+			t.Fatal("publication identity fault never injected; Start did not reach publication")
 		}
 		if !errors.Is(serr, errStoreBusy) {
 			t.Fatalf("Start with unavailable publication identity err = %v, want errStoreBusy", serr)
@@ -6667,9 +6676,10 @@ func TestStartFailsClosedWhenPublicationStatStalls(t *testing.T) {
 		}
 		defer wg.Done()
 		// Stall only the publication-phase stats: the initial key
-		// discovery (call 1) and reserveStore freshRoot (call 2)
+		// discovery (call 1), reserveStore freshRoot (call 2), and
+		// the reserveStore re-stat just before locking (call 3)
 		// proceed so Start reaches publication. Later stats stall.
-		if n >= 3 {
+		if n >= 4 {
 			select {
 			case entered <- struct{}{}:
 			default:
@@ -7767,7 +7777,7 @@ func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	if !otherUnchanged {
 		t.Fatal("publication alias rev changed after bump scoped to a different target")
 	}
-	if !publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); !ok {
 		t.Fatal("global advance from a different live directory not proven unrelated")
 	}
 	storeReserveMu.Lock()
@@ -7778,22 +7788,152 @@ func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	if sameUnchanged {
 		t.Fatal("publication alias rev still unchanged after bump scoped to publishJS itself")
 	}
-	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); ok {
 		t.Fatal("global advance scoped to publishJS itself proven unrelated")
 	}
 	storeReserveMu.Lock()
 	capture = captureAliasMutationLocked(storeJS)
 	bumpAliasMutationRevForTargetLocked("")
 	storeReserveMu.Unlock()
-	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); ok {
 		t.Fatal("untied bump proven unrelated; proof must fail closed")
 	}
 	storeReserveMu.Lock()
 	capture = captureAliasMutationLocked(storeJS)
 	bumpAliasMutationRevForTargetLocked(aliasJS)
 	storeReserveMu.Unlock()
-	if publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline) {
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); ok {
 		t.Fatal("global advance from a symlink alias of the same live directory proven unrelated")
+	}
+	// Cubic 6537736713 P1 (fallback): when the live comparison reports
+	// different only because a path is missing, only a confirmed
+	// os.ErrNotExist from the bounded stat proves the bumped target
+	// gone. Any other stat outcome (error or a still-existing
+	// directory) must fail closed.
+	goneJS := filepath.Join(tmp, "gone", "jetstream")
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(goneJS)
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); !ok {
+		t.Fatal("global advance from a confirmed-absent target not proven unrelated")
+	}
+	origStat2 := statDirForIdentityFn
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p == goneJS {
+			return nil, errors.New("simulated stat failure")
+		}
+		return origStat2(p)
+	}
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(goneJS)
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); ok {
+		t.Fatal("global advance with failing fallback stat proven unrelated; proof must fail closed")
+	}
+	statDirForIdentityFn = origStat2
+	// Cubic 6537736713 P1 (atomicity): the proven global revision must
+	// be revalidated under the commit lock. A bump after the proof —
+	// here scoped to a symlink alias of the same live directory,
+	// which the scoped publishJS check cannot see — advances the
+	// counter past the proven revision and must fail the recheck.
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	storeReserveMu.Unlock()
+	ok, provenRev := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline)
+	if !ok {
+		t.Fatal("global advance from a different live directory not proven unrelated")
+	}
+	storeReserveMu.Lock()
+	throughOK := publicationGlobalRevProvenThroughLocked(provenRev)
+	storeReserveMu.Unlock()
+	if !throughOK {
+		t.Fatal("proven global revision rejected before any post-proof bump")
+	}
+	storeReserveMu.Lock()
+	bumpAliasMutationRevForTargetLocked(aliasJS)
+	throughAfter := publicationGlobalRevProvenThroughLocked(provenRev)
+	storeReserveMu.Unlock()
+	if throughAfter {
+		t.Fatal("post-proof alias bump accepted against proven global revision")
+	}
+	// CodeRabbit 6538260095 Minor 5080366567 (pruning): entries a live
+	// capture still needs must survive pruning, and the tail must stay
+	// exact after the log base advances. A capture at the oldest
+	// revision retains its whole tail; once no capture remains, the
+	// next prune drops the log and advances the base.
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	// Register the capture as a watched-key retention holder, as
+	// beginPublicationWatch does via recordPublicationAliasRevLocked,
+	// so pruning must retain its tail.
+	watchPublicationAliasesLocked([]string{publishKey}, storeJS)
+	recordPublicationAliasRevLocked([]string{publishKey}, capture)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	pruneAliasMutationLogLocked()
+	if _, ok := publicationAliasMutationLogTailLocked(capture); !ok {
+		t.Fatal("pruning dropped log entries a live capture still needs")
+	}
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); !ok {
+		t.Fatal("retained tail not proven unrelated after pruning")
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked([]string{publishKey})
+	pruneAliasMutationLogLocked()
+	storeReserveMu.Unlock()
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline); !ok {
+		t.Fatal("tail after base advance not proven unrelated")
+	}
+	// CodeRabbit 6538260095 Minor 5080366570 (pre-watch retention): a
+	// pre-watch capture's entries survive pruning until the window
+	// ends, so registration-time validation can still prove them.
+	storeReserveMu.Lock()
+	preCapture := capturePreWatchAliasMutationLocked(storeJS)
+	watchPublicationPreWatchLocked(publishKey, storeJS, preCapture)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	pruneAliasMutationLogLocked()
+	_, preTailOK := publicationAliasMutationLogTailLocked(preCapture)
+	storeReserveMu.Unlock()
+	if !preTailOK {
+		t.Fatal("pruning dropped entries a pre-watch capture still needs")
+	}
+	if ok, _ := publicationGlobalRevProvenUnrelated(preCapture, storeJS, proofDeadline); !ok {
+		t.Fatal("pre-watch tail not proven unrelated after retention")
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationPreWatchLocked(publishKey, preCapture)
+	storeReserveMu.Unlock()
+	// CodeRabbit 6538260095 Minor 5080366586 (incremental proof): a
+	// bump after an earlier proof is accepted by proving only the
+	// newer entries; a newer bump scoped to an alias of the same live
+	// directory fails the incremental proof.
+	storeReserveMu.Lock()
+	capture = captureAliasMutationLocked(storeJS)
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	storeReserveMu.Unlock()
+	ok, provenRev = publicationGlobalRevProvenUnrelated(capture, storeJS, proofDeadline)
+	if !ok {
+		t.Fatal("initial proof failed")
+	}
+	storeReserveMu.Lock()
+	bumpAliasMutationRevForTargetLocked(otherJS)
+	storeReserveMu.Unlock()
+	ok, provenRev = publicationGlobalRevProvenUnrelatedSince(capture, provenRev, storeJS, proofDeadline)
+	if !ok {
+		t.Fatal("incremental proof rejected an unrelated newer bump")
+	}
+	storeReserveMu.Lock()
+	bumpAliasMutationRevForTargetLocked(aliasJS)
+	storeReserveMu.Unlock()
+	if ok, _ := publicationGlobalRevProvenUnrelatedSince(capture, provenRev, storeJS, proofDeadline); ok {
+		t.Fatal("incremental proof accepted a newer alias-of-same-directory bump")
 	}
 	// Scoped stat: a stalled unscoped leader must not be joined.
 	origStat := statDirForIdentityFn
