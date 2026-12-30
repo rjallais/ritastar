@@ -22,6 +22,7 @@ import (
 	"ritastar/internal/db/zz"
 	"ritastar/internal/features/auth"
 	"ritastar/internal/features/board/pages"
+	"ritastar/internal/static"
 	"ritastar/pkg/events"
 	"ritastar/pkg/logger"
 	embeddednats "ritastar/pkg/nats"
@@ -594,7 +595,6 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-src="`,
 		`id="board-region" class="stack" data-seq="0" data-gen="0" data-src="0"`,
 		`&amp;auth=0`,
-		`u.pathname + u.search`,
 		`without Datastar, item actions use your saved actor preference.`,
 		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
 		`const sum = document.getElementById(&#39;rename-summary-&#39; + rid);`,
@@ -677,40 +677,73 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `data-stream-url=`) || !strings.Contains(recoveryHTML, `ritastar-stream-reconnect`) {
 		t.Fatal("rendered page must carry a reconnectable stream URL and reconnect handler")
 	}
+	helperURL := static.Path("js/board-stream.js")
+	helperTag := `<script type="module" src="` + helperURL + `" data-ignore></script>`
+	helperIdx := strings.Index(recoveryHTML, helperTag)
+	datastarIdx := strings.Index(recoveryHTML, static.Path("vendor/datastar.js"))
+	if helperIdx < 0 || datastarIdx < 0 || helperIdx >= datastarIdx {
+		t.Fatalf("board-stream.js module tag must render before datastar.js (helperIdx=%d datastarIdx=%d)", helperIdx, datastarIdx)
+	}
 	if !strings.Contains(recoveryHTML, `data-on:ritastar-stream-reconnect="if (document.hidden || (el._streamInflight || 0) > 0) return; const u = el.getAttribute('data-stream-url'); if (u) { const c = (el._streamController = new AbortController()); @get(u, {retry: 'never', openWhenHidden: true, requestCancellation: c, filterSignals: {include: /^$/}}) }"`) {
 		t.Fatal("reconnect handler must read data-stream-url and pass it to @get")
 	}
-	if !strings.Contains(recoveryHTML, "const u = new URL(host.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); host.setAttribute('data-stream-url', u.pathname + u.search);") {
-		t.Fatal("board updates must refresh s, g, and src on data-stream-url")
+	if !strings.Contains(recoveryHTML, "if (id === 'board-region' && t === 'datastar-patch-elements') { window.__ritastarBoardStream?.syncURL(document.getElementById('board-stream-host'), document.getElementById('board-region')); return; }") ||
+		!strings.Contains(recoveryHTML, "if (region) window.__ritastarBoardStream?.syncURL(el, region);") {
+		t.Fatal("board updates and mutation observer must refresh s, g, and src via __ritastarBoardStream.syncURL")
+	}
+	if !strings.Contains(recoveryHTML, "if (id === 'board-stream-host') { window.__ritastarBoardStream?.handleFetch(d.el, t, d.argsRaw, $_accessMismatch, (s) => { $_streamState = s; }); return; }") {
+		t.Fatal("board-stream-host fetch events must delegate to __ritastarBoardStream.handleFetch")
+	}
+	if !strings.Contains(recoveryHTML, "window.__ritastarBoardStream?.bindVisibility(el);") {
+		t.Fatal("board-stream-host initialization must bind visibility handling via __ritastarBoardStream.bindVisibility")
 	}
 	if strings.Count(recoveryHTML, "openWhenHidden: true") != 2 {
 		t.Fatal("initial and reconnect streams must disable stale automatic visibility resumes")
 	}
-	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
+	jsReq := httptest.NewRequest(http.MethodGet, helperURL, nil)
+	jsRec := httptest.NewRecorder()
+	static.Handler().ServeHTTP(jsRec, jsReq)
+	if jsRec.Code != http.StatusOK {
+		t.Fatalf("GET %s returned status %d, want 200", helperURL, jsRec.Code)
+	}
+	if ct := jsRec.Header().Get("Content-Type"); !strings.Contains(strings.ToLower(ct), "javascript") {
+		t.Fatalf("GET %s Content-Type = %q, want javascript", helperURL, ct)
+	}
+	helperJS := jsRec.Body.String()
+	if !strings.Contains(helperJS, "if (!host || host.id !== 'board-stream-host') return;") {
+		t.Fatal("handleFetch must scope stream events strictly to #board-stream-host")
+	}
+	if !strings.Contains(helperJS, "u.searchParams.set('s', region.dataset.seq || '0');") ||
+		!strings.Contains(helperJS, "u.searchParams.set('g', region.dataset.gen || '0');") ||
+		!strings.Contains(helperJS, "u.searchParams.set('src', region.dataset.src || '0');") ||
+		!strings.Contains(helperJS, "u.pathname + u.search") {
+		t.Fatal("syncURL must refresh s, g, and src on data-stream-url")
+	}
+	if !strings.Contains(helperJS, "document.addEventListener('visibilitychange'") || !strings.Contains(helperJS, "host._streamController?.abort()") {
 		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
 	}
-	if !strings.Contains(recoveryHTML, "el._streamPaused = false; el.dispatchEvent(new Event(&#39;ritastar-stream-reconnect&#39;));") {
-		t.Fatal("initialization visibility listener must resume a paused stream through the current URL")
+	if !strings.Contains(helperJS, "host._streamPaused = false;\n\t\t\t\thost.dispatchEvent(new Event('ritastar-stream-reconnect'));") {
+		t.Fatal("paused stream resume must clear _streamPaused and dispatch ritastar-stream-reconnect")
 	}
-	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now(); }") {
+	if !strings.Contains(helperJS, "else if (type === 'datastar-patch-elements') {\n\t\thost._streamSawBoard = true;\n\t\tif (!host._streamOpenedAt) host._streamOpenedAt = Date.now();\n\t\tif (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now();\n\t}") {
 		t.Fatal("board patches must start the stream-health clock on the first event and record confirmation time without eagerly resetting retry backoff")
 	}
-	if !strings.Contains(recoveryHTML, "host._streamOpenedAt = 0; host._streamSignalOpenedAt = 0; host._streamSawBoard = false; host._streamSawSignal = false;") ||
-		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamSignalOpenedAt) host._streamSignalOpenedAt = Date.now(); }") {
+	if !strings.Contains(helperJS, "host._streamOpenedAt = 0;\n\t\thost._streamSignalOpenedAt = 0;\n\t\thost._streamSawBoard = false;\n\t\thost._streamSawSignal = false;") ||
+		!strings.Contains(helperJS, "else if (type === 'datastar-patch-signals') {\n\t\thost._streamSawSignal = true;\n\t\tif (!host._streamOpenedAt) host._streamOpenedAt = Date.now();\n\t\tif (!host._streamSignalOpenedAt) host._streamSignalOpenedAt = Date.now();\n\t}") {
 		t.Fatal("stream start must leave the health clock unset and signal patches must start it on the first event without resetting backoff")
 	}
-	if !strings.Contains(recoveryHTML, "const streamHealthy = (host._streamSawBoard && host._streamConfirmedAt > 0 && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt >= 1000) || (host._streamSawSignal && host._streamSignalOpenedAt > 0 && Date.now() - host._streamSignalOpenedAt > 5000);") ||
-		!strings.Contains(recoveryHTML, "const boardConfirmed = host._streamSawBoard && host._streamConfirmedAt > 0;") ||
-		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
+	if !strings.Contains(helperJS, "(host._streamSawBoard && host._streamConfirmedAt > 0 && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt >= 1000) || (host._streamSawSignal && host._streamSignalOpenedAt > 0 && Date.now() - host._streamSignalOpenedAt > 5000);") ||
+		!strings.Contains(helperJS, "const boardConfirmed = host._streamSawBoard && host._streamConfirmedAt > 0;") ||
+		!strings.Contains(helperJS, "if (streamHealthy) host._streamRetry = 0;") {
 		t.Fatal("the finished handler must reset retry backoff only after a confirmed board patch on a stream whose first event arrived at least 1000ms earlier, or after a signal-only stream stayed open past 5s")
 	}
-	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
-		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
+	if !strings.Contains(helperJS, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
+		!strings.Contains(helperJS, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
 		t.Fatal("non-transient 4xx stream responses must suppress automatic retries")
 	}
-	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
-		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") ||
-		!strings.Contains(recoveryHTML, "Math.max(boardConfirmed ? 1000 : 0,") {
+	if !strings.Contains(helperJS, "Math.min((host._streamRetry || 0) + 1, 11)") ||
+		!strings.Contains(helperJS, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") ||
+		!strings.Contains(helperJS, "Math.max(boardConfirmed ? 1000 : 0,") {
 		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget and keep a minimum delay after a confirmed board patch")
 	}
 	view := props.Board
