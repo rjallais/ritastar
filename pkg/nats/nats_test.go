@@ -181,27 +181,19 @@ func TestSyncIntermediateSymlinkParentsAllowsMissingProcSuffix(t *testing.T) {
 const parallelNonContentionTimeout = 5 * time.Second
 
 // reserveStoreUnblocked acquires a reservation that must not contend with any
-// existing owner. It pairs parallelNonContentionTimeout with a wait-boundary
-// probe so any unexpected contention fails sharply instead of silently waiting
-// for another owner to release.
+// existing owner. It must be called on the test goroutine: on unexpected
+// wait-boundary entry, the probe fails the test immediately via t.Fatalf
+// (reserveStore invokes listeners with no locks held, and runtime.Goexit
+// unwinds deferred unnotify and owner releases cleanly) instead of stalling
+// for parallelNonContentionTimeout.
 func reserveStoreUnblocked(t *testing.T, dir string, info os.FileInfo, storeDir string) (*storeReservation, func(), string, error) {
 	t.Helper()
-	var waited atomic.Bool
 	unnotify := reserveWaitNotify(dir, func() {
-		waited.Store(true)
+		t.Helper()
+		t.Fatalf("unexpectedly entered reservation wait boundary for %q", dir)
 	})
 	defer unnotify()
-	res, release, grantedKey, err := reserveStore(dir, info, parallelNonContentionTimeout, storeDir)
-	if waited.Load() {
-		if release != nil {
-			release()
-		}
-		if err != nil {
-			return nil, nil, "", fmt.Errorf("unexpectedly entered reservation wait boundary for %q: %w", dir, err)
-		}
-		return nil, nil, "", fmt.Errorf("unexpectedly entered reservation wait boundary for %q", dir)
-	}
-	return res, release, grantedKey, err
+	return reserveStore(dir, info, parallelNonContentionTimeout, storeDir)
 }
 
 func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
