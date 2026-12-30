@@ -4708,7 +4708,11 @@ func clearResetIdentity(key string, res *storeReservation) error {
 	var removedStorePath string
 	if res != nil {
 		var err error
-		jsPath, err = logicalJetstreamPathBounded(res.storeDir, time.Now().Add(identityProbeTimeout))
+		// Capture the JetStream logical path in a fresh probe scope alongside
+		// removedStorePath so a timed-out unscoped leader cannot pair a stale
+		// jetstreamPath with a fresh removal path after a symlink retarget
+		// (Cubic 6545065815 P2).
+		jsPath, err = logicalJetstreamPathBoundedScoped(res.storeDir, time.Now().Add(identityProbeTimeout), logicalJetstreamPathScope())
 		if err != nil {
 			return fmt.Errorf("resolve logical JetStream path before reset: %w", err)
 		}
