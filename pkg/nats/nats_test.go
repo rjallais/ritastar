@@ -175,6 +175,35 @@ func TestSyncIntermediateSymlinkParentsAllowsMissingProcSuffix(t *testing.T) {
 	}
 }
 
+// parallelNonContentionTimeout gives non-contention reserveStore calls in
+// parallel tests enough budget to absorb cross-test admission retries and
+// bounded identity probes under -race without flaking on unrelated churn.
+const parallelNonContentionTimeout = 5 * time.Second
+
+// reserveStoreUnblocked acquires a reservation that must not contend with any
+// existing owner. It pairs parallelNonContentionTimeout with a wait-boundary
+// probe so any unexpected contention fails sharply instead of silently waiting
+// for another owner to release.
+func reserveStoreUnblocked(t *testing.T, dir string, info os.FileInfo, storeDir string) (*storeReservation, func(), string, error) {
+	t.Helper()
+	var waited atomic.Bool
+	unnotify := reserveWaitNotify(dir, func() {
+		waited.Store(true)
+	})
+	defer unnotify()
+	res, release, grantedKey, err := reserveStore(dir, info, parallelNonContentionTimeout, storeDir)
+	if waited.Load() {
+		if release != nil {
+			release()
+		}
+		if err != nil {
+			return nil, nil, "", fmt.Errorf("unexpectedly entered reservation wait boundary for %q: %w", dir, err)
+		}
+		return nil, nil, "", fmt.Errorf("unexpectedly entered reservation wait boundary for %q", dir)
+	}
+	return res, release, grantedKey, err
+}
+
 func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
@@ -191,7 +220,7 @@ func TestStoreReservationKeyUsesDirectoryIdentity(t *testing.T) {
 	if keyA == keyB || infoA == nil || infoB == nil || !os.SameFile(infoA, infoB) {
 		t.Fatalf("expected distinct spellings with same filesystem identity: (%q,%v) (%q,%v)", keyA, infoA, keyB, infoB)
 	}
-	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
+	_, release, _, err := reserveStoreUnblocked(t, keyA, infoA, keyA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +242,7 @@ func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	key, info := storeReservationKey(store)
-	_, release, _, err := reserveStore(key, info, 500*time.Millisecond, key)
+	_, release, _, err := reserveStoreUnblocked(t, key, info, key)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -232,7 +261,7 @@ func TestStaleReservationDoesNotBlockRecreatedDirectory(t *testing.T) {
 	if newKey == key && os.SameFile(info, newInfo) {
 		t.Fatalf("recreated store unexpectedly kept the same identity; test would not exercise the reset")
 	}
-	if _, releaseNew, _, err := reserveStore(newKey, newInfo, 200*time.Millisecond, newKey); err != nil {
+	if _, releaseNew, _, err := reserveStoreUnblocked(t, newKey, newInfo, newKey); err != nil {
 		t.Fatalf("new start blocked by stale reservation on old inode: %v", err)
 	} else {
 		defer releaseNew()
@@ -254,7 +283,7 @@ func TestReservationAliasStillContends(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	keyA, infoA := storeReservationKey(store)
-	_, release, _, err := reserveStore(keyA, infoA, time.Second, keyA)
+	_, release, _, err := reserveStoreUnblocked(t, keyA, infoA, keyA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +302,7 @@ func TestReservationAliasStillContends(t *testing.T) {
 func TestReservationNilInfoBlocksSameKey(t *testing.T) {
 	t.Parallel()
 
-	_, release, _, err := reserveStore("ns-nil-info-reservation", nil, time.Second, "ns-nil-info-reservation")
+	_, release, _, err := reserveStoreUnblocked(t, "ns-nil-info-reservation", nil, "ns-nil-info-reservation")
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -290,7 +319,7 @@ func TestUnresolvableIdentityStillBlocks(t *testing.T) {
 
 	// Reserve a key with nil info, then a second start supplying info that
 	// resolves to the zero identity on this platform must contend, not bypass.
-	_, release, _, err := reserveStore("ns-unresolvable", nil, time.Second, "ns-unresolvable")
+	_, release, _, err := reserveStoreUnblocked(t, "ns-unresolvable", nil, "ns-unresolvable")
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -304,7 +333,7 @@ func TestUnresolvableIdentityStillBlocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(other)
-	if _, release, _, err := reserveStore(k, i, time.Second, k); err != nil {
+	if _, release, _, err := reserveStoreUnblocked(t, k, i, k); err != nil {
 		t.Fatalf("unrelated store blocked: %v", err)
 	} else {
 		defer release()
@@ -325,7 +354,7 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ancestorKey, ancestorInfo := storeReservationKey(store)
-	_, release1, _, err := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
+	_, release1, _, err := reserveStoreUnblocked(t, ancestorKey, ancestorInfo, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -345,7 +374,7 @@ func TestRecomputeKeyAfterWaitOnCreation(t *testing.T) {
 	})
 	defer unnotify()
 	go func() {
-		res, rel, grantedKey, rerr := reserveStore(ancestorKey, ancestorInfo, time.Second, store)
+		res, rel, grantedKey, rerr := reserveStore(ancestorKey, ancestorInfo, parallelNonContentionTimeout, store)
 		done <- result{res: res, rel: rel, key: grantedKey, err: rerr}
 	}()
 	// Confirm the second caller is blocked on the first owner's reservation
@@ -394,7 +423,7 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	_, release1, _, err := reserveStore(k, i, time.Second, store)
+	_, release1, _, err := reserveStoreUnblocked(t, k, i, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -429,7 +458,7 @@ func TestRefreshIdentityAfterWait(t *testing.T) {
 		_ = os.MkdirAll(filepath.Join(store, "jetstream"), 0o700)
 		release1()
 	}()
-	_, release, _, err := reserveStore(k, i, time.Second, store)
+	_, release, _, err := reserveStore(k, i, parallelNonContentionTimeout, store)
 	if err != nil {
 		t.Fatalf("re-reserve after wait: %v", err)
 	}
@@ -473,7 +502,7 @@ func TestResettingDoesNotBlockUnrelatedStore(t *testing.T) {
 		}
 	}
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, kA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, kA)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -485,7 +514,7 @@ func TestResettingDoesNotBlockUnrelatedStore(t *testing.T) {
 	storeReserveMu.Unlock()
 	// Unrelated store B must not be blocked by A's resetting reservation.
 	kB, iB := storeReservationKey(storeB)
-	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, kB)
+	_, releaseB, _, err := reserveStoreUnblocked(t, kB, iB, kB)
 	if err != nil {
 		t.Fatalf("unrelated store B blocked by unrelated resetting reservation: %v", err)
 	}
@@ -504,7 +533,7 @@ func TestResettingMatchesAcrossKeyRepresentations(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	r, release, _, err := reserveStore(k, i, time.Second, store)
+	r, release, _, err := reserveStoreUnblocked(t, k, i, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -545,7 +574,7 @@ func TestResettingAliasMissingStoreStillMatches(t *testing.T) {
 	}
 	store := filepath.Join(real, "store")
 	k, i := storeReservationKey(store)
-	r, release, _, err := reserveStore(k, i, time.Second, store)
+	r, release, _, err := reserveStoreUnblocked(t, k, i, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -580,7 +609,7 @@ func TestResettingDoesNotBlockSharedParentSibling(t *testing.T) {
 		}
 	}
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, storeA)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -592,7 +621,7 @@ func TestResettingDoesNotBlockSharedParentSibling(t *testing.T) {
 	storeReserveMu.Unlock()
 	// Both stores share the same parent; B must not be blocked by A.
 	kB, iB := storeReservationKey(storeB)
-	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	_, releaseB, _, err := reserveStoreUnblocked(t, kB, iB, storeB)
 	if err != nil {
 		t.Fatalf("unrelated sibling blocked by resetting reservation: %v", err)
 	}
@@ -612,7 +641,7 @@ func TestResettingAliasStillContends(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	k, i := storeReservationKey(real)
-	r, release, _, err := reserveStore(k, i, time.Second, real)
+	r, release, _, err := reserveStoreUnblocked(t, k, i, real)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -655,7 +684,7 @@ func TestReserveUsesResolvedStore(t *testing.T) {
 	// reserveStore is keyed by the path; verify a resolved-target reservation
 	// is distinct from the pre-resolution key but holds the same identity.
 	preKey, preInfo := storeReservationKey(link)
-	_, release, _, err := reserveStore(preKey, preInfo, time.Second, link)
+	_, release, _, err := reserveStoreUnblocked(t, preKey, preInfo, link)
 	if err != nil {
 		t.Fatalf("pre-reserve: %v", err)
 	}
@@ -677,7 +706,7 @@ func TestResettingReservationBlocksConcurrentStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	r, release, _, err := reserveStore(k, i, time.Second, k)
+	r, release, _, err := reserveStoreUnblocked(t, k, i, k)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -722,7 +751,7 @@ func TestResetExclusiveWhileReplacing(t *testing.T) {
 		t.Fatal(err)
 	}
 	k, i := storeReservationKey(store)
-	r, release, _, err := reserveStore(k, i, time.Second, store)
+	r, release, _, err := reserveStoreUnblocked(t, k, i, store)
 	if err != nil {
 		t.Fatalf("first reserve: %v", err)
 	}
@@ -915,7 +944,9 @@ func TestStartEmptyStoreDirClearDataPreservesDefaultBase(t *testing.T) {
 }
 
 func TestStartClearDataWithMissingParent(t *testing.T) {
-	t.Parallel()
+	// Not parallel: Start(ClearData) opens a bounded 4-attempt publication
+	// watch, which parallel tests releasing synthetic resetting=true
+	// reservations invalidate via storeAliasMutationRevUntied.
 
 	dir := filepath.Join(t.TempDir(), "missing", "nats")
 	srv, err := Start(Config{StoreDir: dir, ClearData: true, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
@@ -1160,7 +1191,7 @@ func TestClearDataResetDoesNotBlockUnrelatedStoreOnReusedInode(t *testing.T) {
 		t.Fatal(err)
 	}
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, storeA)
 	if err != nil {
 		t.Fatalf("reserve storeA: %v", err)
 	}
@@ -1185,7 +1216,7 @@ func TestClearDataResetDoesNotBlockUnrelatedStoreOnReusedInode(t *testing.T) {
 	// An unrelated store B whose directory synthetically reuses store A's
 	// freed FileInfo/inode must NOT collide with store A's resetting entry.
 	kB, _ := storeReservationKey(storeB)
-	_, releaseB, _, err := reserveStore(kB, iA, 50*time.Millisecond, storeB)
+	_, releaseB, _, err := reserveStoreUnblocked(t, kB, iA, storeB)
 	if err != nil {
 		t.Fatalf("unrelated storeB blocked by freed inode of resetting storeA: %v", err)
 	}
@@ -1212,7 +1243,7 @@ func TestClearDataResetExcludesJetStreamChildAlias(t *testing.T) {
 	}
 
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, storeA)
 	if err != nil {
 		t.Fatalf("reserve storeA: %v", err)
 	}
@@ -1269,7 +1300,7 @@ func TestClearDataResetExcludesProcRootJetStreamChildAlias(t *testing.T) {
 	}
 
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, storeA)
 	if err != nil {
 		t.Fatalf("reserve storeA: %v", err)
 	}
@@ -1312,7 +1343,7 @@ func TestClearDataResetLiveFilesystemIdentityPreservesCaseSensitivity(t *testing
 		t.Fatal(err)
 	}
 	kUpper, iUpper := storeReservationKey(upper)
-	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	rUpper, releaseUpper, _, err := reserveStoreUnblocked(t, kUpper, iUpper, upper)
 	if err != nil {
 		t.Fatalf("reserve upper: %v", err)
 	}
@@ -1346,7 +1377,7 @@ func TestClearDataResetLiveFilesystemIdentityPreservesCaseSensitivity(t *testing
 		t.Fatal(err)
 	}
 	kLower, iLower := storeReservationKey(lower)
-	_, releaseLower, _, err := reserveStore(kLower, iLower, 50*time.Millisecond, lower)
+	_, releaseLower, _, err := reserveStoreUnblocked(t, kLower, iLower, lower)
 	if err != nil {
 		t.Fatalf("distinct case-variant store blocked on case-sensitive volume: %v", err)
 	}
@@ -1390,7 +1421,7 @@ func TestClearDataResetAbsentCaseVariantBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	kUpper, iUpper := storeReservationKey(upper)
-	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	rUpper, releaseUpper, _, err := reserveStoreUnblocked(t, kUpper, iUpper, upper)
 	if err != nil {
 		t.Fatalf("reserve upper: %v", err)
 	}
@@ -1431,7 +1462,7 @@ func TestResettingMissingStoreDoesNotBlockAncestorJetstreamAlias(t *testing.T) {
 	}
 	storeA := filepath.Join(parent, "a")
 	kA, iA := storeReservationKey(storeA)
-	rA, releaseA, _, err := reserveStore(kA, iA, time.Second, storeA)
+	rA, releaseA, _, err := reserveStoreUnblocked(t, kA, iA, storeA)
 	if err != nil {
 		t.Fatalf("reserve missing store: %v", err)
 	}
@@ -1453,7 +1484,7 @@ func TestResettingMissingStoreDoesNotBlockAncestorJetstreamAlias(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	kB, iB := storeReservationKey(storeB)
-	_, releaseB, _, err := reserveStore(kB, iB, 50*time.Millisecond, storeB)
+	_, releaseB, _, err := reserveStoreUnblocked(t, kB, iB, storeB)
 	if err != nil {
 		t.Fatalf("ancestor jetstream alias blocked by missing-store reset: %v", err)
 	}
@@ -1494,7 +1525,7 @@ func TestClearDataResetAbsentDanglingCaseVariantSymlinkBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	kUpper, iUpper := storeReservationKey(upper)
-	rUpper, releaseUpper, _, err := reserveStore(kUpper, iUpper, time.Second, upper)
+	rUpper, releaseUpper, _, err := reserveStoreUnblocked(t, kUpper, iUpper, upper)
 	if err != nil {
 		t.Fatalf("reserve upper: %v", err)
 	}
