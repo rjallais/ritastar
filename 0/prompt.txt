@@ -1,0 +1,29 @@
+Run review loop until clean before mergins
+
+---
+
+Run one final PR @coderabbitai full review before merge
+
+---
+
+Update on pull request #31 (https://github.com/rjallais/ritastar/pull/31), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/31#issuecomment-8212430948
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #31 (https://github.com/rjallais/ritastar/pull/31), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "No actionable comments were generated in the recent review. The architecture assessment raised merge risk from minimal to low. Walkthrough The board page now uses a static JavaScript module for str..." https://github.com/rjallais/ritastar/pull/31#issuecomment-8212430948
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Sure, go ahead
+
+---
+
+OK, time to tackle the next issue
