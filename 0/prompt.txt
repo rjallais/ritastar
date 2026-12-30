@@ -1,0 +1,25 @@
+Everything looks clean, you may trigger one final CodeRabbit review
+
+---
+
+Update on pull request #30 (https://github.com/rjallais/ritastar/pull/30), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/30#issuecomment-8211641032
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #30 (https://github.com/rjallais/ritastar/pull/30), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "No actionable comments were generated in the recent review. This is a test-only change that makes parallel reservation tests more reliable, with no production behavior change, so it is ready to mer..." https://github.com/rjallais/ritastar/pull/30#issuecomment-8211641032
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Go ahead
+
+---
+
+Great! Let's move on to next Issue (lowest hanging fruit)
