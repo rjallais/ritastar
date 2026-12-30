@@ -8108,14 +8108,17 @@ func TestClearResetIdentityRemovedPathSkipsFinalSymlink(t *testing.T) {
 		t.Fatal("control: followed removedTarget == publishJS should fail the proof")
 	}
 }
-func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
-	// Not parallel: swaps the logicalStorePathFn seam.
-	// CodeRabbit 6544968234 Minor 5085896564: a timed-out removal-target
-	// resolver can stay in flight after its caller fails closed. If an
-	// intermediate parent symlink then retargets, the next
-	// clearResetIdentity must not join that stale leader through the
-	// path-only probe key and record the previous removal path; each
-	// capture carries a fresh scope.
+
+type clearResetStaleLeaderSpec struct {
+	seamPtr       *func(string) string
+	probeKind     string
+	stalePath     func(oldDir string) string
+	runLeader     func(storeDir string, deadline time.Time) error
+	reserveBefore bool
+}
+
+func runClearResetIdentityStaleLeaderTest(t *testing.T, spec clearResetStaleLeaderSpec) {
+	t.Helper()
 	tmp := t.TempDir()
 	oldDir := filepath.Join(tmp, "old")
 	nowDir := filepath.Join(tmp, "now")
@@ -8130,7 +8133,34 @@ func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	storeDir := filepath.Join(linkParent, "slot")
-	origFn := logicalStorePathFn
+
+	var (
+		releaseB func()
+		kB       string
+		rB       *storeReservation
+	)
+	reserve := func() {
+		var infoB os.FileInfo
+		var err error
+		kB, infoB = storeReservationKey(storeDir)
+		rB, releaseB, _, err = reserveStore(kB, infoB, time.Second, storeDir)
+		if err != nil {
+			t.Fatalf("reserve storeDir: %v", err)
+		}
+		storeReserveMu.Lock()
+		if existing := storeReservations[kB]; existing == rB {
+			existing.resetting = true
+		}
+		storeReserveMu.Unlock()
+	}
+	if spec.reserveBefore {
+		// Reserve storeDir before hooking the seam so reserveStore's
+		// own unscoped logicalJetstreamPathBounded lookup does not join
+		// the stalled leader below.
+		reserve()
+	}
+
+	origFn := *spec.seamPtr
 	entered := make(chan struct{})
 	releaseLeader := make(chan struct{})
 	var releaseOnce sync.Once
@@ -8143,17 +8173,17 @@ func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
 	leaderDone := make(chan error, 1)
 	captureDone := make(chan error, 1)
 	var calls atomic.Int64
-	logicalStorePathFn = func(dir string) string {
+	*spec.seamPtr = func(dir string) string {
 		if calls.Add(1) == 1 {
 			defer close(leaderProbeDone)
 			leaderEntered.Store(true)
-			leaderKey := identityProbeKey("logicalstore", storeDir, "")
+			leaderKey := identityProbeKey(spec.probeKind, storeDir, "")
 			identityProbeInflightMu.Lock()
 			leaderCall.Store(identityProbeInflight[leaderKey])
 			identityProbeInflightMu.Unlock()
 			close(entered)
 			// Leader captured the pre-retarget resolution, then stalls.
-			stale := filepath.Join(oldDir, "slot")
+			stale := spec.stalePath(oldDir)
 			<-releaseLeader
 			return stale
 		}
@@ -8162,8 +8192,8 @@ func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
 	t.Cleanup(func() {
 		// Unblock and fully join the stalled leader probe (including
 		// semaphore and inflight-map teardown via c.done) and any
-		// in-flight capture before restoring logicalStorePathFn
-		// (Cubic 6545065815 P2).
+		// in-flight capture before restoring the seam and releasing
+		// the reservation (Cubic 6545065815 P2, 6555010063 P3).
 		unblockLeader()
 		if leaderStarted.Load() && !leaderDrained.Load() {
 			<-leaderDone
@@ -8177,41 +8207,35 @@ func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
 		if captureStarted.Load() && !captureDrained.Load() {
 			<-captureDone
 		}
-		logicalStorePathFn = origFn
+		*spec.seamPtr = origFn
+		if releaseB != nil {
+			releaseB()
+		}
 	})
-	// Leader times out but stays in flight inside the resolver.
+
 	leaderStarted.Store(true)
 	go func() {
-		_, err := logicalStorePathBounded(storeDir, time.Now().Add(150*time.Millisecond))
-		leaderDone <- err
+		leaderDone <- spec.runLeader(storeDir, time.Now().Add(150*time.Millisecond))
 	}()
 	<-entered
-	err := <-leaderDone
+	lerr := <-leaderDone
 	leaderDrained.Store(true)
-	if err == nil {
+	if lerr == nil {
 		t.Fatal("leader capture should have timed out")
 	}
-	// Retarget the intermediate symlink while the leader is in flight.
+
 	if err := os.Remove(linkParent); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(nowDir, linkParent); err != nil {
 		t.Fatal(err)
 	}
-	wantNow := filepath.Join(nowDir, "slot")
-	// The production capture (fresh scope) resolves the current path
-	// instead of joining the stale leader.
-	kB, infoB := storeReservationKey(storeDir)
-	rB, releaseB, _, err := reserveStore(kB, infoB, time.Second, storeDir)
-	if err != nil {
-		t.Fatalf("reserve via retargeted parent: %v", err)
+	wantRemoved := filepath.Join(nowDir, "slot")
+	wantJS := filepath.Join(nowDir, "slot", "jetstream")
+
+	if !spec.reserveBefore {
+		reserve()
 	}
-	defer releaseB()
-	storeReserveMu.Lock()
-	if existing := storeReservations[kB]; existing == rB {
-		existing.resetting = true
-	}
-	storeReserveMu.Unlock()
 	captureStarted.Store(true)
 	go func() { captureDone <- clearResetIdentity(kB, rB) }()
 	select {
@@ -8224,131 +8248,6 @@ func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
 		t.Fatal("scoped capture joined the stale leader instead of resolving freshly")
 	}
 	storeReserveMu.Lock()
-	capturedRemoved := ""
-	if existing := storeReservations[kB]; existing == rB {
-		capturedRemoved = existing.resetRemovedStorePath
-	}
-	storeReserveMu.Unlock()
-	if capturedRemoved != wantNow {
-		t.Fatalf("resetRemovedStorePath = %q, want current removal path %q", capturedRemoved, wantNow)
-	}
-}
-
-// Regression (Cubic 6545065815 P2): clearResetIdentity must also
-// capture jetstreamPath with a fresh probe scope alongside
-// removedStorePath, so a timed-out unscoped logicalJetstreamPathBounded
-// leader still in flight before an intermediate symlink retarget cannot
-// pair a stale jetstreamPath with a fresh resetRemovedStorePath.
-func TestClearResetIdentityScopedJetstreamCaptureSkipsStaleLeader(t *testing.T) {
-	// Not parallel: swaps the logicalJetstreamPathFn seam.
-	tmp := t.TempDir()
-	oldDir := filepath.Join(tmp, "old")
-	nowDir := filepath.Join(tmp, "now")
-	if err := os.MkdirAll(oldDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(nowDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	linkParent := filepath.Join(tmp, "link")
-	if err := os.Symlink(oldDir, linkParent); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
-	}
-	storeDir := filepath.Join(linkParent, "slot")
-	// Reserve storeDir before hooking logicalJetstreamPathFn so
-	// reserveStore's own unscoped lookup does not join the stalled
-	// leader below.
-	kB, infoB := storeReservationKey(storeDir)
-	rB, releaseB, _, err := reserveStore(kB, infoB, time.Second, storeDir)
-	if err != nil {
-		t.Fatalf("reserve storeDir: %v", err)
-	}
-	defer releaseB()
-	storeReserveMu.Lock()
-	if existing := storeReservations[kB]; existing == rB {
-		existing.resetting = true
-	}
-	storeReserveMu.Unlock()
-
-	origFn := logicalJetstreamPathFn
-	entered := make(chan struct{})
-	releaseLeader := make(chan struct{})
-	var releaseOnce sync.Once
-	unblockLeader := func() {
-		releaseOnce.Do(func() { close(releaseLeader) })
-	}
-	var leaderStarted, leaderDrained, leaderEntered, captureStarted, captureDrained atomic.Bool
-	leaderProbeDone := make(chan struct{})
-	var leaderCall atomic.Pointer[identityProbeCall]
-	leaderDone := make(chan error, 1)
-	captureDone := make(chan error, 1)
-	var calls atomic.Int64
-	logicalJetstreamPathFn = func(dir string) string {
-		if calls.Add(1) == 1 {
-			defer close(leaderProbeDone)
-			leaderEntered.Store(true)
-			leaderKey := identityProbeKey("logicaljs", storeDir, "")
-			identityProbeInflightMu.Lock()
-			leaderCall.Store(identityProbeInflight[leaderKey])
-			identityProbeInflightMu.Unlock()
-			close(entered)
-			// Leader captured the pre-retarget JetStream path, then stalls.
-			stale := filepath.Join(oldDir, "slot", "jetstream")
-			<-releaseLeader
-			return stale
-		}
-		return origFn(dir)
-	}
-	t.Cleanup(func() {
-		unblockLeader()
-		if leaderStarted.Load() && !leaderDrained.Load() {
-			<-leaderDone
-		}
-		if leaderEntered.Load() {
-			<-leaderProbeDone
-		}
-		if c := leaderCall.Load(); c != nil {
-			<-c.done
-		}
-		if captureStarted.Load() && !captureDrained.Load() {
-			<-captureDone
-		}
-		logicalJetstreamPathFn = origFn
-	})
-
-	leaderStarted.Store(true)
-	go func() {
-		_, err := logicalJetstreamPathBounded(storeDir, time.Now().Add(150*time.Millisecond))
-		leaderDone <- err
-	}()
-	<-entered
-	lerr := <-leaderDone
-	leaderDrained.Store(true)
-	if lerr == nil {
-		t.Fatal("leader JetStream capture should have timed out")
-	}
-
-	if err := os.Remove(linkParent); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(nowDir, linkParent); err != nil {
-		t.Fatal(err)
-	}
-	wantRemoved := filepath.Join(nowDir, "slot")
-	wantJS := filepath.Join(nowDir, "slot", "jetstream")
-
-	captureStarted.Store(true)
-	go func() { captureDone <- clearResetIdentity(kB, rB) }()
-	select {
-	case cerr := <-captureDone:
-		captureDrained.Store(true)
-		if cerr != nil {
-			t.Fatalf("clearResetIdentity: %v", cerr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("scoped JetStream capture joined the stale leader instead of resolving freshly")
-	}
-	storeReserveMu.Lock()
 	var capturedRemoved, capturedJS string
 	if existing := storeReservations[kB]; existing == rB {
 		capturedRemoved = existing.resetRemovedStorePath
@@ -8358,6 +8257,44 @@ func TestClearResetIdentityScopedJetstreamCaptureSkipsStaleLeader(t *testing.T) 
 	if capturedJS != wantJS || capturedRemoved != wantRemoved {
 		t.Fatalf("captured (jetstreamPath=%q, resetRemovedStorePath=%q), want (%q, %q)", capturedJS, capturedRemoved, wantJS, wantRemoved)
 	}
+}
+
+func TestClearResetIdentityScopedCaptureSkipsStaleLeader(t *testing.T) {
+	// Not parallel: swaps the logicalStorePathFn seam.
+	// CodeRabbit 6544968234 Minor 5085896564: a timed-out removal-target
+	// resolver can stay in flight after its caller fails closed. If an
+	// intermediate parent symlink then retargets, the next
+	// clearResetIdentity must not join that stale leader through the
+	// path-only probe key and record the previous removal path; each
+	// capture carries a fresh scope.
+	runClearResetIdentityStaleLeaderTest(t, clearResetStaleLeaderSpec{
+		seamPtr:   &logicalStorePathFn,
+		probeKind: "logicalstore",
+		stalePath: func(oldDir string) string { return filepath.Join(oldDir, "slot") },
+		runLeader: func(storeDir string, deadline time.Time) error {
+			_, err := logicalStorePathBounded(storeDir, deadline)
+			return err
+		},
+	})
+}
+
+// Regression (Cubic 6545065815 P2): clearResetIdentity must also
+// capture jetstreamPath with a fresh probe scope alongside
+// removedStorePath, so a timed-out unscoped logicalJetstreamPathBounded
+// leader still in flight before an intermediate symlink retarget cannot
+// pair a stale jetstreamPath with a fresh resetRemovedStorePath.
+func TestClearResetIdentityScopedJetstreamCaptureSkipsStaleLeader(t *testing.T) {
+	// Not parallel: swaps the logicalJetstreamPathFn seam.
+	runClearResetIdentityStaleLeaderTest(t, clearResetStaleLeaderSpec{
+		seamPtr:   &logicalJetstreamPathFn,
+		probeKind: "logicaljs",
+		stalePath: func(oldDir string) string { return filepath.Join(oldDir, "slot", "jetstream") },
+		runLeader: func(storeDir string, deadline time.Time) error {
+			_, err := logicalJetstreamPathBounded(storeDir, deadline)
+			return err
+		},
+		reserveBefore: true,
+	})
 }
 func TestPublicationStatScopeAndGlobalAliasRevRevalidation(t *testing.T) {
 	// Not parallel: swaps process-wide stat hook and counters.
