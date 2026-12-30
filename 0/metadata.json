@@ -1,0 +1,48 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB2RV4YNHRSXH032W1WK6YAH",
+  "session_id": "cf14680d-93fa-42d9-9c0b-d228cbe73d2f",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-30T06:05:20.914778633Z",
+  "branch": "test/deflake-nats-resetting-timeouts",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "pkg/nats/nats_test.go"
+  ],
+  "agent": "Antigravity",
+  "model": "gemini-pro-orchestrator-neon",
+  "turn_id": "ffcccbfa830b",
+  "checkpoint_transcript_start": 238,
+  "transcript_lines_at_start": 238,
+  "token_usage": {
+    "input_tokens": 76275,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2922156,
+    "output_tokens": 11973,
+    "api_call_count": 13
+  },
+  "session_token_usage": {
+    "input_tokens": 821070,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 12082314,
+    "output_tokens": 90685,
+    "api_call_count": 95
+  },
+  "redaction": {
+    "replacements": 4,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 4,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 6
+  }
+}
