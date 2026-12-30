@@ -1,0 +1,16 @@
+internal/features/board/handlers_test.go
+  h_5f9163df4afaee 680-685
+pkg/nats/nats_test.go
+  h_5f9163df4afaee 2674
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9d13e995d0c950d266c619c45ee9c3f5c070b497",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
