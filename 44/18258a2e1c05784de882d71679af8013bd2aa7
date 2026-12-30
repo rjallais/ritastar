@@ -1,0 +1,14 @@
+pkg/nats/nats_test.go
+  h_5f9163df4afaee 178-206,223,245,264,286,305,322,336,357,377,426,461,505,517,536,577,612,624,644,687,709,754,947-949,1194,1219,1246,1303,1346,1380,1424,1465,1487,1528
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4418258a2e1c05784de882d71679af8013bd2aa7",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
