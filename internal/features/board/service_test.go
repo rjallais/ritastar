@@ -2429,3 +2429,495 @@ func TestStartSeparatesStreamAndConsumerIdentity(t *testing.T) {
 		t.Fatal("expected waitSynced with predecessor streamEpoch to be fenced after stream replacement")
 	}
 }
+
+func TestUnappliedRangeCoveredByState(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		state       jetstream.StreamState
+		checkpoint  uint64
+		wantCovered bool
+		wantDecided bool
+	}{
+		{
+			name:        "contiguous unapplied range",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 10},
+			checkpoint:  5,
+			wantCovered: true,
+			wantDecided: true,
+		},
+		{
+			name:        "last sequence at or below checkpoint",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 5, Msgs: 5},
+			checkpoint:  5,
+			wantCovered: true,
+			wantDecided: true,
+		},
+		{
+			name:        "first sequence past checkpoint plus one",
+			state:       jetstream.StreamState{FirstSeq: 7, LastSeq: 10, Msgs: 4},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: true,
+		},
+		{
+			name:        "unsorted deleted sequences all at or below checkpoint",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 8, Deleted: []uint64{4, 2}},
+			checkpoint:  5,
+			wantCovered: true,
+			wantDecided: true,
+		},
+		{
+			name:        "duplicate deleted sequences accounting for all missing",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 8, Deleted: []uint64{2, 2, 4}},
+			checkpoint:  5,
+			wantCovered: true,
+			wantDecided: true,
+		},
+		{
+			name:        "duplicate deleted sequences leaving missing count short",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 8, Deleted: []uint64{2, 2}},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: false,
+		},
+		{
+			name:        "deleted sequence inside unapplied range",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 9, Deleted: []uint64{6}},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: true,
+		},
+		{
+			name:        "deleted sequence at tail",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 9, Deleted: []uint64{10}},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: true,
+		},
+		{
+			name: "lost sequence inside unapplied range",
+			state: jetstream.StreamState{
+				FirstSeq: 1,
+				LastSeq:  10,
+				Msgs:     9,
+				Lost:     &jetstream.LostStreamData{Msgs: []uint64{7}},
+			},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: true,
+		},
+		{
+			name:        "partial deleted list without all missing accounted for",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 8, Deleted: []uint64{2}},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: false,
+		},
+		{
+			name:        "missing messages with empty deleted details",
+			state:       jetstream.StreamState{FirstSeq: 1, LastSeq: 10, Msgs: 8},
+			checkpoint:  5,
+			wantCovered: false,
+			wantDecided: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotCovered, gotDecided := unappliedRangeCoveredByState(tc.state, tc.checkpoint)
+			if gotCovered != tc.wantCovered || gotDecided != tc.wantDecided {
+				t.Fatalf("unappliedRangeCoveredByState(%+v, %d) = (covered=%t, decided=%t), want (%t, %t)",
+					tc.state, tc.checkpoint, gotCovered, gotDecided, tc.wantCovered, tc.wantDecided)
+			}
+		})
+	}
+}
+
+func TestUnappliedEventsCoveredSparseStream(t *testing.T) {
+	t.Parallel()
+
+	storages := []struct {
+		name    string
+		storage jetstream.StorageType
+	}{
+		{name: "memory", storage: jetstream.MemoryStorage},
+		{name: "file", storage: jetstream.FileStorage},
+	}
+
+	for _, st := range storages {
+		t.Run(st.name, func(t *testing.T) {
+			t.Parallel()
+
+			newSparseStream := func(t *testing.T, suffix string) (*Service, jetstream.Stream) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				t.Cleanup(cancel)
+
+				tmpDir := t.TempDir()
+				log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+				store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+				if err != nil {
+					t.Fatalf("db.Open: %v", err)
+				}
+				t.Cleanup(func() { _ = store.Close() })
+
+				natsSrv, err := embeddednats.Start(embeddednats.Config{
+					Host:         "127.0.0.1",
+					Port:         -1,
+					StoreDir:     filepath.Join(tmpDir, "nats"),
+					ReadyTimeout: 5 * time.Second,
+					Logger:       log,
+				})
+				if err != nil {
+					t.Fatalf("embeddednats.Start: %v", err)
+				}
+				t.Cleanup(func() { _ = natsSrv.Close() })
+
+				reg, err := RegisterEvents()
+				if err != nil {
+					t.Fatalf("RegisterEvents: %v", err)
+				}
+				mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+				if err != nil {
+					t.Fatalf("rita.New: %v", err)
+				}
+				esName := "ritastar-sparse-" + st.name + "-" + suffix
+				es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+					Name:    esName,
+					Storage: st.storage,
+				})
+				if err != nil {
+					t.Fatalf("EnsureEventStore: %v", err)
+				}
+				for i := 1; i <= 30; i++ {
+					if _, err := es.Append(ctx, []*rita.Event{{
+						Entity: EntityID(fmt.Sprintf("sparse-%d", i)),
+						Data:   &ItemCreated{Title: fmt.Sprintf("Item %d", i), CreatedBy: "alice"},
+						Meta:   map[string]string{"actor": "alice"},
+						Expect: rita.ExpectSequence(0),
+					}}); err != nil {
+						t.Fatalf("Append %d: %v", i, err)
+					}
+				}
+				js, err := jetstream.New(natsSrv.Conn())
+				if err != nil {
+					t.Fatalf("jetstream.New: %v", err)
+				}
+				stream, err := js.Stream(ctx, "ES_"+esName)
+				if err != nil {
+					t.Fatalf("js.Stream: %v", err)
+				}
+				svc := NewService(es, store, log, WithStreamIdentity(js, "ES_"+esName))
+				t.Cleanup(func() {
+					cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cc()
+					_ = svc.Close(cctx)
+				})
+				return svc, stream
+			}
+
+			t.Run("deleted_before_checkpoint_covered_then_interior_deleted", func(t *testing.T) {
+				ctx := t.Context()
+				svc, stream := newSparseStream(t, "interior")
+				for _, seq := range []uint64{2, 7} {
+					if err := stream.DeleteMsg(ctx, seq); err != nil {
+						t.Fatalf("DeleteMsg(%d): %v", seq, err)
+					}
+				}
+				covered, err := svc.unappliedEventsCoveredAt(ctx, 10)
+				if err != nil || !covered {
+					t.Fatalf("unappliedEventsCoveredAt(10) with deleted {2,7} = (%t, %v), want (true, nil)", covered, err)
+				}
+				if err := stream.DeleteMsg(ctx, 25); err != nil {
+					t.Fatalf("DeleteMsg(25): %v", err)
+				}
+				covered, err = svc.unappliedEventsCoveredAt(ctx, 10)
+				if err != nil || covered {
+					t.Fatalf("unappliedEventsCoveredAt(10) with deleted {2,7,25} = (%t, %v), want (false, nil)", covered, err)
+				}
+			})
+
+			t.Run("deleted_tail_not_covered", func(t *testing.T) {
+				ctx := t.Context()
+				svc, stream := newSparseStream(t, "tail")
+				for _, seq := range []uint64{2, 7, 30} {
+					if err := stream.DeleteMsg(ctx, seq); err != nil {
+						t.Fatalf("DeleteMsg(%d): %v", seq, err)
+					}
+				}
+				covered, err := svc.unappliedEventsCoveredAt(ctx, 10)
+				if err != nil || covered {
+					t.Fatalf("unappliedEventsCoveredAt(10) with deleted {2,7,30} = (%t, %v), want (false, nil)", covered, err)
+				}
+			})
+		})
+	}
+}
+
+func TestLargeRebuildClearsIncompleteMarkerAcrossDecodeTimeouts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const esName = "ritastar-large-rebuild-watermark"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    esName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), esName))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	const totalItems = 25
+	for i := range totalItems {
+		if _, _, err := svc.CreateItem(ctx, fmt.Sprintf("Item %d", i+1), "alice"); err != nil {
+			t.Fatalf("CreateItem %d: %v", i+1, err)
+		}
+	}
+
+	releaseProjection := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseProjection) }) }
+	t.Cleanup(func() {
+		svc.decodeCheckHook.Store(nil)
+		svc.beforeProject.Store(nil)
+		release()
+	})
+	gate := func(pctx context.Context) {
+		select {
+		case <-releaseProjection:
+		case <-pctx.Done():
+		}
+	}
+	svc.beforeProject.Store(&gate)
+	svc.replayWaitTimeout = 40 * time.Millisecond
+	svc.replayRetryOpTimeout = 120 * time.Millisecond
+
+	if err := svc.Replay(ctx); !errors.Is(err, ErrReplayPending) {
+		t.Fatalf("svc.Replay err = %v, want ErrReplayPending", err)
+	}
+
+	// Reset the watermark acquired during Replay's preflight so catch-up
+	// verification must walk the full stream across a decode timeout.
+	svc.clearDecodeVerified(0)
+
+	var mu sync.Mutex
+	var firstScanSeqs []uint64
+	var resumedSeqs []uint64
+	var blockedOnce atomic.Bool
+	var timedOut atomic.Bool
+
+	hook := func(hctx context.Context, seq uint64) error {
+		if !timedOut.Load() {
+			if seq == 10 && blockedOnce.CompareAndSwap(false, true) {
+				<-hctx.Done()
+				timedOut.Store(true)
+				return hctx.Err()
+			}
+			mu.Lock()
+			firstScanSeqs = append(firstScanSeqs, seq)
+			mu.Unlock()
+			return nil
+		}
+		mu.Lock()
+		resumedSeqs = append(resumedSeqs, seq)
+		mu.Unlock()
+		return nil
+	}
+	svc.decodeCheckHook.Store(&hook)
+
+	svc.beforeProject.Store(nil)
+	release()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		incomplete, incErr := svc.replayIncomplete(ctx)
+		if incErr == nil && !incomplete && svc.Ready(ctx) == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for large rebuild marker clear (incomplete=%t, incErr=%v, readyErr=%v)",
+				incomplete, incErr, svc.Ready(ctx))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if !timedOut.Load() {
+		t.Fatal("expected first decode scan to hit deadline on seq 10")
+	}
+	mu.Lock()
+	gotFirst := append([]uint64(nil), firstScanSeqs...)
+	gotResumed := append([]uint64(nil), resumedSeqs...)
+	mu.Unlock()
+
+	if len(gotFirst) != 9 || gotFirst[0] != 1 || gotFirst[len(gotFirst)-1] != 9 {
+		t.Fatalf("first scan seqs = %v, want [1..9]", gotFirst)
+	}
+	// Resumed scan must start at seq 10 (no rescan of 1..9) and post-delete
+	// verify must not rescan already-verified seqs 1..25.
+	if len(gotResumed) != totalItems-9 || gotResumed[0] != 10 || gotResumed[len(gotResumed)-1] != totalItems {
+		t.Fatalf("resumed scan seqs = %v, want [10..%d] exactly once", gotResumed, totalItems)
+	}
+
+	// Appending an undecodable raw item message past the watermark must still
+	// fail verifyReplayHistory with errStreamUndecodable.
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+	if _, err := js.Publish(ctx, "$ES."+esName+".item.bad-after-watermark.created", []byte("{not-json")); err != nil {
+		t.Fatalf("js.Publish undecodable event: %v", err)
+	}
+	if err := svc.verifyReplayHistory(ctx); !errors.Is(err, errStreamUndecodable) {
+		t.Fatalf("verifyReplayHistory after appending undecodable event err = %v, want errStreamUndecodable", err)
+	}
+}
+
+func TestReplayRetryExitsEarlyWhenSupersededByNewerMarker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const esName = "ritastar-retry-superseded"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    esName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), esName))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Item 1", "alice"); err != nil {
+		t.Fatalf("CreateItem: %v", err)
+	}
+
+	if err := store.WriteTX(ctx, func(tx *sqlite.Conn) error {
+		return markReplayIncompleteTx(tx, 2)
+	}); err != nil {
+		t.Fatalf("markReplayIncompleteTx(2): %v", err)
+	}
+
+	var hookCalled atomic.Bool
+	hook := func(context.Context, uint64) error {
+		hookCalled.Store(true)
+		return nil
+	}
+	svc.decodeCheckHook.Store(&hook)
+
+	immediate := make(chan time.Time)
+	close(immediate)
+	retryAfter := func(time.Duration) (<-chan time.Time, func()) {
+		return immediate, func() {}
+	}
+	svc.replayRetryAfter.Store(&retryAfter)
+
+	workerExited := make(chan struct{})
+	var exitOnce sync.Once
+	cleanupHook := func() { exitOnce.Do(func() { close(workerExited) }) }
+	svc.replayRetryCleanupHook.Store(&cleanupHook)
+	t.Cleanup(func() {
+		svc.decodeCheckHook.Store(nil)
+		svc.replayRetryAfter.Store(nil)
+		svc.replayRetryCleanupHook.Store(nil)
+	})
+
+	svc.readyMu.Lock()
+	svc.bound.Store(true)
+	svc.replayTarget.Store(1)
+	svc.replayGen.Store(1)
+	svc.readyMu.Unlock()
+	svc.launchReplayRetry(1, 1)
+
+	select {
+	case <-workerExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for superseded retry worker to exit")
+	}
+	if hookCalled.Load() {
+		t.Fatal("superseded retry worker invoked decodeCheckHook")
+	}
+	gen, exists, err := svc.replayMarkerGen(ctx)
+	if err != nil {
+		t.Fatalf("replayMarkerGen: %v", err)
+	}
+	if !exists || gen != 2 {
+		t.Fatalf("replayMarkerGen = (gen=%d, exists=%t), want (2, true)", gen, exists)
+	}
+}
