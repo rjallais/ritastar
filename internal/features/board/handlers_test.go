@@ -674,6 +674,45 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `replay=failed`) {
 		t.Fatal("replay recovery stream URL must preserve the recovery marker across reconnects")
 	}
+	if !strings.Contains(recoveryHTML, `data-stream-url=`) || !strings.Contains(recoveryHTML, `ritastar-stream-reconnect`) {
+		t.Fatal("rendered page must carry a reconnectable stream URL and reconnect handler")
+	}
+	if !strings.Contains(recoveryHTML, `data-on:ritastar-stream-reconnect="if (document.hidden || (el._streamInflight || 0) > 0) return; const u = el.getAttribute('data-stream-url'); if (u) { const c = (el._streamController = new AbortController()); @get(u, {retry: 'never', openWhenHidden: true, requestCancellation: c, filterSignals: {include: /^$/}}) }"`) {
+		t.Fatal("reconnect handler must read data-stream-url and pass it to @get")
+	}
+	if !strings.Contains(recoveryHTML, "const u = new URL(host.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); host.setAttribute('data-stream-url', u.pathname + u.search);") {
+		t.Fatal("board updates must refresh s, g, and src on data-stream-url")
+	}
+	if strings.Count(recoveryHTML, "openWhenHidden: true") != 2 {
+		t.Fatal("initial and reconnect streams must disable stale automatic visibility resumes")
+	}
+	if !strings.Contains(recoveryHTML, "document.addEventListener('visibilitychange'") || !strings.Contains(recoveryHTML, "el._streamController?.abort()") {
+		t.Fatal("hidden tabs must pause the stream and resume through the current URL")
+	}
+	if !strings.Contains(recoveryHTML, "el._streamPaused = false; el.dispatchEvent(new Event(&#39;ritastar-stream-reconnect&#39;));") {
+		t.Fatal("initialization visibility listener must resume a paused stream through the current URL")
+	}
+	if !strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-elements') { host._streamSawBoard = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamConfirmedAt) host._streamConfirmedAt = Date.now(); }") {
+		t.Fatal("board patches must start the stream-health clock on the first event and record confirmation time without eagerly resetting retry backoff")
+	}
+	if !strings.Contains(recoveryHTML, "host._streamOpenedAt = 0; host._streamSignalOpenedAt = 0; host._streamSawBoard = false; host._streamSawSignal = false;") ||
+		!strings.Contains(recoveryHTML, "else if (t === 'datastar-patch-signals') { host._streamSawSignal = true; if (!host._streamOpenedAt) host._streamOpenedAt = Date.now(); if (!host._streamSignalOpenedAt) host._streamSignalOpenedAt = Date.now(); }") {
+		t.Fatal("stream start must leave the health clock unset and signal patches must start it on the first event without resetting backoff")
+	}
+	if !strings.Contains(recoveryHTML, "const streamHealthy = (host._streamSawBoard && host._streamConfirmedAt > 0 && host._streamOpenedAt > 0 && Date.now() - host._streamOpenedAt >= 1000) || (host._streamSawSignal && host._streamSignalOpenedAt > 0 && Date.now() - host._streamSignalOpenedAt > 5000);") ||
+		!strings.Contains(recoveryHTML, "const boardConfirmed = host._streamSawBoard && host._streamConfirmedAt > 0;") ||
+		!strings.Contains(recoveryHTML, "if (streamHealthy) host._streamRetry = 0;") {
+		t.Fatal("the finished handler must reset retry backoff only after a confirmed board patch on a stream whose first event arrived at least 1000ms earlier, or after a signal-only stream stayed open past 5s")
+	}
+	if !strings.Contains(recoveryHTML, "const nonRetryable4xx = statusCode >= 400 && statusCode < 500 && statusCode !== 408 && statusCode !== 429;") ||
+		!strings.Contains(recoveryHTML, "if ((host._streamInflight || 0) === 0 && !nonRetryable4xx)") {
+		t.Fatal("non-transient 4xx stream responses must suppress automatic retries")
+	}
+	if !strings.Contains(recoveryHTML, "Math.min((host._streamRetry || 0) + 1, 11)") ||
+		!strings.Contains(recoveryHTML, "attempt > 10 ? 60000 : Math.min(500 * Math.pow(1.5, attempt - 1), 5000)") ||
+		!strings.Contains(recoveryHTML, "Math.max(boardConfirmed ? 1000 : 0,") {
+		t.Fatal("automatic stream reconnects must continue with a slow probe after the fast retry budget and keep a minimum delay after a confirmed board patch")
+	}
 	view := props.Board
 	view.CanReplay = true
 	view.ReplayFailed = true
