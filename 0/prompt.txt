@@ -1,0 +1,13 @@
+Run local Mira review for the changes you've made
+
+---
+
+OK, you may now run a local CLI CodeRabbit review
+
+---
+
+Time to merge upstream
+
+---
+
+Consider resolving issue #21 and moving to the next one
