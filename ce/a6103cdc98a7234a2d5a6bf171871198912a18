@@ -1,0 +1,20 @@
+go.mod
+  h_5f9163df4afaee 14,16,21,23,52-53,71-72
+go.sum
+  h_5f9163df4afaee 148-149,179-182,185-186,273-274,279-280,284-285,288-289
+mise.toml
+  h_5f9163df4afaee 3
+scripts/generate-sqlc.sh
+  h_5f9163df4afaee 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cea6103cdc98a7234a2d5a6bf171871198912a18",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
