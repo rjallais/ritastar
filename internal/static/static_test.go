@@ -14,7 +14,7 @@ func TestStaticAssetsServed(t *testing.T) {
 	t.Parallel()
 
 	h := Handler()
-	for _, asset := range []string{"vendor/datastar.js", "vendor/opui.css", "css/app.css", "assets/favicon.svg"} {
+	for _, asset := range []string{"vendor/datastar.js", "vendor/opui.css", "css/app.css", "js/board-stream.js", "assets/favicon.svg"} {
 		url := Path(asset)
 		if !strings.HasPrefix(url, "/static/") {
 			t.Fatalf("expected /static/ prefix for %s, got %q", asset, url)
