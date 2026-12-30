@@ -677,6 +677,12 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `data-stream-url=`) || !strings.Contains(recoveryHTML, `ritastar-stream-reconnect`) {
 		t.Fatal("rendered page must carry a reconnectable stream URL and reconnect handler")
 	}
+	if !strings.Contains(recoveryHTML, `data-on:ritastar-stream-reconnect="if (document.hidden || (el._streamInflight || 0) > 0) return; const u = el.getAttribute('data-stream-url'); if (u) { const c = (el._streamController = new AbortController()); @get(u, {retry: 'never', openWhenHidden: true, requestCancellation: c, filterSignals: {include: /^$/}}) }"`) {
+		t.Fatal("reconnect handler must read data-stream-url and pass it to @get")
+	}
+	if !strings.Contains(recoveryHTML, "const u = new URL(host.getAttribute('data-stream-url'), window.location.href); u.searchParams.set('s', region.dataset.seq || '0'); u.searchParams.set('g', region.dataset.gen || '0'); u.searchParams.set('src', region.dataset.src || '0'); host.setAttribute('data-stream-url', u.pathname + u.search);") {
+		t.Fatal("board updates must refresh s, g, and src on data-stream-url")
+	}
 	if strings.Count(recoveryHTML, "openWhenHidden: true") != 2 {
 		t.Fatal("initial and reconnect streams must disable stale automatic visibility resumes")
 	}

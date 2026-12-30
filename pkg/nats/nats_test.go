@@ -2671,6 +2671,7 @@ func TestPublicationAliasResolutionSkipsCrossStoreProbeWhenCachedIdentityDiffers
 	if err != nil {
 		t.Fatalf("reserve storeB: %v", err)
 	}
+	defer releaseB()
 
 	var calls atomic.Int64
 	origLive := sameLiveFilesystemTargetFn
