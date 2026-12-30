@@ -1,6 +1,6 @@
 [tools]
 go = "1.27"
-"aqua:sqlc-dev/sqlc" = "1.31.1"
+"aqua:sqlc-dev/sqlc" = "1.32.0"
 
 [env]
 RITA_ENV = "dev"
