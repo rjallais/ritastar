@@ -1,0 +1,52 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB6PJQW93VV871YCSBJJQNZ3",
+  "session_id": "cf14680d-93fa-42d9-9c0b-d228cbe73d2f",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-31T18:42:45.762713575Z",
+  "branch": "test/phase3-stateful-model-tests",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "docs/TEST_DESIGN.md",
+    "internal/db/sessions_test.go",
+    "internal/features/board/broadcaster_test.go",
+    "internal/features/board/domain_test.go",
+    "internal/features/board/render_cache_test.go"
+  ],
+  "agent": "Antigravity",
+  "model": "gemini-pro-orchestrator-neon",
+  "turn_id": "88a43587fece",
+  "checkpoint_transcript_start": 787,
+  "transcript_lines_at_start": 787,
+  "token_usage": {
+    "input_tokens": 1052210,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 7444476,
+    "output_tokens": 44134,
+    "api_call_count": 27
+  },
+  "session_token_usage": {
+    "input_tokens": 4739306,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 66432448,
+    "output_tokens": 360541,
+    "api_call_count": 318
+  },
+  "redaction": {
+    "replacements": 50,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 50,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 32
+  }
+}
