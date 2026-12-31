@@ -3210,8 +3210,19 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 		}
 		evolveCtx := ctx
 		var cancelEvolve context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			evolveCtx, cancelEvolve = context.WithTimeout(ctx, s.replayOpTimeout())
+		var probeBudget time.Duration
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if rem := time.Until(deadline); rem > 10*time.Millisecond {
+				probeBudget = min(2*time.Second, rem/5)
+				evolveCtx, cancelEvolve = context.WithTimeout(ctx, rem-probeBudget)
+				defer cancelEvolve()
+			}
+		} else {
+			budget := s.replayOpTimeout()
+			if budget > 10*time.Millisecond {
+				probeBudget = min(2*time.Second, budget/5)
+			}
+			evolveCtx, cancelEvolve = context.WithTimeout(ctx, budget-probeBudget)
 			defer cancelEvolve()
 		}
 		checker := &decodeCheckEvolver{}
@@ -3229,8 +3240,10 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 		if err != nil {
 			if evolveCtx.Err() != nil {
 				progressSeq := max(evolvedSeq, checker.lastSeq)
-				if progressSeq > verifiedSeq && progressSeq <= checkUpTo && errors.Is(evolveCtx.Err(), context.DeadlineExceeded) {
-					checkCtx, cancelCheck := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				if progressSeq > verifiedSeq && progressSeq <= checkUpTo &&
+					errors.Is(evolveCtx.Err(), context.DeadlineExceeded) &&
+					ctx.Err() == nil && probeBudget > 0 {
+					checkCtx, cancelCheck := context.WithTimeout(ctx, probeBudget)
 					liveNS, idErr := s.liveStreamCreatedNS(checkCtx)
 					cancelCheck()
 					if idErr == nil && liveNS == streamNS {

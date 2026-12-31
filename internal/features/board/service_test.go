@@ -2921,3 +2921,136 @@ func TestReplayRetryExitsEarlyWhenSupersededByNewerMarker(t *testing.T) {
 		t.Fatalf("replayMarkerGen = (gen=%d, exists=%t), want (2, true)", gen, exists)
 	}
 }
+
+func TestVerifyReplayHistoryReservesDeadlineForIdentityProbe(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const esName = "ritastar-verify-deadline-reserve"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    esName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+
+	svc := NewService(es, store, log, streamIdentityOption(t, natsSrv.Conn(), esName))
+	t.Cleanup(func() {
+		svc.decodeCheckHook.Store(nil)
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	const totalItems = 20
+	for i := range totalItems {
+		if _, _, err := svc.CreateItem(ctx, fmt.Sprintf("Item %d", i+1), "alice"); err != nil {
+			t.Fatalf("CreateItem %d: %v", i+1, err)
+		}
+	}
+
+	svc.clearDecodeVerified(0)
+	streamNS, err := svc.liveStreamCreatedNS(ctx)
+	if err != nil {
+		t.Fatalf("liveStreamCreatedNS: %v", err)
+	}
+
+	// Case A: bounded caller deadline returns DeadlineExceeded before the
+	// caller's context expires while still recording progress via reserved headroom.
+	blockAt10 := func(hctx context.Context, seq uint64) error {
+		if seq == 10 {
+			<-hctx.Done()
+			return hctx.Err()
+		}
+		return nil
+	}
+	svc.decodeCheckHook.Store(&blockAt10)
+
+	deadlineCtx, cancelDeadline := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancelDeadline()
+	if err := svc.verifyReplayHistory(deadlineCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("verifyReplayHistory(deadlineCtx) err = %v, want context.DeadlineExceeded", err)
+	}
+	if err := deadlineCtx.Err(); err != nil {
+		t.Fatalf("caller deadlineCtx expired before verifyReplayHistory returned: %v", err)
+	}
+	if got := svc.decodeVerifiedSeqFor(streamNS); got != 9 {
+		t.Fatalf("decodeVerifiedSeqFor after deadline = %d, want 9", got)
+	}
+
+	// Case B: parent context cancellation skips the identity probe and does not
+	// advance the watermark.
+	cancelCtx, cancelParent := context.WithCancel(ctx)
+	cancelAt15 := func(hctx context.Context, seq uint64) error {
+		if seq == 15 {
+			cancelParent()
+			return hctx.Err()
+		}
+		return nil
+	}
+	svc.decodeCheckHook.Store(&cancelAt15)
+
+	if err := svc.verifyReplayHistory(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("verifyReplayHistory(cancelCtx) err = %v, want context.Canceled", err)
+	}
+	if got := svc.decodeVerifiedSeqFor(streamNS); got != 9 {
+		t.Fatalf("decodeVerifiedSeqFor after cancel = %d, want 9", got)
+	}
+
+	// Case C: subsequent verify resumes at seq 10..20 and advances watermark to 20.
+	var mu sync.Mutex
+	var visited []uint64
+	recordHook := func(_ context.Context, seq uint64) error {
+		mu.Lock()
+		visited = append(visited, seq)
+		mu.Unlock()
+		return nil
+	}
+	svc.decodeCheckHook.Store(&recordHook)
+
+	if err := svc.verifyReplayHistory(ctx); err != nil {
+		t.Fatalf("verifyReplayHistory resume err = %v, want nil", err)
+	}
+	mu.Lock()
+	gotVisited := append([]uint64(nil), visited...)
+	mu.Unlock()
+	if len(gotVisited) != totalItems-9 || gotVisited[0] != 10 || gotVisited[len(gotVisited)-1] != totalItems {
+		t.Fatalf("resumed visited seqs = %v, want [10..%d]", gotVisited, totalItems)
+	}
+	if got := svc.decodeVerifiedSeqFor(streamNS); got != totalItems {
+		t.Fatalf("decodeVerifiedSeqFor after resume = %d, want %d", got, totalItems)
+	}
+}
