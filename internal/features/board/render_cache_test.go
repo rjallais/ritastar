@@ -637,6 +637,10 @@ func TestFlightCacheModelSequences(t *testing.T) {
 							t.Fatalf("seed=%d wave=%d caller %d mode=%d = (%+v, hit=%t, ranFill=%t, err=%v), want key=%d hit=%t err=nil",
 								seed, wave, i, waveModes[k], vals[i], hits[i], ranFill[i], errs[i], k, wantHit)
 						}
+						if waveModes[k] == 1 && (ranFill[i] || !wasCached[k]) && len(vals[i].payload) != maxCachedPageBytes+1 {
+							t.Fatalf("seed=%d wave=%d oversized caller %d payload len = %d (ranFill=%t, wasCached=%t), want %d",
+								seed, wave, i, len(vals[i].payload), ranFill[i], wasCached[k], maxCachedPageBytes+1)
+						}
 					case 2:
 						if errs[i] == nil {
 							if !wasCached[k] || !hits[i] || ranFill[i] || vals[i].key != k {
