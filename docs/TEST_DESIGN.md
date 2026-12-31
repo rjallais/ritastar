@@ -1,7 +1,6 @@
 # Test Design — ritastar
 
-Status: **Phases 1–2 implemented** (this document + the tests it indexes).
-Phase 3 is planned below, not yet implemented.
+Status: **Phases 1–3 implemented** (this document + the tests it indexes).
 
 ## Principles
 
@@ -210,17 +209,40 @@ the normal test suite; longer campaigns are opt-in (see "Running").
 First campaign at implementation: 6s per target, ~340k executions across
 all seven targets, no failures (hence no regression corpus files).
 
-## Deferred (Phase 3, deliberately not Phase 2)
-- **Phase 3 — stateful:** full state×command transition table for
-  `ItemAggregate` (Absent/Active/Completed/Deleted ×
-  Create/Toggle/Rename/Delete, valid + invalid + no-op cells) and the
-  session store; seeded model-based sequences for the broadcaster and
-  flight cache asserting invariants (monotonic revision per scope,
-  trailing-edge delivery of the latest state, nothing after close,
-  seed never regresses a newer pending sequence).
+## Phase 3 implemented — stateful transition tables & model-based tests
+
+- **`board.ItemAggregate` state × command matrix** (`TestItemAggregateStateTransitionTable`
+  in `internal/features/board/domain_test.go`): crosses `absent`, `active`,
+  `completed`, `deleted`, and `deleted-from-completed` with valid/invalid
+  `Create`, `Toggle` (flip and desired state), `Rename` (new, same, stale
+  baseline, invalid), `Delete`, and unknown commands, plus invalid aggregate ID
+  guards. Paired with `TestItemAggregateModelSequences` (16 PCG seeds × 50
+  commands against an independent pure reference model).
+- **`db.SessionStore` state × operation matrix** (`TestSessionStoreStateTransitionTable`
+  in `internal/db/sessions_test.go`): crosses `absent`, `active`,
+  `at-boundary` (`expiry == now`), `expired`, and `deleted` with `Find`/`FindCtx`,
+  `All`, `Commit` (active/boundary/expired), `Delete`/`DeleteCtx`, and
+  `DeleteExpired` (verifying both logical visibility and physical SQLite row
+  counts), plus empty-token and canceled-context guards. Paired with
+  `TestSessionStoreModelSequences` (8 PCG seeds × 40 operations across 6 tokens
+  per seed).
+- **`board.Broadcaster` coalescing & lifecycle model** (`TestBroadcasterSeedNeverRegressesPendingUnderCoalescing`
+  and `TestBroadcasterModelSequences` in `internal/features/board/broadcaster_test.go`):
+  virtual-time `synctest.Test` runs (16 PCG seeds × 60 operations with
+  concurrent scope listeners) asserting monotonic revision, strictly increasing
+  generation per scope, non-decreasing sequence within non-reset/non-replay
+  epochs, trailing-edge delivery of the latest state, `Seed` never regressing a
+  newer pending sequence, zero deliveries/releases after `Close` (including
+  armed coalesce timers), and clean epoch isolation on `Reopen`.
+- **`flightCache` single-flight & eviction model** (`TestFlightCacheModelSequences`
+  in `internal/features/board/render_cache_test.go`): 12 PCG seeds × 25
+  concurrent waves covering normal, oversized, error, panic, pre-canceled, and
+  mid-flight canceled callers, asserting `active[k] <= 1`, capacity bound,
+  error/panic/oversized eviction, hit fidelity, miss recomputation, and nil-cache
+  passthrough.
 - Concurrency tests already in the tree (broadcaster, limiter, SSE,
   render cache, auth hashing) stay as-is and gain the most from being run
-  under `-race`, which CI should enforce.
+  under `-race`, which CI enforces.
 
 ## Running
 

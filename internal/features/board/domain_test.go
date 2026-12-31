@@ -2,6 +2,7 @@ package board
 
 import (
 	"errors"
+	"math/rand/v2"
 	"regexp"
 	"strings"
 	"testing"
@@ -504,4 +505,478 @@ func FuzzNormalizeActor(f *testing.F) {
 			t.Fatalf("NormalizeActor(%q) nondeterministic: %q then %q", raw, got, again)
 		}
 	})
+}
+
+type itemLifecycleState string
+
+const (
+	itemStateAbsent    itemLifecycleState = "absent"
+	itemStateActive    itemLifecycleState = "active"
+	itemStateCompleted itemLifecycleState = "completed"
+	itemStateDeleted   itemLifecycleState = "deleted"
+)
+
+func stateOfItemAggregate(a *ItemAggregate) itemLifecycleState {
+	if !a.Exists {
+		return itemStateAbsent
+	}
+	if a.Deleted {
+		return itemStateDeleted
+	}
+	if a.Completed {
+		return itemStateCompleted
+	}
+	return itemStateActive
+}
+
+func makeItemAggregateInState(t *testing.T, state itemLifecycleState, deletedFromCompleted bool) *ItemAggregate {
+	t.Helper()
+	ctx := t.Context()
+	agg := &ItemAggregate{ID: "item-1"}
+	if state == itemStateAbsent {
+		return agg
+	}
+	evts, err := agg.Decide(ctx, &rita.Command{ID: "setup-create", Data: &CmdCreateItem{Title: "Alpha", Actor: "setup"}})
+	if err != nil {
+		t.Fatalf("setup create: %v", err)
+	}
+	if err := agg.Evolve(ctx, evts[0]); err != nil {
+		t.Fatalf("setup evolve create: %v", err)
+	}
+	if state == itemStateCompleted || (state == itemStateDeleted && deletedFromCompleted) {
+		evts, err = agg.Decide(ctx, &rita.Command{ID: "setup-toggle", Data: &CmdToggleItem{Completed: new(true), Actor: "setup"}})
+		if err != nil {
+			t.Fatalf("setup toggle: %v", err)
+		}
+		if err := agg.Evolve(ctx, evts[0]); err != nil {
+			t.Fatalf("setup evolve toggle: %v", err)
+		}
+	}
+	if state == itemStateDeleted {
+		evts, err = agg.Decide(ctx, &rita.Command{ID: "setup-delete", Data: &CmdDeleteItem{Actor: "setup"}})
+		if err != nil {
+			t.Fatalf("setup delete: %v", err)
+		}
+		if err := agg.Evolve(ctx, evts[0]); err != nil {
+			t.Fatalf("setup evolve delete: %v", err)
+		}
+	}
+	return agg
+}
+
+func TestItemAggregateStateTransitionTable(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	tooLong := strings.Repeat("é", MaxTitleRunes+1)
+
+	type cmdSpec struct {
+		name string
+		data any
+	}
+	cmds := []cmdSpec{
+		{name: "create-valid", data: &CmdCreateItem{Title: "  New Title  ", Actor: "alice", AccountID: "acct-1"}},
+		{name: "create-empty", data: &CmdCreateItem{Title: "   ", Actor: "alice"}},
+		{name: "create-too-long", data: &CmdCreateItem{Title: tooLong, Actor: "alice"}},
+		{name: "toggle-flip", data: &CmdToggleItem{Actor: "bob"}},
+		{name: "toggle-true", data: &CmdToggleItem{Completed: new(true), Actor: "bob"}},
+		{name: "toggle-false", data: &CmdToggleItem{Completed: new(false), Actor: "bob"}},
+		{name: "rename-new", data: &CmdRenameItem{Title: "  Beta  ", BaseTitle: "Alpha", Actor: "bob"}},
+		{name: "rename-same", data: &CmdRenameItem{Title: "  Alpha  ", BaseTitle: "Alpha", Actor: "bob"}},
+		{name: "rename-stale-base", data: &CmdRenameItem{Title: "Beta", BaseTitle: "Stale", Actor: "bob"}},
+		{name: "rename-same-stale-base", data: &CmdRenameItem{Title: "Alpha", BaseTitle: "Stale", Actor: "bob"}},
+		{name: "rename-empty", data: &CmdRenameItem{Title: "   ", BaseTitle: "Alpha", Actor: "bob"}},
+		{name: "rename-too-long", data: &CmdRenameItem{Title: tooLong, BaseTitle: "Alpha", Actor: "bob"}},
+		{name: "delete", data: &CmdDeleteItem{Actor: "carol"}},
+		{name: "unknown", data: struct{}{}},
+	}
+
+	type expectation struct {
+		wantErr       error
+		wantEventType any // nil for no-op or error
+		wantState     itemLifecycleState
+		wantTitle     string
+		wantCompleted bool
+		wantExists    bool
+		wantDeleted   bool
+	}
+
+	absent := expectation{wantState: itemStateAbsent}
+	active := expectation{wantState: itemStateActive, wantTitle: "Alpha", wantExists: true}
+	completed := expectation{wantState: itemStateCompleted, wantTitle: "Alpha", wantCompleted: true, wantExists: true}
+	deleted := expectation{wantState: itemStateDeleted, wantTitle: "Alpha", wantExists: true, wantDeleted: true}
+	deletedFromCompleted := expectation{wantState: itemStateDeleted, wantTitle: "Alpha", wantCompleted: true, wantExists: true, wantDeleted: true}
+
+	matrix := func(st itemLifecycleState, deletedFromComp bool, cmd string) expectation {
+		base := map[itemLifecycleState]expectation{
+			itemStateAbsent:    absent,
+			itemStateActive:    active,
+			itemStateCompleted: completed,
+			itemStateDeleted:   deleted,
+		}[st]
+		if st == itemStateDeleted && deletedFromComp {
+			base = deletedFromCompleted
+		}
+		if cmd == "unknown" {
+			base.wantErr = ErrUnknownCommand
+			return base
+		}
+		switch st {
+		case itemStateAbsent:
+			switch cmd {
+			case "create-valid":
+				return expectation{
+					wantEventType: &ItemCreated{},
+					wantState:     itemStateActive,
+					wantTitle:     "New Title",
+					wantExists:    true,
+				}
+			case "create-empty":
+				base.wantErr = ErrTitleEmpty
+			case "create-too-long":
+				base.wantErr = ErrTitleTooLong
+			default:
+				base.wantErr = ErrItemNotFound
+			}
+			return base
+		case itemStateActive:
+			switch cmd {
+			case "create-valid", "create-empty", "create-too-long":
+				base.wantErr = ErrItemAlreadyExists
+			case "toggle-flip", "toggle-true":
+				return expectation{
+					wantEventType: &ItemToggled{},
+					wantState:     itemStateCompleted,
+					wantTitle:     "Alpha",
+					wantCompleted: true,
+					wantExists:    true,
+				}
+			case "toggle-false":
+				return base // idempotent no-op
+			case "rename-new":
+				return expectation{
+					wantEventType: &ItemRenamed{},
+					wantState:     itemStateActive,
+					wantTitle:     "Beta",
+					wantExists:    true,
+				}
+			case "rename-same":
+				return base // idempotent no-op
+			case "rename-stale-base", "rename-same-stale-base":
+				base.wantErr = ErrStaleTitle
+			case "rename-empty":
+				base.wantErr = ErrTitleEmpty
+			case "rename-too-long":
+				base.wantErr = ErrTitleTooLong
+			case "delete":
+				return expectation{
+					wantEventType: &ItemDeleted{},
+					wantState:     itemStateDeleted,
+					wantTitle:     "Alpha",
+					wantExists:    true,
+					wantDeleted:   true,
+				}
+			}
+			return base
+		case itemStateCompleted:
+			switch cmd {
+			case "create-valid", "create-empty", "create-too-long":
+				base.wantErr = ErrItemAlreadyExists
+			case "toggle-flip", "toggle-false":
+				return expectation{
+					wantEventType: &ItemToggled{},
+					wantState:     itemStateActive,
+					wantTitle:     "Alpha",
+					wantExists:    true,
+				}
+			case "toggle-true":
+				return base // idempotent no-op
+			case "rename-new":
+				return expectation{
+					wantEventType: &ItemRenamed{},
+					wantState:     itemStateCompleted,
+					wantTitle:     "Beta",
+					wantCompleted: true,
+					wantExists:    true,
+				}
+			case "rename-same":
+				return base // idempotent no-op
+			case "rename-stale-base", "rename-same-stale-base":
+				base.wantErr = ErrStaleTitle
+			case "rename-empty":
+				base.wantErr = ErrTitleEmpty
+			case "rename-too-long":
+				base.wantErr = ErrTitleTooLong
+			case "delete":
+				return expectation{
+					wantEventType: &ItemDeleted{},
+					wantState:     itemStateDeleted,
+					wantTitle:     "Alpha",
+					wantCompleted: true,
+					wantExists:    true,
+					wantDeleted:   true,
+				}
+			}
+			return base
+		case itemStateDeleted:
+			switch cmd {
+			case "create-valid", "create-empty", "create-too-long":
+				base.wantErr = ErrItemAlreadyExists
+			default:
+				base.wantErr = ErrItemNotFound
+			}
+			return base
+		}
+		t.Fatalf("unhandled state %q cmd %q", st, cmd)
+		return expectation{}
+	}
+
+	states := []struct {
+		label           string
+		state           itemLifecycleState
+		deletedFromComp bool
+	}{
+		{label: "absent", state: itemStateAbsent},
+		{label: "active", state: itemStateActive},
+		{label: "completed", state: itemStateCompleted},
+		{label: "deleted", state: itemStateDeleted, deletedFromComp: false},
+		{label: "deleted-from-completed", state: itemStateDeleted, deletedFromComp: true},
+	}
+
+	for _, st := range states {
+		for _, cmd := range cmds {
+			name := "state=" + st.label + "/cmd=" + cmd.name
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				agg := makeItemAggregateInState(t, st.state, st.deletedFromComp)
+				want := matrix(st.state, st.deletedFromComp, cmd.name)
+
+				evts, err := agg.Decide(ctx, &rita.Command{ID: "cmd-cell", Data: cmd.data})
+				if want.wantErr != nil {
+					if !errors.Is(err, want.wantErr) {
+						t.Fatalf("Decide err = %v, want %v", err, want.wantErr)
+					}
+					if len(evts) != 0 {
+						t.Fatalf("expected 0 events on error, got %d", len(evts))
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("Decide unexpected err = %v", err)
+					}
+					if want.wantEventType == nil {
+						if len(evts) != 0 {
+							t.Fatalf("expected no-op (0 events), got %d (%T)", len(evts), evts[0].Data)
+						}
+					} else {
+						if len(evts) != 1 {
+							t.Fatalf("expected 1 event, got %d", len(evts))
+						}
+						if evts[0].Entity != EntityID(agg.ID) {
+							t.Fatalf("event entity = %q, want %q", evts[0].Entity, EntityID(agg.ID))
+						}
+						switch want.wantEventType.(type) {
+						case *ItemCreated:
+							if _, ok := evts[0].Data.(*ItemCreated); !ok {
+								t.Fatalf("event data = %T, want *ItemCreated", evts[0].Data)
+							}
+						case *ItemToggled:
+							if _, ok := evts[0].Data.(*ItemToggled); !ok {
+								t.Fatalf("event data = %T, want *ItemToggled", evts[0].Data)
+							}
+						case *ItemRenamed:
+							if _, ok := evts[0].Data.(*ItemRenamed); !ok {
+								t.Fatalf("event data = %T, want *ItemRenamed", evts[0].Data)
+							}
+						case *ItemDeleted:
+							if _, ok := evts[0].Data.(*ItemDeleted); !ok {
+								t.Fatalf("event data = %T, want *ItemDeleted", evts[0].Data)
+							}
+						}
+						if err := agg.Evolve(ctx, evts[0]); err != nil {
+							t.Fatalf("Evolve: %v", err)
+						}
+					}
+				}
+
+				if gotState := stateOfItemAggregate(agg); gotState != want.wantState {
+					t.Fatalf("post-state = %q, want %q", gotState, want.wantState)
+				}
+				if agg.Title != want.wantTitle || agg.Completed != want.wantCompleted || agg.Exists != want.wantExists || agg.Deleted != want.wantDeleted {
+					t.Fatalf("post-aggregate = {Title:%q Completed:%t Exists:%t Deleted:%t}, want {Title:%q Completed:%t Exists:%t Deleted:%t}",
+						agg.Title, agg.Completed, agg.Exists, agg.Deleted,
+						want.wantTitle, want.wantCompleted, want.wantExists, want.wantDeleted)
+				}
+			})
+		}
+	}
+
+	// Invalid aggregate ID guard rejects every command kind before state checks.
+	for _, badID := range []string{"", "bad.id"} {
+		for _, cmd := range cmds {
+			t.Run("invalid-id="+badID+"/cmd="+cmd.name, func(t *testing.T) {
+				t.Parallel()
+				agg := &ItemAggregate{ID: badID}
+				if evts, err := agg.Decide(ctx, &rita.Command{Data: cmd.data}); !errors.Is(err, ErrInvalidItemID) || len(evts) != 0 {
+					t.Fatalf("Decide(id=%q, %s) = (%d events, %v), want (0, ErrInvalidItemID)", badID, cmd.name, len(evts), err)
+				}
+			})
+		}
+	}
+}
+
+func TestItemAggregateModelSequences(t *testing.T) {
+	t.Parallel()
+
+	type model struct {
+		exists    bool
+		deleted   bool
+		completed bool
+		title     string
+	}
+
+	ctx := t.Context()
+	validTitles := []string{"Alpha", "Beta", "  Gamma  ", "Delta", "Epsilon"}
+	tooLong := strings.Repeat("é", MaxTitleRunes+1)
+
+	for seed := uint64(1); seed <= 16; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed*31+7))
+		agg := &ItemAggregate{ID: "item-model"}
+		var ref model
+
+		for step := range 50 {
+			var cmd any
+			var wantErr error
+			var wantEvent bool
+			nextRef := ref
+
+			switch rng.IntN(10) {
+			case 0: // create valid
+				raw := validTitles[rng.IntN(len(validTitles))]
+				cmd = &CmdCreateItem{Title: raw, Actor: "alice"}
+				if ref.exists {
+					wantErr = ErrItemAlreadyExists
+				} else {
+					title, _ := NormalizeTitle(raw)
+					wantEvent = true
+					nextRef.exists = true
+					nextRef.title = title
+					nextRef.completed = false
+					nextRef.deleted = false
+				}
+			case 1: // create invalid
+				if rng.IntN(2) == 0 {
+					cmd = &CmdCreateItem{Title: "   ", Actor: "alice"}
+					if ref.exists {
+						wantErr = ErrItemAlreadyExists
+					} else {
+						wantErr = ErrTitleEmpty
+					}
+				} else {
+					cmd = &CmdCreateItem{Title: tooLong, Actor: "alice"}
+					if ref.exists {
+						wantErr = ErrItemAlreadyExists
+					} else {
+						wantErr = ErrTitleTooLong
+					}
+				}
+			case 2: // toggle flip
+				cmd = &CmdToggleItem{Actor: "bob"}
+				if !ref.exists || ref.deleted {
+					wantErr = ErrItemNotFound
+				} else {
+					wantEvent = true
+					nextRef.completed = !ref.completed
+				}
+			case 3, 4: // toggle desired state
+				desired := rng.IntN(2) == 1
+				cmd = &CmdToggleItem{Completed: new(desired), Actor: "bob"}
+				if !ref.exists || ref.deleted {
+					wantErr = ErrItemNotFound
+				} else if desired != ref.completed {
+					wantEvent = true
+					nextRef.completed = desired
+				}
+			case 5: // rename new/same without stale base
+				raw := validTitles[rng.IntN(len(validTitles))]
+				cmd = &CmdRenameItem{Title: raw, Actor: "bob"}
+				if !ref.exists || ref.deleted {
+					wantErr = ErrItemNotFound
+				} else {
+					title, _ := NormalizeTitle(raw)
+					if title != ref.title {
+						wantEvent = true
+						nextRef.title = title
+					}
+				}
+			case 6: // rename with matching or stale base
+				raw := validTitles[rng.IntN(len(validTitles))]
+				base := ref.title
+				if rng.IntN(2) == 0 {
+					base = "Stale-Base"
+				}
+				cmd = &CmdRenameItem{Title: raw, BaseTitle: base, Actor: "bob"}
+				if !ref.exists || ref.deleted {
+					wantErr = ErrItemNotFound
+				} else if base != "" && base != ref.title {
+					wantErr = ErrStaleTitle
+				} else {
+					title, _ := NormalizeTitle(raw)
+					if title != ref.title {
+						wantEvent = true
+						nextRef.title = title
+					}
+				}
+			case 7: // rename invalid
+				if rng.IntN(2) == 0 {
+					cmd = &CmdRenameItem{Title: "   ", Actor: "bob"}
+					if !ref.exists || ref.deleted {
+						wantErr = ErrItemNotFound
+					} else {
+						wantErr = ErrTitleEmpty
+					}
+				} else {
+					cmd = &CmdRenameItem{Title: tooLong, Actor: "bob"}
+					if !ref.exists || ref.deleted {
+						wantErr = ErrItemNotFound
+					} else {
+						wantErr = ErrTitleTooLong
+					}
+				}
+			case 8: // delete
+				cmd = &CmdDeleteItem{Actor: "carol"}
+				if !ref.exists || ref.deleted {
+					wantErr = ErrItemNotFound
+				} else {
+					wantEvent = true
+					nextRef.deleted = true
+				}
+			case 9: // unknown
+				cmd = struct{}{}
+				wantErr = ErrUnknownCommand
+			}
+
+			evts, err := agg.Decide(ctx, &rita.Command{Data: cmd})
+			if wantErr != nil {
+				if !errors.Is(err, wantErr) || len(evts) != 0 {
+					t.Fatalf("seed=%d step=%d cmd=%T: Decide = (%d events, %v), want (0, %v)", seed, step, cmd, len(evts), err, wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("seed=%d step=%d cmd=%T: Decide unexpected err = %v", seed, step, cmd, err)
+			} else if wantEvent {
+				if len(evts) != 1 {
+					t.Fatalf("seed=%d step=%d cmd=%T: got %d events, want 1", seed, step, cmd, len(evts))
+				}
+				if err := agg.Evolve(ctx, evts[0]); err != nil {
+					t.Fatalf("seed=%d step=%d Evolve: %v", seed, step, err)
+				}
+			} else if len(evts) != 0 {
+				t.Fatalf("seed=%d step=%d cmd=%T: expected no-op, got %d events", seed, step, cmd, len(evts))
+			}
+
+			ref = nextRef
+			if agg.Exists != ref.exists || agg.Deleted != ref.deleted || agg.Completed != ref.completed || agg.Title != ref.title {
+				t.Fatalf("seed=%d step=%d state mismatch: got %+v, want %+v", seed, step, agg, ref)
+			}
+		}
+	}
 }

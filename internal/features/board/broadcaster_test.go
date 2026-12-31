@@ -3,6 +3,9 @@ package board_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -992,4 +995,489 @@ func TestBroadcasterRecordDeliveryDeduplicatesPerReplayPeriod(t *testing.T) {
 		t.Fatalf("Replayed inside BeginReplay after 300 gapped publishes + RecordDelivery(2) = %d, want 300", got)
 	}
 	b7.EndReplay()
+}
+
+func TestBroadcasterSeedNeverRegressesPendingUnderCoalescing(t *testing.T) {
+	t.Parallel()
+
+	const window = 20 * time.Millisecond
+
+	t.Run("seed_below_released_keeps_pending_trailing_edge", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			b := board.NewBroadcaster(0, board.WithCoalesceWindow(window))
+			defer b.Close()
+
+			b.Publish(5)
+			if seq, gen := b.State(); seq != 5 || gen != 1 {
+				t.Fatalf("initial release State = (%d, %d), want (5, 1)", seq, gen)
+			}
+			time.Sleep(5 * time.Millisecond)
+			b.Publish(10)
+			if seq, gen := b.State(); seq != 5 || gen != 1 {
+				t.Fatalf("coalesced State = (%d, %d), want (5, 1)", seq, gen)
+			}
+
+			b.Seed(4)
+			if seq, gen := b.State(); seq != 5 || gen != 1 {
+				t.Fatalf("State after Seed(4) = (%d, %d), want (5, 1)", seq, gen)
+			}
+
+			time.Sleep(window)
+			synctest.Wait()
+			if seq, gen := b.State(); seq != 10 || gen != 2 {
+				t.Fatalf("trailing-edge State = (%d, %d), want (10, 2)", seq, gen)
+			}
+		})
+	})
+
+	t.Run("seed_between_released_and_pending_releases_pending_and_rearms", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			b := board.NewBroadcaster(0, board.WithCoalesceWindow(window))
+			defer b.Close()
+
+			b.Publish(10)
+			time.Sleep(5 * time.Millisecond)
+			b.Publish(20)
+			if seq, gen := b.State(); seq != 10 || gen != 1 {
+				t.Fatalf("coalesced State = (%d, %d), want (10, 1)", seq, gen)
+			}
+
+			b.Seed(15)
+			if seq, gen := b.State(); seq != 20 || gen != 2 {
+				t.Fatalf("State after Seed(15) = (%d, %d), want (20, 2) (must not regress pending)", seq, gen)
+			}
+
+			// Verify subsequent coalesced publish still delivers on trailing edge.
+			time.Sleep(5 * time.Millisecond)
+			b.Publish(25)
+			if seq, gen := b.State(); seq != 20 || gen != 2 {
+				t.Fatalf("second coalesced State = (%d, %d), want (20, 2)", seq, gen)
+			}
+			time.Sleep(window)
+			synctest.Wait()
+			if seq, gen := b.State(); seq != 25 || gen != 3 {
+				t.Fatalf("rearmed trailing-edge State = (%d, %d), want (25, 3)", seq, gen)
+			}
+		})
+	})
+
+	t.Run("seed_above_pending_releases_seed", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			b := board.NewBroadcaster(0, board.WithCoalesceWindow(window))
+			defer b.Close()
+
+			b.Publish(25)
+			time.Sleep(5 * time.Millisecond)
+			b.Publish(30)
+			b.Seed(40)
+			if seq, gen := b.State(); seq != 40 || gen != 2 {
+				t.Fatalf("State after Seed(40) = (%d, %d), want (40, 2)", seq, gen)
+			}
+			time.Sleep(window)
+			synctest.Wait()
+			if seq, gen := b.State(); seq != 40 || gen != 2 {
+				t.Fatalf("post-window State = (%d, %d), want unchanged (40, 2)", seq, gen)
+			}
+		})
+	})
+
+	t.Run("replay_bracket_holds_seed_until_end_replay", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			b := board.NewBroadcaster(0, board.WithCoalesceWindow(window))
+			defer b.Close()
+
+			_, startGen := b.State()
+			done := make(chan struct {
+				seq uint64
+				gen uint64
+				err error
+			}, 1)
+			go func() {
+				seq, gen, err := b.WaitAfterGen(t.Context(), startGen)
+				done <- struct {
+					seq uint64
+					gen uint64
+					err error
+				}{seq: seq, gen: gen, err: err}
+			}()
+			synctest.Wait()
+
+			b.BeginReplay()
+			b.Publish(5)
+			b.Seed(3)
+			b.Seed(8)
+			synctest.Wait()
+			select {
+			case res := <-done:
+				t.Fatalf("WaitAfterGen woke prematurely during replay: %+v", res)
+			default:
+			}
+
+			b.EndReplay()
+			synctest.Wait()
+			select {
+			case res := <-done:
+				if res.err != nil || res.seq != 8 || res.gen <= startGen {
+					t.Fatalf("WaitAfterGen after EndReplay = %+v, want seq=8 gen>%d err=nil", res, startGen)
+				}
+			default:
+				t.Fatal("WaitAfterGen did not wake after EndReplay")
+			}
+		})
+	})
+}
+
+func TestBroadcasterModelSequences(t *testing.T) {
+	t.Parallel()
+
+	const window = 20 * time.Millisecond
+	trackedScopes := []string{board.DefaultScope, "item.alpha", "item.beta"}
+
+	for seed := uint64(1); seed <= 16; seed++ {
+		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				rng := rand.New(rand.NewPCG(seed, seed*29+13))
+				b := board.NewBroadcaster(0, board.WithCoalesceWindow(window))
+
+				type delivery struct {
+					seq uint64
+					gen uint64
+				}
+				type listener struct {
+					sub        *board.ScopeSubscription
+					mu         sync.Mutex
+					deliveries []delivery
+					lastErr    error
+				}
+				listeners := make(map[string]*listener, len(trackedScopes))
+				var wg sync.WaitGroup
+				for _, scope := range trackedScopes {
+					l := &listener{sub: b.Subscribe(scope)}
+					listeners[scope] = l
+					wg.Go(func() {
+						var afterGen uint64
+						for {
+							seq, gen, err := l.sub.WaitAfterGen(t.Context(), afterGen)
+							if err != nil {
+								l.mu.Lock()
+								l.lastErr = err
+								l.mu.Unlock()
+								return
+							}
+							l.mu.Lock()
+							l.deliveries = append(l.deliveries, delivery{seq: seq, gen: gen})
+							l.mu.Unlock()
+							afterGen = gen
+						}
+					})
+				}
+				synctest.Wait()
+
+				var modelSeq uint64
+				expectedSeq := map[string]uint64{
+					board.DefaultScope: 0,
+					"item.alpha":       0,
+					"item.beta":        0,
+				}
+				epochBoundaries := map[string][]uint64{
+					board.DefaultScope: nil,
+					"item.alpha":       nil,
+					"item.beta":        nil,
+				}
+				var inReplay bool
+				lastRev := b.Revision()
+				checkRevAdvance := func(op string) {
+					cur := b.Revision()
+					if cur <= lastRev {
+						t.Fatalf("seed=%d op=%s Revision did not advance: %d -> %d", seed, op, lastRev, cur)
+					}
+					lastRev = cur
+				}
+				checkMonotonicDeliveries := func(phase string) {
+					for _, scope := range trackedScopes {
+						l := listeners[scope]
+						l.mu.Lock()
+						ds := append([]delivery(nil), l.deliveries...)
+						l.mu.Unlock()
+						bounds := epochBoundaries[scope]
+						boundIdx := 0
+						var prevGen uint64
+						var prevSeq uint64
+						hasSeq := false
+						for _, d := range ds {
+							if d.gen <= prevGen {
+								t.Fatalf("seed=%d phase=%s scope=%q gen regressed: %d -> %d", seed, phase, scope, prevGen, d.gen)
+							}
+							prevGen = d.gen
+							crossed := false
+							for boundIdx < len(bounds) && d.gen >= bounds[boundIdx] {
+								boundIdx++
+								crossed = true
+							}
+							if crossed {
+								hasSeq = false
+							}
+							if hasSeq && d.seq < prevSeq {
+								t.Fatalf("seed=%d phase=%s scope=%q seq regressed within epoch (boundIdx=%d): %d -> %d at gen=%d",
+									seed, phase, scope, boundIdx, prevSeq, d.seq, d.gen)
+							}
+							prevSeq = d.seq
+							hasSeq = true
+						}
+					}
+				}
+				quiesceAndVerify := func(step int) {
+					time.Sleep(window + 5*time.Millisecond)
+					synctest.Wait()
+					checkMonotonicDeliveries(fmt.Sprintf("step=%d-quiesce", step))
+					if inReplay {
+						return
+					}
+					for _, scope := range trackedScopes {
+						l := listeners[scope]
+						gotSeq, gotGen := l.sub.State()
+						if gotSeq != expectedSeq[scope] {
+							t.Fatalf("seed=%d step=%d scope=%q State().seq = %d, want %d", seed, step, scope, gotSeq, expectedSeq[scope])
+						}
+						l.mu.Lock()
+						var last delivery
+						hasDelivery := len(l.deliveries) > 0
+						if hasDelivery {
+							last = l.deliveries[len(l.deliveries)-1]
+						}
+						l.mu.Unlock()
+						if gotGen > 0 && (!hasDelivery || last.seq != gotSeq || last.gen != gotGen) {
+							t.Fatalf("seed=%d step=%d scope=%q listener last=(%d,%d,has=%t), want (%d,%d)",
+								seed, step, scope, last.seq, last.gen, hasDelivery, gotSeq, gotGen)
+						}
+					}
+				}
+
+				for step := range 60 {
+					if inReplay && rng.IntN(3) == 0 {
+						b.EndReplay()
+						inReplay = false
+						checkRevAdvance("EndReplay")
+						synctest.Wait()
+						for _, scope := range trackedScopes {
+							expectedSeq[scope] = modelSeq
+							_, gen := listeners[scope].sub.State()
+							epochBoundaries[scope] = append(epochBoundaries[scope], gen)
+						}
+						checkMonotonicDeliveries(fmt.Sprintf("step=%d-EndReplay", step))
+						continue
+					}
+
+					switch rng.IntN(10) {
+					case 0, 1: // Publish / PublishScopes
+						modelSeq++
+						if rng.IntN(3) == 0 {
+							b.Publish(modelSeq)
+							if !inReplay && modelSeq > expectedSeq[board.DefaultScope] {
+								expectedSeq[board.DefaultScope] = modelSeq
+							}
+						} else {
+							var targets []string
+							for _, sc := range trackedScopes {
+								if rng.IntN(2) == 0 {
+									targets = append(targets, sc)
+								}
+							}
+							if len(targets) == 0 {
+								targets = []string{board.DefaultScope}
+							}
+							if rng.IntN(3) == 0 {
+								// Duplicate and unwatched scopes.
+								targets = append(targets, targets[0], "item.unwatched")
+							}
+							b.PublishScopes(modelSeq, targets...)
+							if !inReplay {
+								for _, sc := range targets {
+									if _, tracked := expectedSeq[sc]; tracked && modelSeq > expectedSeq[sc] {
+										expectedSeq[sc] = modelSeq
+									}
+								}
+							}
+						}
+						checkRevAdvance("Publish")
+					case 2: // Seed (below released, between released/pending, or above pending)
+						defSeq, _ := listeners[board.DefaultScope].sub.State()
+						var seedSeq uint64
+						switch rng.IntN(3) {
+						case 0:
+							if defSeq > 0 {
+								seedSeq = defSeq - 1
+							}
+						case 1:
+							seedSeq = (defSeq + modelSeq) / 2
+						case 2:
+							seedSeq = modelSeq + 1 + uint64(rng.IntN(3))
+						}
+						b.Seed(seedSeq)
+						if seedSeq > modelSeq {
+							modelSeq = seedSeq
+						}
+						if !inReplay && seedSeq > expectedSeq[board.DefaultScope] {
+							expectedSeq[board.DefaultScope] = seedSeq
+						}
+						checkRevAdvance("Seed")
+					case 3: // AdvanceRevision
+						b.AdvanceRevision()
+						checkRevAdvance("AdvanceRevision")
+					case 4: // NotifyScope / NotifyAllScopes
+						if rng.IntN(2) == 0 {
+							b.NotifyScope(trackedScopes[rng.IntN(len(trackedScopes))])
+						} else {
+							b.NotifyAllScopes()
+						}
+					case 5: // RecordDelivery
+						b.RecordDelivery(modelSeq)
+					case 6: // BeginReplay
+						if !inReplay {
+							synctest.Wait()
+							checkMonotonicDeliveries(fmt.Sprintf("step=%d-before-BeginReplay", step))
+							b.BeginReplay()
+							inReplay = true
+							modelSeq = 0
+							checkRevAdvance("BeginReplay")
+						}
+					case 7: // Reset
+						synctest.Wait()
+						checkMonotonicDeliveries(fmt.Sprintf("step=%d-before-Reset", step))
+						b.Reset()
+						inReplay = false
+						modelSeq = 0
+						checkRevAdvance("Reset")
+						synctest.Wait()
+						for _, scope := range trackedScopes {
+							expectedSeq[scope] = 0
+							_, gen := listeners[scope].sub.State()
+							epochBoundaries[scope] = append(epochBoundaries[scope], gen)
+						}
+					case 8: // Sub-window sleep or full quiesce
+						if rng.IntN(2) == 0 {
+							time.Sleep(5 * time.Millisecond)
+							synctest.Wait()
+						} else {
+							quiesceAndVerify(step)
+						}
+					case 9: // Transient subscribe/close churn
+						temp := b.Subscribe("item.gamma")
+						temp.Close()
+					}
+				}
+
+				if inReplay {
+					b.EndReplay()
+					inReplay = false
+					checkRevAdvance("EndReplay-final")
+					for _, scope := range trackedScopes {
+						expectedSeq[scope] = modelSeq
+						_, gen := listeners[scope].sub.State()
+						epochBoundaries[scope] = append(epochBoundaries[scope], gen)
+					}
+				}
+				quiesceAndVerify(60)
+
+				// Arm coalesce timers across all tracked scopes, then close.
+				modelSeq++
+				b.PublishScopes(modelSeq, trackedScopes...)
+				time.Sleep(5 * time.Millisecond)
+				modelSeq++
+				b.PublishScopes(modelSeq, trackedScopes...)
+				synctest.Wait()
+
+				maxGenAtClose := make(map[string]uint64, len(trackedScopes))
+				for _, scope := range trackedScopes {
+					_, maxGenAtClose[scope] = listeners[scope].sub.State()
+				}
+				b.Close()
+				releasesAtClose := b.Stats().Releases
+
+				time.Sleep(window + 10*time.Millisecond)
+				synctest.Wait()
+
+				b.Publish(modelSeq + 10)
+				b.PublishScopes(modelSeq+11, trackedScopes...)
+				b.Seed(modelSeq + 12)
+				b.NotifyScope(board.DefaultScope)
+				b.NotifyAllScopes()
+				b.BeginReplay()
+				b.EndReplay()
+				b.Reset()
+				b.AdvanceRevision()
+				synctest.Wait()
+
+				wg.Wait()
+				if got := b.Stats().Releases; got != releasesAtClose {
+					t.Fatalf("seed=%d Releases increased after Close: %d -> %d", seed, releasesAtClose, got)
+				}
+				if sub, ok := b.TrySubscribe("item.delta"); ok || sub != nil {
+					t.Fatalf("seed=%d TrySubscribe after Close = (%v, %t), want (nil, false)", seed, sub, ok)
+				}
+				for _, scope := range trackedScopes {
+					l := listeners[scope]
+					l.mu.Lock()
+					err := l.lastErr
+					for _, d := range l.deliveries {
+						if d.gen > maxGenAtClose[scope] {
+							l.mu.Unlock()
+							t.Fatalf("seed=%d scope=%q delivered post-close gen %d > %d", seed, scope, d.gen, maxGenAtClose[scope])
+						}
+					}
+					l.mu.Unlock()
+					if !errors.Is(err, board.ErrBroadcasterClosed) {
+						t.Fatalf("seed=%d scope=%q listener exit err = %v, want ErrBroadcasterClosed", seed, scope, err)
+					}
+				}
+
+				// Reopen advances revision, invalidates old subscriptions, and serves fresh ones.
+				revBeforeReopen := b.Revision()
+				b.Reopen()
+				if b.Revision() <= revBeforeReopen {
+					t.Fatalf("seed=%d Revision did not advance on Reopen: %d -> %d", seed, revBeforeReopen, b.Revision())
+				}
+				for _, scope := range trackedScopes {
+					oldSub := listeners[scope].sub
+					if _, _, closed := oldSub.StateWithStatus(); !closed {
+						t.Fatalf("seed=%d old scope=%q subscription not marked closed after Reopen", seed, scope)
+					}
+					if _, _, err := oldSub.WaitAfterGen(t.Context(), 0); !errors.Is(err, board.ErrBroadcasterClosed) {
+						t.Fatalf("seed=%d old scope=%q WaitAfterGen after Reopen err = %v, want ErrBroadcasterClosed", seed, scope, err)
+					}
+					oldSub.Close()
+				}
+
+				freshSub := b.Subscribe(board.DefaultScope)
+				_, freshStartGen := freshSub.State()
+				reopenDone := make(chan struct {
+					seq uint64
+					gen uint64
+					err error
+				}, 1)
+				go func() {
+					seq, gen, err := freshSub.WaitAfterGen(t.Context(), freshStartGen)
+					reopenDone <- struct {
+						seq uint64
+						gen uint64
+						err error
+					}{seq: seq, gen: gen, err: err}
+				}()
+				synctest.Wait()
+				b.Publish(modelSeq + 100)
+				synctest.Wait()
+				res := <-reopenDone
+				if res.err != nil || res.seq != modelSeq+100 || res.gen <= freshStartGen {
+					t.Fatalf("seed=%d reopened delivery = %+v, want seq=%d gen>%d err=nil", seed, res, modelSeq+100, freshStartGen)
+				}
+				freshSub.Close()
+				b.Close()
+			})
+		})
+	}
 }
