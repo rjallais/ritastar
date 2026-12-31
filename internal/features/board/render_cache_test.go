@@ -3,6 +3,8 @@ package board
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -315,5 +317,353 @@ func TestFlightCacheDoesNotCacheErrorsOrCancelFollowers(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for surviving follower")
+	}
+}
+
+type sizedCacheVal struct {
+	key     int
+	attempt int
+	payload []byte
+}
+
+func (v sizedCacheVal) cachedBytes() int { return len(v.payload) }
+
+func TestFlightCacheModelSequences(t *testing.T) {
+	t.Parallel()
+
+	const (
+		cacheCap = 4
+		numKeys  = 8
+	)
+	errSentinel := errors.New("wave failure")
+
+	// Nil cache passthrough keeps hit=false and zero stats.
+	var nilCache *flightCache[int, sizedCacheVal]
+	if val, hit, err := nilCache.getWithHit(t.Context(), 1, func(context.Context) (sizedCacheVal, error) {
+		return sizedCacheVal{key: 1, attempt: 1, payload: []byte("ok")}, nil
+	}); err != nil || hit || val.key != 1 || nilCache.stats() != (RenderCacheStats{}) {
+		t.Fatalf("nil cache passthrough = (%+v, hit=%t, err=%v, stats=%+v)", val, hit, err, nilCache.stats())
+	}
+
+	for seed := uint64(1); seed <= 12; seed++ {
+		rng := rand.New(rand.NewPCG(seed, seed*41+11))
+		cache := newFlightCacheWithCap[int, sizedCacheVal](cacheCap)
+
+		var stateMu sync.Mutex
+		active := make([]int, numKeys)
+		attempts := make([]int, numKeys)
+		lastNonCacheable := make(map[int]bool)
+
+		for wave := range 25 {
+			waveCtx, cancelWave := context.WithTimeout(t.Context(), 5*time.Second)
+			mode := rng.IntN(6)
+
+			if mode == 5 {
+				// Mid-flight cancel wave: pick an uncached key so the leader
+				// always enters fn and followers join the active flight.
+				key := -1
+				startOffset := rng.IntN(numKeys)
+				cache.mu.Lock()
+				for i := range numKeys {
+					cand := (startOffset + i) % numKeys
+					if _, present := cache.m[cand]; !present {
+						key = cand
+						break
+					}
+				}
+				cache.mu.Unlock()
+				if key < 0 {
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d expected at least one uncached key (numKeys=%d, cap=%d)", seed, wave, numKeys, cacheCap)
+				}
+				started := make(chan struct{})
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+				leaderCtx, cancelLeader := context.WithCancel(waveCtx)
+				followerCancelCtx, cancelFollower := context.WithCancel(waveCtx)
+
+				type res struct {
+					val sizedCacheVal
+					hit bool
+					err error
+				}
+				leaderCh := make(chan res, 1)
+				canceledFollowerCh := make(chan res, 1)
+				survivorCh := make(chan res, 1)
+
+				go func() {
+					v, hit, err := cache.getWithHit(leaderCtx, key, func(context.Context) (sizedCacheVal, error) {
+						stateMu.Lock()
+						active[key]++
+						cur := active[key]
+						attempts[key]++
+						att := attempts[key]
+						stateMu.Unlock()
+						if cur > 1 {
+							unblock()
+							stateMu.Lock()
+							active[key]--
+							stateMu.Unlock()
+							return sizedCacheVal{}, fmt.Errorf("concurrent flight for key %d", key)
+						}
+						close(started)
+						<-release
+						stateMu.Lock()
+						active[key]--
+						stateMu.Unlock()
+						return sizedCacheVal{key: key, attempt: att, payload: []byte("shared")}, nil
+					})
+					leaderCh <- res{val: v, hit: hit, err: err}
+				}()
+
+				select {
+				case <-started:
+				case <-time.After(2 * time.Second):
+					unblock()
+					cancelLeader()
+					cancelFollower()
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d timed out waiting for gated leader", seed, wave)
+				}
+				waitsBefore := cache.stats().Waits
+				go func() {
+					v, hit, err := cache.getWithHit(followerCancelCtx, key, func(context.Context) (sizedCacheVal, error) {
+						return sizedCacheVal{}, errors.New("unexpected duplicate fill")
+					})
+					canceledFollowerCh <- res{val: v, hit: hit, err: err}
+				}()
+				go func() {
+					v, hit, err := cache.getWithHit(waveCtx, key, func(context.Context) (sizedCacheVal, error) {
+						return sizedCacheVal{}, errors.New("unexpected duplicate fill")
+					})
+					survivorCh <- res{val: v, hit: hit, err: err}
+				}()
+
+				deadline := time.Now().Add(2 * time.Second)
+				for cache.stats().Waits < waitsBefore+2 {
+					if time.Now().After(deadline) {
+						unblock()
+						cancelLeader()
+						cancelFollower()
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d timed out waiting for 2 followers to wait (got %d, want %d)",
+							seed, wave, cache.stats().Waits, waitsBefore+2)
+					}
+					runtime.Gosched()
+				}
+				cancelLeaderSide := rng.IntN(2) == 0
+				var lead, foll res
+				if cancelLeaderSide {
+					cancelLeader()
+					select {
+					case lead = <-leaderCh:
+					case <-time.After(2 * time.Second):
+						unblock()
+						cancelFollower()
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d timed out waiting for canceled leader", seed, wave)
+					}
+					unblock()
+					foll = <-canceledFollowerCh
+				} else {
+					cancelFollower()
+					select {
+					case foll = <-canceledFollowerCh:
+					case <-time.After(2 * time.Second):
+						unblock()
+						cancelLeader()
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d timed out waiting for canceled follower", seed, wave)
+					}
+					unblock()
+					lead = <-leaderCh
+				}
+				surv := <-survivorCh
+				cancelLeader()
+				cancelFollower()
+				if cancelLeaderSide && !errors.Is(lead.err, context.Canceled) {
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d canceled leader err = %v, want context.Canceled", seed, wave, lead.err)
+				}
+				if !cancelLeaderSide && !errors.Is(foll.err, context.Canceled) {
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d canceled follower err = %v, want context.Canceled", seed, wave, foll.err)
+				}
+				if surv.err != nil || surv.val.key != key {
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d survivor = (%+v, hit=%t, err=%v)", seed, wave, surv.val, surv.hit, surv.err)
+				}
+				delete(lastNonCacheable, key)
+				cancelWave()
+			} else {
+				// Concurrent mixed-key wave: normal, oversized, error, panic, or pre-canceled.
+				callers := 4 + rng.IntN(7)
+				waveKeys := make([]int, callers)
+				waveModes := make(map[int]int)
+				for i := range callers {
+					k := rng.IntN(numKeys)
+					waveKeys[i] = k
+					if _, exists := waveModes[k]; !exists {
+						switch rng.IntN(5) {
+						case 0, 1:
+							waveModes[k] = 0 // normal
+						case 2:
+							waveModes[k] = 1 // oversized
+						case 3:
+							waveModes[k] = 2 // error
+						case 4:
+							waveModes[k] = 3 // panic
+						}
+					}
+				}
+				preCanceledIdx := -1
+				if mode == 4 {
+					preCanceledIdx = rng.IntN(callers)
+				}
+
+				var wg sync.WaitGroup
+				errs := make([]error, callers)
+				vals := make([]sizedCacheVal, callers)
+				preCanceled := make([]bool, callers)
+				for i := range callers {
+					wg.Add(1)
+					go func(idx int) {
+						defer wg.Done()
+						k := waveKeys[idx]
+						cctx := waveCtx
+						if idx == preCanceledIdx {
+							var cfn context.CancelFunc
+							cctx, cfn = context.WithCancel(waveCtx)
+							cfn()
+							preCanceled[idx] = true
+						}
+						v, _, err := cache.getWithHit(cctx, k, func(context.Context) (sizedCacheVal, error) {
+							stateMu.Lock()
+							active[k]++
+							cur := active[k]
+							attempts[k]++
+							att := attempts[k]
+							stateMu.Unlock()
+							defer func() {
+								stateMu.Lock()
+								active[k]--
+								stateMu.Unlock()
+							}()
+							if cur > 1 {
+								return sizedCacheVal{}, fmt.Errorf("concurrent flight for key %d", k)
+							}
+							switch waveModes[k] {
+							case 1:
+								return sizedCacheVal{key: k, attempt: att, payload: make([]byte, maxCachedPageBytes+1)}, nil
+							case 2:
+								return sizedCacheVal{}, errSentinel
+							case 3:
+								panic("boom")
+							default:
+								return sizedCacheVal{key: k, attempt: att, payload: []byte("small")}, nil
+							}
+						})
+						vals[idx] = v
+						errs[idx] = err
+					}(i)
+				}
+				wg.Wait()
+				cancelWave()
+
+				for i := range callers {
+					if preCanceled[i] {
+						if !errors.Is(errs[i], context.Canceled) {
+							t.Fatalf("seed=%d wave=%d pre-canceled caller %d err = %v, want context.Canceled", seed, wave, i, errs[i])
+						}
+						continue
+					}
+					if errs[i] == nil && vals[i].key != waveKeys[i] {
+						t.Fatalf("seed=%d wave=%d caller %d got key %d, want %d", seed, wave, i, vals[i].key, waveKeys[i])
+					}
+				}
+				for k, km := range waveModes {
+					if km == 0 {
+						delete(lastNonCacheable, k)
+					} else {
+						// Only newly executed non-cacheable fills must remain absent;
+						// if k was already cached before the wave, it was served as a hit.
+						cache.mu.Lock()
+						_, stillCached := cache.m[k]
+						cache.mu.Unlock()
+						if !stillCached {
+							lastNonCacheable[k] = true
+						}
+					}
+				}
+			}
+
+			// Post-wave invariants: bounded cap, only closed error-free in-size entries cached.
+			cache.mu.Lock()
+			if len(cache.m) > cacheCap {
+				n := len(cache.m)
+				cache.mu.Unlock()
+				t.Fatalf("seed=%d wave=%d cache size %d exceeds cap %d", seed, wave, n, cacheCap)
+			}
+			cachedSnapshot := make(map[int]sizedCacheVal, len(cache.m))
+			for k, e := range cache.m {
+				select {
+				case <-e.ready:
+				default:
+					cache.mu.Unlock()
+					t.Fatalf("seed=%d wave=%d cached key %d has open ready channel", seed, wave, k)
+				}
+				if e.err != nil {
+					cache.mu.Unlock()
+					t.Fatalf("seed=%d wave=%d cached key %d retained error %v", seed, wave, k, e.err)
+				}
+				if e.val.key != k || e.val.cachedBytes() > maxCachedPageBytes {
+					cache.mu.Unlock()
+					t.Fatalf("seed=%d wave=%d cached key %d invalid entry key=%d bytes=%d", seed, wave, k, e.val.key, e.val.cachedBytes())
+				}
+				if lastNonCacheable[k] {
+					cache.mu.Unlock()
+					t.Fatalf("seed=%d wave=%d non-cacheable key %d remained cached", seed, wave, k)
+				}
+				cachedSnapshot[k] = e.val
+			}
+			cache.mu.Unlock()
+
+			// Cached keys must serve hits without invoking fn.
+			for k, wantVal := range cachedSnapshot {
+				fnCalled := false
+				got, hit, err := cache.getWithHit(t.Context(), k, func(context.Context) (sizedCacheVal, error) {
+					fnCalled = true
+					return sizedCacheVal{}, errors.New("unexpected recompute on hit")
+				})
+				if err != nil || !hit || fnCalled || got.key != wantVal.key || got.attempt != wantVal.attempt {
+					t.Fatalf("seed=%d wave=%d hit check key %d = (%+v, hit=%t, fnCalled=%t, err=%v), want %+v",
+						seed, wave, k, got, hit, fnCalled, err, wantVal)
+				}
+			}
+		}
+
+		// Verify an uncached/evicted key invokes fn on next lookup.
+		cache.mu.Lock()
+		uncachedKey := -1
+		for k := range numKeys {
+			if _, ok := cache.m[k]; !ok {
+				uncachedKey = k
+				break
+			}
+		}
+		cache.mu.Unlock()
+		if uncachedKey >= 0 {
+			fnCalled := false
+			got, hit, err := cache.getWithHit(t.Context(), uncachedKey, func(context.Context) (sizedCacheVal, error) {
+				fnCalled = true
+				return sizedCacheVal{key: uncachedKey, attempt: 999, payload: []byte("miss")}, nil
+			})
+			if err != nil || hit || !fnCalled || got.attempt != 999 {
+				t.Fatalf("seed=%d miss check key %d = (%+v, hit=%t, fnCalled=%t, err=%v), want miss fill",
+					seed, uncachedKey, got, hit, fnCalled, err)
+			}
+		}
 	}
 }
