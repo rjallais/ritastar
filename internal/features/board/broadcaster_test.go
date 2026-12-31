@@ -1184,10 +1184,10 @@ func TestBroadcasterModelSequences(t *testing.T) {
 					"item.alpha":       0,
 					"item.beta":        0,
 				}
-				epochStartGen := map[string]uint64{
-					board.DefaultScope: 0,
-					"item.alpha":       0,
-					"item.beta":        0,
+				epochBoundaries := map[string][]uint64{
+					board.DefaultScope: nil,
+					"item.alpha":       nil,
+					"item.beta":        nil,
 				}
 				var inReplay bool
 				lastRev := b.Revision()
@@ -1204,21 +1204,30 @@ func TestBroadcasterModelSequences(t *testing.T) {
 						l.mu.Lock()
 						ds := append([]delivery(nil), l.deliveries...)
 						l.mu.Unlock()
+						bounds := epochBoundaries[scope]
+						boundIdx := 0
 						var prevGen uint64
-						var prevSeqInEpoch uint64
-						floorGen := epochStartGen[scope]
+						var prevSeq uint64
+						hasSeq := false
 						for _, d := range ds {
 							if d.gen <= prevGen {
 								t.Fatalf("seed=%d phase=%s scope=%q gen regressed: %d -> %d", seed, phase, scope, prevGen, d.gen)
 							}
 							prevGen = d.gen
-							if d.gen > floorGen {
-								if d.seq < prevSeqInEpoch {
-									t.Fatalf("seed=%d phase=%s scope=%q seq regressed within epoch (floorGen=%d): %d -> %d at gen=%d",
-										seed, phase, scope, floorGen, prevSeqInEpoch, d.seq, d.gen)
-								}
-								prevSeqInEpoch = d.seq
+							crossed := false
+							for boundIdx < len(bounds) && d.gen >= bounds[boundIdx] {
+								boundIdx++
+								crossed = true
 							}
+							if crossed {
+								hasSeq = false
+							}
+							if hasSeq && d.seq < prevSeq {
+								t.Fatalf("seed=%d phase=%s scope=%q seq regressed within epoch (boundIdx=%d): %d -> %d at gen=%d",
+									seed, phase, scope, boundIdx, prevSeq, d.seq, d.gen)
+							}
+							prevSeq = d.seq
+							hasSeq = true
 						}
 					}
 				}
@@ -1258,7 +1267,7 @@ func TestBroadcasterModelSequences(t *testing.T) {
 						for _, scope := range trackedScopes {
 							expectedSeq[scope] = modelSeq
 							_, gen := listeners[scope].sub.State()
-							epochStartGen[scope] = gen
+							epochBoundaries[scope] = append(epochBoundaries[scope], gen)
 						}
 						checkMonotonicDeliveries(fmt.Sprintf("step=%d-EndReplay", step))
 						continue
@@ -1330,12 +1339,16 @@ func TestBroadcasterModelSequences(t *testing.T) {
 						b.RecordDelivery(modelSeq)
 					case 6: // BeginReplay
 						if !inReplay {
+							synctest.Wait()
+							checkMonotonicDeliveries(fmt.Sprintf("step=%d-before-BeginReplay", step))
 							b.BeginReplay()
 							inReplay = true
 							modelSeq = 0
 							checkRevAdvance("BeginReplay")
 						}
 					case 7: // Reset
+						synctest.Wait()
+						checkMonotonicDeliveries(fmt.Sprintf("step=%d-before-Reset", step))
 						b.Reset()
 						inReplay = false
 						modelSeq = 0
@@ -1344,7 +1357,7 @@ func TestBroadcasterModelSequences(t *testing.T) {
 						for _, scope := range trackedScopes {
 							expectedSeq[scope] = 0
 							_, gen := listeners[scope].sub.State()
-							epochStartGen[scope] = gen
+							epochBoundaries[scope] = append(epochBoundaries[scope], gen)
 						}
 					case 8: // Sub-window sleep or full quiesce
 						if rng.IntN(2) == 0 {
@@ -1366,7 +1379,7 @@ func TestBroadcasterModelSequences(t *testing.T) {
 					for _, scope := range trackedScopes {
 						expectedSeq[scope] = modelSeq
 						_, gen := listeners[scope].sub.State()
-						epochStartGen[scope] = gen
+						epochBoundaries[scope] = append(epochBoundaries[scope], gen)
 					}
 				}
 				quiesceAndVerify(60)

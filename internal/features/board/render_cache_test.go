@@ -561,6 +561,7 @@ func TestFlightCacheModelSequences(t *testing.T) {
 				errs := make([]error, callers)
 				vals := make([]sizedCacheVal, callers)
 				hits := make([]bool, callers)
+				ranFill := make([]bool, callers)
 				preCanceled := make([]bool, callers)
 				for i := range callers {
 					wg.Add(1)
@@ -575,6 +576,7 @@ func TestFlightCacheModelSequences(t *testing.T) {
 							preCanceled[idx] = true
 						}
 						v, hit, err := cache.getWithHit(cctx, k, func(context.Context) (sizedCacheVal, error) {
+							ranFill[idx] = true
 							stateMu.Lock()
 							active[k]++
 							cur := active[k]
@@ -622,34 +624,38 @@ func TestFlightCacheModelSequences(t *testing.T) {
 				for i := range callers {
 					k := waveKeys[i]
 					if preCanceled[i] {
-						if !errors.Is(errs[i], context.Canceled) {
-							t.Fatalf("seed=%d wave=%d pre-canceled caller %d err = %v, want context.Canceled", seed, wave, i, errs[i])
+						if !errors.Is(errs[i], context.Canceled) || ranFill[i] || hits[i] {
+							t.Fatalf("seed=%d wave=%d pre-canceled caller %d = (err=%v, ranFill=%t, hit=%t), want context.Canceled, ranFill=false, hit=false",
+								seed, wave, i, errs[i], ranFill[i], hits[i])
 						}
 						continue
 					}
 					switch waveModes[k] {
 					case 0, 1:
-						if errs[i] != nil || vals[i].key != k {
-							t.Fatalf("seed=%d wave=%d caller %d mode=%d = (%+v, err=%v), want key=%d err=nil",
-								seed, wave, i, waveModes[k], vals[i], errs[i], k)
+						wantHit := !ranFill[i]
+						if errs[i] != nil || vals[i].key != k || hits[i] != wantHit {
+							t.Fatalf("seed=%d wave=%d caller %d mode=%d = (%+v, hit=%t, ranFill=%t, err=%v), want key=%d hit=%t err=nil",
+								seed, wave, i, waveModes[k], vals[i], hits[i], ranFill[i], errs[i], k, wantHit)
 						}
 					case 2:
 						if errs[i] == nil {
-							if !wasCached[k] || !hits[i] || vals[i].key != k {
-								t.Fatalf("seed=%d wave=%d error-mode caller %d unexpectedly succeeded: (%+v, hit=%t, wasCached=%t)",
-									seed, wave, i, vals[i], hits[i], wasCached[k])
+							if !wasCached[k] || !hits[i] || ranFill[i] || vals[i].key != k {
+								t.Fatalf("seed=%d wave=%d error-mode caller %d unexpectedly succeeded: (%+v, hit=%t, ranFill=%t, wasCached=%t)",
+									seed, wave, i, vals[i], hits[i], ranFill[i], wasCached[k])
 							}
-						} else if !errors.Is(errs[i], errSentinel) {
-							t.Fatalf("seed=%d wave=%d error-mode caller %d err = %v, want %v", seed, wave, i, errs[i], errSentinel)
+						} else if hits[i] || !errors.Is(errs[i], errSentinel) {
+							t.Fatalf("seed=%d wave=%d error-mode caller %d = (hit=%t, err=%v), want hit=false err=%v",
+								seed, wave, i, hits[i], errs[i], errSentinel)
 						}
 					case 3:
 						if errs[i] == nil {
-							if !wasCached[k] || !hits[i] || vals[i].key != k {
-								t.Fatalf("seed=%d wave=%d panic-mode caller %d unexpectedly succeeded: (%+v, hit=%t, wasCached=%t)",
-									seed, wave, i, vals[i], hits[i], wasCached[k])
+							if !wasCached[k] || !hits[i] || ranFill[i] || vals[i].key != k {
+								t.Fatalf("seed=%d wave=%d panic-mode caller %d unexpectedly succeeded: (%+v, hit=%t, ranFill=%t, wasCached=%t)",
+									seed, wave, i, vals[i], hits[i], ranFill[i], wasCached[k])
 							}
-						} else if !strings.Contains(errs[i].Error(), "render cache panic: boom") {
-							t.Fatalf("seed=%d wave=%d panic-mode caller %d err = %v, want render cache panic: boom", seed, wave, i, errs[i])
+						} else if hits[i] || !strings.Contains(errs[i].Error(), "render cache panic: boom") {
+							t.Fatalf("seed=%d wave=%d panic-mode caller %d = (hit=%t, err=%v), want hit=false err containing render cache panic: boom",
+								seed, wave, i, hits[i], errs[i])
 						}
 					}
 				}
