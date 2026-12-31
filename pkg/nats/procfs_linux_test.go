@@ -542,7 +542,9 @@ func TestClearDataResetExcludesUnlinkedProcFDJetStreamChildAlias(t *testing.T) {
 		existing.resetting = true
 	}
 	storeReserveMu.Unlock()
-	clearResetIdentity(kA, rA)
+	if err := clearResetIdentity(kA, rA); err != nil {
+		t.Fatalf("clearResetIdentity: %v", err)
+	}
 
 	kB, iB := storeReservationKey(storeB)
 	if _, _, _, err := reserveStore(kB, iB, 10*time.Millisecond, storeB); !errors.Is(err, errStoreBusy) {
