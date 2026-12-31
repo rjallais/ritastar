@@ -1,0 +1,16 @@
+internal/features/board/service.go
+  h_5f9163df4afaee 3213-3225,3243-3246
+internal/features/board/service_test.go
+  h_5f9163df4afaee 2924-3056
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "29c4025aad0a77864b6b2429d4df3dfc83e0e47a",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
