@@ -1,0 +1,14 @@
+pkg/nats/procfs_linux_test.go
+  h_5f9163df4afaee 545-547
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b2a28b95dde9c4eb5ca0f70dae45c476de635a17",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
