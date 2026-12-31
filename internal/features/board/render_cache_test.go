@@ -400,17 +400,16 @@ func TestFlightCacheModelSequences(t *testing.T) {
 						stateMu.Lock()
 						active[key]++
 						cur := active[key]
+						if cur > 1 {
+							dupFlights++
+							active[key]--
+							stateMu.Unlock()
+							unblock()
+							return sizedCacheVal{}, fmt.Errorf("concurrent flight for key %d", key)
+						}
 						attempts[key]++
 						att := attempts[key]
 						stateMu.Unlock()
-						if cur > 1 {
-							dupFlights++
-							unblock()
-							stateMu.Lock()
-							active[key]--
-							stateMu.Unlock()
-							return sizedCacheVal{}, fmt.Errorf("concurrent flight for key %d", key)
-						}
 						close(started)
 						<-release
 						stateMu.Lock()
