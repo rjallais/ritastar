@@ -6,3 +6,8 @@ package nats
 func isProcFS(string) bool {
 	return false
 }
+
+// resolveProcfsLiveDir reports no live procfs directory escape off Linux.
+func resolveProcfsLiveDir(string, string) (string, bool) {
+	return "", false
+}
