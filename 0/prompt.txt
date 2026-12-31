@@ -1,0 +1,17 @@
+Update on pull request #32 (https://github.com/rjallais/ritastar/pull/32), which T3 Code is watching for you:
+- 2 new comments:
+  - coderabbitai: "> [!IMPORTANT] > ## Review skipped > > Auto reviews are disabled on this repository. Please check the settings in the CodeRabbit UI or the `.coderabbit.yaml` file in this repository. To trigger a s..." https://github.com/rjallais/ritastar/pull/32#issuecomment-8235297484
+  - coderabbitai on internal/features/board/service.go: "** Minor** · **Stability & Availability** · **Low value** **Keep the identity probe within the operation budget.** If decoding times out after making progress and NATS stops answering, `context.Wit..." https://github.com/rjallais/ritastar/pull/32#discussion_r5106439825
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #32 (https://github.com/rjallais/ritastar/pull/32), which T3 Code is watching for you:
+- All 3 checks passed on 29c4025.
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Great, moving on to the next issue

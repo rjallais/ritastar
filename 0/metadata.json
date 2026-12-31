@@ -1,0 +1,51 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB5BS6C9Y3R5B0GBN5121PEB",
+  "session_id": "cf14680d-93fa-42d9-9c0b-d228cbe73d2f",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-31T06:14:48.276287305Z",
+  "branch": "fix/nats-procfs-unlinked-cwd-fd",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "pkg/nats/nats.go",
+    "pkg/nats/procfs_linux.go",
+    "pkg/nats/procfs_linux_test.go",
+    "pkg/nats/procfs_other.go"
+  ],
+  "agent": "Antigravity",
+  "model": "gemini-pro-orchestrator-neon",
+  "turn_id": "a23aaa6bdc16",
+  "checkpoint_transcript_start": 624,
+  "transcript_lines_at_start": 624,
+  "token_usage": {
+    "input_tokens": 254413,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5782256,
+    "output_tokens": 61002,
+    "api_call_count": 32
+  },
+  "session_token_usage": {
+    "input_tokens": 3509005,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 50192901,
+    "output_tokens": 296126,
+    "api_call_count": 256
+  },
+  "redaction": {
+    "replacements": 39,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 39,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 24
+  }
+}
