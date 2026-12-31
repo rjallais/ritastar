@@ -127,35 +127,34 @@ func walkProcMagicDir(
 	path, magicLink, procMount string,
 	parts []string,
 	syncChain func(string) error,
-	allowMissingSuffix bool,
 	linksFollowed *int,
 	maxSymlinks int,
-) (nextPrefix string, remaining []string, done bool, err error) {
+) (nextPrefix string, remaining []string, err error) {
 	*linksFollowed++
 	if *linksFollowed > maxSymlinks {
-		return "", nil, false, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+		return "", nil, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
 	}
 	fiLink, err := os.Stat(magicLink)
 	if err != nil {
-		return "", nil, false, fmt.Errorf("stat nats store path %q: %w", magicLink, err)
+		return "", nil, fmt.Errorf("stat nats store path %q: %w", magicLink, err)
 	}
 	if !fiLink.IsDir() {
 		if len(parts) > 0 {
-			return "", nil, false, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, magicLink)
+			return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, magicLink)
 		}
 		if target, rlErr := os.Readlink(magicLink); rlErr == nil && filepath.IsAbs(target) {
 			if fiTarget, tErr := os.Stat(target); tErr == nil && os.SameFile(fiLink, fiTarget) {
 				tRest := strings.TrimLeftFunc(target, isPathSeparator)
-				return string(filepath.Separator), strings.FieldsFunc(tRest, isPathSeparator), false, nil
+				return string(filepath.Separator), strings.FieldsFunc(tRest, isPathSeparator), nil
 			}
 		}
-		return magicLink, nil, true, nil
+		return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live path", path, magicLink)
 	}
 	if target, rlErr := os.Readlink(magicLink); rlErr == nil && filepath.IsAbs(target) {
 		if fiTarget, tErr := os.Stat(target); tErr == nil && fiTarget.IsDir() && os.SameFile(fiLink, fiTarget) {
 			tRest := strings.TrimLeftFunc(target, isPathSeparator)
 			tParts := strings.FieldsFunc(tRest, isPathSeparator)
-			return string(filepath.Separator), append(tParts, parts...), false, nil
+			return string(filepath.Separator), append(tParts, parts...), nil
 		}
 	}
 
@@ -171,18 +170,18 @@ func walkProcMagicDir(
 			nextCur := cur + string(filepath.Separator) + ".."
 			fiNext, serr := os.Stat(nextCur)
 			if serr != nil {
-				return "", nil, false, fmt.Errorf("resolve nats store dir %q: stat %q: %w", path, nextCur, serr)
+				return "", nil, fmt.Errorf("resolve nats store dir %q: stat %q: %w", path, nextCur, serr)
 			}
 			if !fiNext.IsDir() {
-				return "", nil, false, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
+				return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
 			}
 			if livePath, escaped := resolveProcfsLiveDir(nextCur, procMount); escaped {
 				if syncChain != nil {
 					if err := syncChain(livePath); err != nil {
-						return "", nil, false, err
+						return "", nil, err
 					}
 				}
-				return livePath, parts, false, nil
+				return livePath, parts, nil
 			}
 			cur = nextCur
 			continue
@@ -191,55 +190,45 @@ func walkProcMagicDir(
 		nextCur := cur + string(filepath.Separator) + rem
 		fiRem, lerr := os.Lstat(nextCur)
 		if lerr != nil {
-			if allowMissingSuffix && errors.Is(lerr, os.ErrNotExist) {
-				out := nextCur
-				for _, suffix := range parts {
-					if suffix == "" || suffix == "." {
-						continue
-					}
-					if suffix == ".." {
-						return "", nil, false, fmt.Errorf("resolve nats store dir %q: refusing '..' past missing component", path)
-					}
-					out += string(filepath.Separator) + suffix
-				}
-				return out, nil, true, nil
+			if errors.Is(lerr, os.ErrNotExist) {
+				return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live directory: %w", path, cur, lerr)
 			}
-			return "", nil, false, fmt.Errorf("lstat nats store path %q: %w", nextCur, lerr)
+			return "", nil, fmt.Errorf("lstat nats store path %q: %w", nextCur, lerr)
 		}
 		if fiRem.Mode()&os.ModeSymlink != 0 {
 			if syncChain != nil && !containsDotDotSegment(cur) {
 				if err := syncChain(cur); err != nil {
-					return "", nil, false, err
+					return "", nil, err
 				}
 			}
 			*linksFollowed++
 			if *linksFollowed > maxSymlinks {
-				return "", nil, false, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+				return "", nil, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
 			}
 			target, err := os.Readlink(nextCur)
 			if err != nil {
-				return "", nil, false, fmt.Errorf("readlink nats store path %q: %w", nextCur, err)
+				return "", nil, fmt.Errorf("readlink nats store path %q: %w", nextCur, err)
 			}
 			tVol := filepath.VolumeName(target)
 			tRest := target[len(tVol):]
 			if filepath.IsAbs(target) || (len(tRest) > 0 && isPathSeparator(rune(tRest[0]))) {
 				tRest = strings.TrimLeftFunc(tRest, isPathSeparator)
-				return string(filepath.Separator), append(strings.FieldsFunc(tRest, isPathSeparator), parts...), false, nil
+				return string(filepath.Separator), append(strings.FieldsFunc(tRest, isPathSeparator), parts...), nil
 			}
 			parts = append(strings.FieldsFunc(tRest, isPathSeparator), parts...)
 			continue
 		}
 		if len(parts) > 0 && !fiRem.IsDir() {
-			return "", nil, false, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
+			return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
 		}
 		if fiRem.IsDir() {
 			if livePath, escaped := resolveProcfsLiveDir(nextCur, procMount); escaped {
-				return livePath, parts, false, nil
+				return livePath, parts, nil
 			}
 		}
 		cur = nextCur
 	}
-	return cur, nil, true, nil
+	return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live directory", path, cur)
 }
 
 func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuffix bool) (string, error) {
@@ -411,12 +400,9 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 							continue
 						}
 						if procMount, ok := procMagicCwdOrFD(remDir, rem); ok {
-							nextPrefix, remaining, done, err := walkProcMagicDir(path, nextRem, procMount, pending, syncChain, allowMissingSuffix, &linksFollowed, maxSymlinks)
+							nextPrefix, remaining, err := walkProcMagicDir(path, nextRem, procMount, pending, syncChain, &linksFollowed, maxSymlinks)
 							if err != nil {
 								return "", err
-							}
-							if done {
-								return nextPrefix, nil
 							}
 							prefix = nextPrefix
 							pending = remaining
@@ -452,12 +438,9 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 						return "", err
 					}
 				}
-				nextPrefix, remaining, done, err := walkProcMagicDir(path, next, procMount, parts, syncChain, allowMissingSuffix, &linksFollowed, maxSymlinks)
+				nextPrefix, remaining, err := walkProcMagicDir(path, next, procMount, parts, syncChain, &linksFollowed, maxSymlinks)
 				if err != nil {
 					return "", err
-				}
-				if done {
-					return nextPrefix, nil
 				}
 				prefix = nextPrefix
 				parts = remaining

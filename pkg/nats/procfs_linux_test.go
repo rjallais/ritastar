@@ -90,6 +90,14 @@ func TestWalkSymlinkPathUnlinkedProcSelfCwd(t *testing.T) {
 		if _, err := walkSymlinkPath("/proc/self/cwd/../missing/../other", nil, true); err == nil {
 			t.Fatal("expected error for '..' past missing component under unlinked cwd")
 		}
+		for _, unescaped := range []string{
+			"/proc/self/cwd",
+			"/proc/self/cwd/missing",
+		} {
+			if _, err := walkSymlinkPath(unescaped, nil, true); err == nil || !strings.Contains(err.Error(), "does not resolve to a live directory") {
+				t.Fatalf("walkSymlinkPath(%q) err = %v, want does not resolve to a live directory", unescaped, err)
+			}
+		}
 	})
 
 	t.Run("nested_unlinked_chain", func(t *testing.T) {
@@ -128,6 +136,14 @@ func TestWalkSymlinkPathUnlinkedProcSelfCwd(t *testing.T) {
 		}
 		if !slices.Contains(synced, parent) {
 			t.Fatalf("expected parent %q in synced dirs, got %v", parent, synced)
+		}
+		for _, unescaped := range []string{
+			"/proc/self/cwd/..",
+			"/proc/self/cwd/../missing",
+		} {
+			if _, err := walkSymlinkPath(unescaped, nil, true); err == nil || !strings.Contains(err.Error(), "does not resolve to a live directory") {
+				t.Fatalf("walkSymlinkPath(%q) err = %v, want does not resolve to a live directory", unescaped, err)
+			}
 		}
 	})
 
@@ -314,6 +330,14 @@ func TestWalkSymlinkPathUnlinkedProcSelfFD(t *testing.T) {
 		if _, err := walkSymlinkPath(fmt.Sprintf("/proc/self/fd/%d/../missing/../other", fd), nil, true); err == nil {
 			t.Fatal("expected error for '..' past missing component under unlinked fd")
 		}
+		for _, unescaped := range []string{
+			fmt.Sprintf("/proc/self/fd/%d", fd),
+			fmt.Sprintf("/proc/self/fd/%d/missing", fd),
+		} {
+			if _, err := walkSymlinkPath(unescaped, nil, true); err == nil || !strings.Contains(err.Error(), "does not resolve to a live directory") {
+				t.Fatalf("walkSymlinkPath(%q) err = %v, want does not resolve to a live directory", unescaped, err)
+			}
+		}
 	})
 
 	t.Run("nested_unlinked_chain", func(t *testing.T) {
@@ -345,6 +369,14 @@ func TestWalkSymlinkPathUnlinkedProcSelfFD(t *testing.T) {
 		}
 		if got != store {
 			t.Fatalf("nested unlinked fd = %q, want %q", got, store)
+		}
+		for _, unescaped := range []string{
+			fmt.Sprintf("/proc/self/fd/%d/..", fd),
+			fmt.Sprintf("/proc/self/fd/%d/../missing", fd),
+		} {
+			if _, err := walkSymlinkPath(unescaped, nil, true); err == nil || !strings.Contains(err.Error(), "does not resolve to a live directory") {
+				t.Fatalf("walkSymlinkPath(%q) err = %v, want does not resolve to a live directory", unescaped, err)
+			}
 		}
 	})
 
@@ -419,6 +451,15 @@ func TestWalkSymlinkPathUnlinkedProcSelfFD(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), "is not a directory") {
 				t.Fatalf("%s file fd walkSymlinkPath(%q) err = %v, want not a directory", tc.name, p, err)
 			}
+		}
+
+		unlinkedFilePath := fmt.Sprintf("/proc/self/fd/%d", unlinkedFile.Fd())
+		if _, err := walkSymlinkPath(unlinkedFilePath, nil, true); err == nil || !strings.Contains(err.Error(), "does not resolve to a live path") {
+			t.Fatalf("unlinked file fd walkSymlinkPath(%q) err = %v, want does not resolve to a live path", unlinkedFilePath, err)
+		}
+		liveFileMagicPath := fmt.Sprintf("/proc/self/fd/%d", liveFile.Fd())
+		if got, err := walkSymlinkPath(liveFileMagicPath, nil, true); err != nil || got != livePath {
+			t.Fatalf("live file fd walkSymlinkPath(%q) = (%q, %v), want (%q, nil)", liveFileMagicPath, got, err, livePath)
 		}
 	})
 
