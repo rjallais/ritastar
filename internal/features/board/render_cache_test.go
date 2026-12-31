@@ -486,14 +486,6 @@ func TestFlightCacheModelSequences(t *testing.T) {
 				surv := <-survivorCh
 				cancelLeader()
 				cancelFollower()
-				if cancelLeaderSide && !errors.Is(lead.err, context.Canceled) {
-					cancelWave()
-					t.Fatalf("seed=%d wave=%d canceled leader err = %v, want context.Canceled", seed, wave, lead.err)
-				}
-				if !cancelLeaderSide && !errors.Is(foll.err, context.Canceled) {
-					cancelWave()
-					t.Fatalf("seed=%d wave=%d canceled follower err = %v, want context.Canceled", seed, wave, foll.err)
-				}
 				stateMu.Lock()
 				dups := dupFlights
 				stateMu.Unlock()
@@ -501,9 +493,31 @@ func TestFlightCacheModelSequences(t *testing.T) {
 					cancelWave()
 					t.Fatalf("seed=%d wave=%d detected %d duplicate concurrent flight(s)", seed, wave, dups)
 				}
-				if surv.err != nil || surv.val.key != key {
+				if surv.err != nil || !surv.hit || surv.val.key != key || string(surv.val.payload) != "shared" {
 					cancelWave()
-					t.Fatalf("seed=%d wave=%d survivor = (%+v, hit=%t, err=%v)", seed, wave, surv.val, surv.hit, surv.err)
+					t.Fatalf("seed=%d wave=%d survivor = (%+v, hit=%t, err=%v), want key=%d payload=shared hit=true err=nil",
+						seed, wave, surv.val, surv.hit, surv.err, key)
+				}
+				if cancelLeaderSide {
+					if !errors.Is(lead.err, context.Canceled) {
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d canceled leader err = %v, want context.Canceled", seed, wave, lead.err)
+					}
+					if foll.err != nil || !foll.hit || foll.val.key != key || foll.val.attempt != surv.val.attempt || string(foll.val.payload) != "shared" {
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d non-canceled follower = (%+v, hit=%t, err=%v), want key=%d attempt=%d payload=shared hit=true err=nil",
+							seed, wave, foll.val, foll.hit, foll.err, key, surv.val.attempt)
+					}
+				} else {
+					if !errors.Is(foll.err, context.Canceled) {
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d canceled follower err = %v, want context.Canceled", seed, wave, foll.err)
+					}
+					if lead.err != nil || lead.hit || lead.val.key != key || lead.val.attempt != surv.val.attempt || string(lead.val.payload) != "shared" {
+						cancelWave()
+						t.Fatalf("seed=%d wave=%d non-canceled leader = (%+v, hit=%t, err=%v), want key=%d attempt=%d payload=shared hit=false err=nil",
+							seed, wave, lead.val, lead.hit, lead.err, key, surv.val.attempt)
+					}
 				}
 				delete(lastNonCacheable, key)
 				cancelWave()
