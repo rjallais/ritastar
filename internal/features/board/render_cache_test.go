@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -352,6 +353,7 @@ func TestFlightCacheModelSequences(t *testing.T) {
 		var stateMu sync.Mutex
 		active := make([]int, numKeys)
 		attempts := make([]int, numKeys)
+		var dupFlights int
 		lastNonCacheable := make(map[int]bool)
 
 		for wave := range 25 {
@@ -402,6 +404,7 @@ func TestFlightCacheModelSequences(t *testing.T) {
 						att := attempts[key]
 						stateMu.Unlock()
 						if cur > 1 {
+							dupFlights++
 							unblock()
 							stateMu.Lock()
 							active[key]--
@@ -491,6 +494,13 @@ func TestFlightCacheModelSequences(t *testing.T) {
 					cancelWave()
 					t.Fatalf("seed=%d wave=%d canceled follower err = %v, want context.Canceled", seed, wave, foll.err)
 				}
+				stateMu.Lock()
+				dups := dupFlights
+				stateMu.Unlock()
+				if dups > 0 {
+					cancelWave()
+					t.Fatalf("seed=%d wave=%d detected %d duplicate concurrent flight(s)", seed, wave, dups)
+				}
 				if surv.err != nil || surv.val.key != key {
 					cancelWave()
 					t.Fatalf("seed=%d wave=%d survivor = (%+v, hit=%t, err=%v)", seed, wave, surv.val, surv.hit, surv.err)
@@ -523,9 +533,20 @@ func TestFlightCacheModelSequences(t *testing.T) {
 					preCanceledIdx = rng.IntN(callers)
 				}
 
+				wasCached := make(map[int]bool, numKeys)
+				cache.mu.Lock()
+				for k := range cache.m {
+					wasCached[k] = true
+				}
+				cache.mu.Unlock()
+				stateMu.Lock()
+				attemptsBefore := append([]int(nil), attempts...)
+				stateMu.Unlock()
+
 				var wg sync.WaitGroup
 				errs := make([]error, callers)
 				vals := make([]sizedCacheVal, callers)
+				hits := make([]bool, callers)
 				preCanceled := make([]bool, callers)
 				for i := range callers {
 					wg.Add(1)
@@ -539,10 +560,13 @@ func TestFlightCacheModelSequences(t *testing.T) {
 							cfn()
 							preCanceled[idx] = true
 						}
-						v, _, err := cache.getWithHit(cctx, k, func(context.Context) (sizedCacheVal, error) {
+						v, hit, err := cache.getWithHit(cctx, k, func(context.Context) (sizedCacheVal, error) {
 							stateMu.Lock()
 							active[k]++
 							cur := active[k]
+							if cur > 1 {
+								dupFlights++
+							}
 							attempts[k]++
 							att := attempts[k]
 							stateMu.Unlock()
@@ -566,35 +590,60 @@ func TestFlightCacheModelSequences(t *testing.T) {
 							}
 						})
 						vals[idx] = v
+						hits[idx] = hit
 						errs[idx] = err
 					}(i)
 				}
 				wg.Wait()
 				cancelWave()
 
+				stateMu.Lock()
+				dups := dupFlights
+				attemptsAfter := append([]int(nil), attempts...)
+				stateMu.Unlock()
+				if dups > 0 {
+					t.Fatalf("seed=%d wave=%d detected %d duplicate concurrent flight(s)", seed, wave, dups)
+				}
+
 				for i := range callers {
+					k := waveKeys[i]
 					if preCanceled[i] {
 						if !errors.Is(errs[i], context.Canceled) {
 							t.Fatalf("seed=%d wave=%d pre-canceled caller %d err = %v, want context.Canceled", seed, wave, i, errs[i])
 						}
 						continue
 					}
-					if errs[i] == nil && vals[i].key != waveKeys[i] {
-						t.Fatalf("seed=%d wave=%d caller %d got key %d, want %d", seed, wave, i, vals[i].key, waveKeys[i])
+					switch waveModes[k] {
+					case 0, 1:
+						if errs[i] != nil || vals[i].key != k {
+							t.Fatalf("seed=%d wave=%d caller %d mode=%d = (%+v, err=%v), want key=%d err=nil",
+								seed, wave, i, waveModes[k], vals[i], errs[i], k)
+						}
+					case 2:
+						if errs[i] == nil {
+							if !wasCached[k] || !hits[i] || vals[i].key != k {
+								t.Fatalf("seed=%d wave=%d error-mode caller %d unexpectedly succeeded: (%+v, hit=%t, wasCached=%t)",
+									seed, wave, i, vals[i], hits[i], wasCached[k])
+							}
+						} else if !errors.Is(errs[i], errSentinel) {
+							t.Fatalf("seed=%d wave=%d error-mode caller %d err = %v, want %v", seed, wave, i, errs[i], errSentinel)
+						}
+					case 3:
+						if errs[i] == nil {
+							if !wasCached[k] || !hits[i] || vals[i].key != k {
+								t.Fatalf("seed=%d wave=%d panic-mode caller %d unexpectedly succeeded: (%+v, hit=%t, wasCached=%t)",
+									seed, wave, i, vals[i], hits[i], wasCached[k])
+							}
+						} else if !strings.Contains(errs[i].Error(), "render cache panic: boom") {
+							t.Fatalf("seed=%d wave=%d panic-mode caller %d err = %v, want render cache panic: boom", seed, wave, i, errs[i])
+						}
 					}
 				}
 				for k, km := range waveModes {
 					if km == 0 {
 						delete(lastNonCacheable, k)
-					} else {
-						// Only newly executed non-cacheable fills must remain absent;
-						// if k was already cached before the wave, it was served as a hit.
-						cache.mu.Lock()
-						_, stillCached := cache.m[k]
-						cache.mu.Unlock()
-						if !stillCached {
-							lastNonCacheable[k] = true
-						}
+					} else if attemptsAfter[k] > attemptsBefore[k] {
+						lastNonCacheable[k] = true
 					}
 				}
 			}
