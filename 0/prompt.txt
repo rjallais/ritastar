@@ -1,0 +1,36 @@
+Run local reviews and wait for the next hourly PR review windows
+
+---
+
+Update on pull request #34 (https://github.com/rjallais/ritastar/pull/34), which T3 Code is watching for you:
+- All 3 checks passed on 2a28d1d.
+- 2 new comments:
+  - coderabbitai: "Automatic reviews are disabled for this repository. - [ ] Trigger review [Configure automatic reviews](https://docs.coderabbit.ai/pr-reviews/when-reviews-run#configure) This change adds tests and d..." https://github.com/rjallais/ritastar/pull/34#issuecomment-8262568491
+  - coderabbitai on internal/features/board/render_cache_test.go: "** Minor** · **Functional Correctness** · **Quick win** **Validate the non-canceled caller’s result.** When `cancelLeaderSide` is false, the test receives `lead` but never checks it. When it is tru..." https://github.com/rjallais/ritastar/pull/34#discussion_r5111936634
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+[T3 Code: scheduled task "scheduled-task:24c63a71-ca76-44cd-a19a-813feea90adb" sent this prompt, not the user typing in this chat.]
+
+The next hourly CodeRabbit PR review window is now open for PR #34 (https://github.com/rjallais/ritastar/pull/34). Check PR #34 is still open on 2a28d1d, post '@coderabbitai full review' via pull_request_respond, call watch_pull_request on PR #34, and wait for the review to complete.
+
+---
+
+Update on pull request #34 (https://github.com/rjallais/ritastar/pull/34), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/34#issuecomment-8262568491
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #34 (https://github.com/rjallais/ritastar/pull/34), which T3 Code is watching for you:
+- 4 new comments:
+  - coderabbitai: "This change adds tests and documentation without altering production behavior and is mergeable with follow-up, but the new tests can miss an incorrect cache-hit flag on concurrent fills and a broad..." https://github.com/rjallais/ritastar/pull/34#issuecomment-8262568491
+  - coderabbitai: "#### Actionable comments posted: [2](<https://app.coderabbit.ai/change-stack/rjallais/ritastar/pull/34/commits/2a28d1d7190b4083df2cf6abdf9600e253e8e0dd/runs/8aef4e99-893e-40ee-9d13-bccf5511a5f1/fil..." https://github.com/rjallais/ritastar/pull/34#pullrequestreview-6578286016
+  - coderabbitai on internal/features/board/broadcaster_test.go: "** Minor** · **Functional Correctness** · **Quick win** **Validate each epoch before advancing its generation floor.** If a listener records `(seq=10, gen=1)` followed by `(seq=8, gen=2)`, the sequ..." https://github.com/rjallais/ritastar/pull/34#discussion_r5112357811
+  - coderabbitai on internal/features/board/render_cache_test.go: "** Minor** · **Functional Correctness** · **Quick win** **Check the mixed-wave hit flags.** For normal and oversized values, this assertion ignores `hits[i]`. An oversized initiating fill can incor..." https://github.com/rjallais/ritastar/pull/34#discussion_r5112357816
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.

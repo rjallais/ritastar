@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB6VARWP6TNP2NFRC014TTP5",
+  "strategy": "manual-commit",
+  "branch": "test/phase3-stateful-model-tests",
+  "checkpoints_count": 4,
+  "files_touched": [
+    "internal/features/board/broadcaster_test.go",
+    "internal/features/board/render_cache_test.go"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 94258,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 9531148,
+    "output_tokens": 13296,
+    "api_call_count": 23
+  },
+  "redaction": {
+    "replacements": 57,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 57,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
