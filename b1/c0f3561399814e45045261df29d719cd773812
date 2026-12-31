@@ -1,0 +1,20 @@
+pkg/nats/nats.go
+  h_5f9163df4afaee 70-244,413-424,449-465
+pkg/nats/procfs_linux.go
+  h_5f9163df4afaee 5-11,26-83
+pkg/nats/procfs_linux_test.go
+  h_5f9163df4afaee 1-518
+pkg/nats/procfs_other.go
+  h_5f9163df4afaee 9-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b1c0f3561399814e45045261df29d719cd773812",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
