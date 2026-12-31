@@ -1,0 +1,54 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB71ZBA2E47D73NPSGHJFQPW",
+  "session_id": "cf14680d-93fa-42d9-9c0b-d228cbe73d2f",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-31T22:01:53.919837301Z",
+  "branch": "feat/board-create-retry-source-epoch",
+  "checkpoints_count": 2,
+  "files_touched": [
+    "internal/features/board/handlers.go",
+    "internal/features/board/handlers_test.go",
+    "internal/features/board/pages/index.templ",
+    "internal/features/board/pages/index_templ.go",
+    "internal/features/board/render_cache.go",
+    "internal/features/board/service.go",
+    "internal/features/board/service_test.go"
+  ],
+  "agent": "Antigravity",
+  "model": "gemini-pro-orchestrator-neon",
+  "turn_id": "62f6e7a2f562",
+  "checkpoint_transcript_start": 1045,
+  "transcript_lines_at_start": 1045,
+  "token_usage": {
+    "input_tokens": 1093229,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 11185901,
+    "output_tokens": 99103,
+    "api_call_count": 56
+  },
+  "session_token_usage": {
+    "input_tokens": 6165727,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 108519576,
+    "output_tokens": 493624,
+    "api_call_count": 450
+  },
+  "redaction": {
+    "replacements": 61,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 61,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 45
+  }
+}
