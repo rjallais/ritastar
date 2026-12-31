@@ -1,0 +1,14 @@
+internal/features/board/render_cache_test.go
+  h_5f9163df4afaee 496,498-520
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2a28d1d7190b4083df2cf6abdf9600e253e8e0dd",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
