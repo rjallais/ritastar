@@ -67,6 +67,170 @@ func syncIntermediateSymlinkParents(path string, syncChain func(string) error) (
 	return walkSymlinkPath(path, syncChain, false)
 }
 
+func isASCIIAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isProcPIDDir(dir string) (string, bool) {
+	if !isASCIIAllDigits(filepath.Base(dir)) || !isProcFS(dir) {
+		return "", false
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir || !isProcFS(parent) {
+		return "", false
+	}
+	if grand := filepath.Dir(parent); grand == parent || !isProcFS(grand) {
+		return parent, true
+	}
+	if filepath.Base(parent) == "task" {
+		pidDir := filepath.Dir(parent)
+		if isASCIIAllDigits(filepath.Base(pidDir)) {
+			procMount := filepath.Dir(pidDir)
+			if procMount != pidDir && isProcFS(procMount) {
+				if above := filepath.Dir(procMount); above == procMount || !isProcFS(above) {
+					return procMount, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+func procMagicCwdOrFD(dir, part string) (string, bool) {
+	if part == "cwd" {
+		return isProcPIDDir(dir)
+	}
+	if isASCIIAllDigits(part) && filepath.Base(dir) == "fd" && isProcFS(dir) {
+		return isProcPIDDir(filepath.Dir(dir))
+	}
+	return "", false
+}
+
+func containsDotDotSegment(p string) bool {
+	for _, seg := range strings.FieldsFunc(p, isPathSeparator) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func walkProcMagicDir(
+	path, magicLink, procMount string,
+	parts []string,
+	syncChain func(string) error,
+	linksFollowed *int,
+	maxSymlinks int,
+) (nextPrefix string, remaining []string, err error) {
+	*linksFollowed++
+	if *linksFollowed > maxSymlinks {
+		return "", nil, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+	}
+	fiLink, err := os.Stat(magicLink)
+	if err != nil {
+		return "", nil, fmt.Errorf("stat nats store path %q: %w", magicLink, err)
+	}
+	if !fiLink.IsDir() {
+		if len(parts) > 0 {
+			return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, magicLink)
+		}
+		if target, rlErr := os.Readlink(magicLink); rlErr == nil && filepath.IsAbs(target) {
+			if fiTarget, tErr := os.Stat(target); tErr == nil && os.SameFile(fiLink, fiTarget) {
+				tRest := strings.TrimLeftFunc(target, isPathSeparator)
+				return string(filepath.Separator), strings.FieldsFunc(tRest, isPathSeparator), nil
+			}
+		}
+		return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live path", path, magicLink)
+	}
+	if target, rlErr := os.Readlink(magicLink); rlErr == nil && filepath.IsAbs(target) {
+		if fiTarget, tErr := os.Stat(target); tErr == nil && fiTarget.IsDir() && os.SameFile(fiLink, fiTarget) {
+			tRest := strings.TrimLeftFunc(target, isPathSeparator)
+			tParts := strings.FieldsFunc(tRest, isPathSeparator)
+			return string(filepath.Separator), append(tParts, parts...), nil
+		}
+	}
+
+	cur := magicLink
+	for len(parts) > 0 {
+		rem := parts[0]
+		parts = parts[1:]
+		if rem == "" || rem == "." {
+			continue
+		}
+		if rem == ".." {
+			// Keep raw ".." so the kernel walks the unlinked directory's parent.
+			nextCur := cur + string(filepath.Separator) + ".."
+			fiNext, serr := os.Stat(nextCur)
+			if serr != nil {
+				return "", nil, fmt.Errorf("resolve nats store dir %q: stat %q: %w", path, nextCur, serr)
+			}
+			if !fiNext.IsDir() {
+				return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
+			}
+			if livePath, escaped := resolveProcfsLiveDir(nextCur, procMount); escaped {
+				if syncChain != nil {
+					if err := syncChain(livePath); err != nil {
+						return "", nil, err
+					}
+				}
+				return livePath, parts, nil
+			}
+			cur = nextCur
+			continue
+		}
+
+		nextCur := cur + string(filepath.Separator) + rem
+		fiRem, lerr := os.Lstat(nextCur)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live directory: %w", path, cur, lerr)
+			}
+			return "", nil, fmt.Errorf("lstat nats store path %q: %w", nextCur, lerr)
+		}
+		if fiRem.Mode()&os.ModeSymlink != 0 {
+			if syncChain != nil && !containsDotDotSegment(cur) {
+				if err := syncChain(cur); err != nil {
+					return "", nil, err
+				}
+			}
+			*linksFollowed++
+			if *linksFollowed > maxSymlinks {
+				return "", nil, fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
+			}
+			target, err := os.Readlink(nextCur)
+			if err != nil {
+				return "", nil, fmt.Errorf("readlink nats store path %q: %w", nextCur, err)
+			}
+			tVol := filepath.VolumeName(target)
+			tRest := target[len(tVol):]
+			if filepath.IsAbs(target) || (len(tRest) > 0 && isPathSeparator(rune(tRest[0]))) {
+				tRest = strings.TrimLeftFunc(tRest, isPathSeparator)
+				return string(filepath.Separator), append(strings.FieldsFunc(tRest, isPathSeparator), parts...), nil
+			}
+			parts = append(strings.FieldsFunc(tRest, isPathSeparator), parts...)
+			continue
+		}
+		if len(parts) > 0 && !fiRem.IsDir() {
+			return "", nil, fmt.Errorf("resolve nats store dir %q: %q is not a directory", path, nextCur)
+		}
+		if fiRem.IsDir() {
+			if livePath, escaped := resolveProcfsLiveDir(nextCur, procMount); escaped {
+				return livePath, parts, nil
+			}
+		}
+		cur = nextCur
+	}
+	return "", nil, fmt.Errorf("resolve nats store dir %q: %q does not resolve to a live directory", path, cur)
+}
+
 func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuffix bool) (string, error) {
 	const maxSymlinks = 255
 	vol := filepath.VolumeName(path)
@@ -235,6 +399,15 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 							prefix = nextRem
 							continue
 						}
+						if procMount, ok := procMagicCwdOrFD(remDir, rem); ok {
+							nextPrefix, remaining, err := walkProcMagicDir(path, nextRem, procMount, pending, syncChain, &linksFollowed, maxSymlinks)
+							if err != nil {
+								return "", err
+							}
+							prefix = nextPrefix
+							pending = remaining
+							continue
+						}
 						linksFollowed++
 						if linksFollowed > maxSymlinks {
 							return "", fmt.Errorf("resolve nats store dir %q: too many symbolic links", path)
@@ -258,6 +431,20 @@ func walkSymlinkPath(path string, syncChain func(string) error, allowMissingSuff
 					prefix = nextRem
 				}
 				return prefix, nil
+			}
+			if procMount, ok := procMagicCwdOrFD(dir, part); ok {
+				if syncChain != nil {
+					if err := syncChain(dir); err != nil {
+						return "", err
+					}
+				}
+				nextPrefix, remaining, err := walkProcMagicDir(path, next, procMount, parts, syncChain, &linksFollowed, maxSymlinks)
+				if err != nil {
+					return "", err
+				}
+				prefix = nextPrefix
+				parts = remaining
+				continue
 			}
 			linksFollowed++
 			if linksFollowed > maxSymlinks {
