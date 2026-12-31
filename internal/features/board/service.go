@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +181,11 @@ type Service struct {
 	rebindLifecycleGen     atomic.Uint64
 	replayRetryCleanupHook atomic.Pointer[func()]
 	replayRetryAfter       atomic.Pointer[func(time.Duration) (<-chan time.Time, func())]
+	decodeVerifyMu         sync.Mutex
+	decodeVerifiedStream   int64
+	decodeVerifiedSeq      uint64
+	decodeCheckHook        atomic.Pointer[func(context.Context, uint64) error]
+	replayRetryOpTimeout   time.Duration
 	// projMu guards projection-callback admission (projClosing) and the
 	// retained Close join channel (projJoin): Close joins projWG
 	// independently of reactor Unbind, whose drain signal can complete
@@ -2536,6 +2542,9 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			continue
 		}
 		if exists {
+			if remaining > gen {
+				return
+			}
 			hadMarker = true
 		}
 		if exists && remaining < gen {
@@ -2554,7 +2563,8 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 			}
 		}
 		expectedNS := s.streamIdentityNS.Load()
-		opCtx, opCancel := context.WithTimeout(ctx, 5*time.Second)
+		opTimeout := s.replayOpTimeout()
+		opCtx, opCancel := context.WithTimeout(ctx, opTimeout)
 		err := s.clearReplayIncompleteGen(opCtx, gen)
 		opCancel()
 		if err != nil {
@@ -2589,7 +2599,7 @@ func (s *Service) retryFinishLateReplayCatchup(ctx context.Context, target, gen 
 		// after the committed delete; for a destructive rebuild (hadMarker)
 		// conditionally restore this generation's marker if invalid (retrying
 		// on transient SQLite errors while this generation still owns it).
-		verifyCtx, verifyCancel = context.WithTimeout(ctx, 5*time.Second)
+		verifyCtx, verifyCancel = context.WithTimeout(ctx, opTimeout)
 		var verifyErr error
 		streamMismatch := false
 		if hadMarker {
@@ -2820,6 +2830,46 @@ func (s *Service) unappliedEventsCovered(ctx context.Context) (bool, error) {
 	return s.unappliedEventsCoveredAt(ctx, checkpoint)
 }
 
+func unappliedRangeCoveredByState(state jetstream.StreamState, checkpoint uint64) (covered, decided bool) {
+	if state.LastSeq <= checkpoint {
+		return true, true
+	}
+	if state.Msgs == 0 || state.FirstSeq > checkpoint+1 {
+		return false, true
+	}
+	span := state.LastSeq - state.FirstSeq + 1
+	if state.Msgs >= span {
+		return true, true
+	}
+	if state.Lost != nil {
+		for _, seq := range state.Lost.Msgs {
+			if seq > checkpoint && seq <= state.LastSeq {
+				return false, true
+			}
+		}
+	}
+	expectedMissing := span - state.Msgs
+	if len(state.Deleted) > 0 {
+		for _, seq := range state.Deleted {
+			if seq > checkpoint && seq <= state.LastSeq {
+				return false, true
+			}
+		}
+		deleted := slices.Clone(state.Deleted)
+		slices.Sort(deleted)
+		var accountedBefore uint64
+		for _, seq := range slices.Compact(deleted) {
+			if seq >= state.FirstSeq && seq <= checkpoint {
+				accountedBefore++
+			}
+		}
+		if accountedBefore == expectedMissing {
+			return true, true
+		}
+	}
+	return false, false
+}
+
 func (s *Service) unappliedEventsCoveredAt(ctx context.Context, checkpoint uint64) (bool, error) {
 	if s.streamJS == nil {
 		return false, errStreamIdentityUnconfigured
@@ -2832,16 +2882,30 @@ func (s *Service) unappliedEventsCoveredAt(ctx context.Context, checkpoint uint6
 	if err != nil {
 		return false, fmt.Errorf("inspect stream %q: %w", s.streamName, err)
 	}
-	if info.State.LastSeq <= checkpoint {
-		return true, nil
+	if covered, decided := unappliedRangeCoveredByState(info.State, checkpoint); decided {
+		return covered, nil
 	}
-	if info.State.Msgs == 0 || info.State.FirstSeq > checkpoint+1 {
-		return false, nil
+	scanLast := info.State.LastSeq
+	detailed, detailErr := stream.Info(ctx, jetstream.WithDeletedDetails(true))
+	if detailErr == nil {
+		if covered, decided := unappliedRangeCoveredByState(detailed.State, checkpoint); decided {
+			return covered, nil
+		}
+		scanLast = detailed.State.LastSeq
+	} else if ctx.Err() != nil {
+		return false, fmt.Errorf("inspect stream %q deleted details: %w", s.streamName, detailErr)
 	}
-	if info.State.Msgs == info.State.LastSeq-info.State.FirstSeq+1 {
-		return true, nil
+	// Check tail first so a deletion at LastSeq fails in a single RPC.
+	if _, err := stream.GetMsg(ctx, scanLast); err != nil {
+		if errors.Is(err, jetstream.ErrMsgNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("inspect stream %q seq %d: %w", s.streamName, scanLast, err)
 	}
-	for seq := checkpoint + 1; seq <= info.State.LastSeq; seq++ {
+	for seq := checkpoint + 1; seq < scanLast; seq++ {
+		if err := ctx.Err(); err != nil {
+			return false, fmt.Errorf("inspect stream %q seq %d: %w", s.streamName, seq, err)
+		}
 		if _, err := stream.GetMsg(ctx, seq); err != nil {
 			if errors.Is(err, jetstream.ErrMsgNotFound) {
 				return false, nil
@@ -3042,9 +3106,66 @@ func (s *Service) verifyStartupHistory(ctx context.Context, forceReplay bool) er
 
 var errStreamUndecodable = errors.New("stream event undecodable")
 
-type decodeCheckEvolver struct{}
+type decodeCheckEvolver struct {
+	lastSeq uint64
+	hook    func(context.Context, uint64) error
+}
 
-func (decodeCheckEvolver) Evolve(context.Context, *rita.Event) error { return nil }
+func (e *decodeCheckEvolver) Evolve(ctx context.Context, ev *rita.Event) error {
+	seq := ev.Sequence()
+	if e.hook != nil {
+		if err := e.hook(ctx, seq); err != nil {
+			return err
+		}
+	}
+	if seq > e.lastSeq {
+		e.lastSeq = seq
+	}
+	return nil
+}
+
+func (s *Service) replayOpTimeout() time.Duration {
+	if s.replayRetryOpTimeout > 0 {
+		return s.replayRetryOpTimeout
+	}
+	return max(5*time.Second, cmp.Or(s.replayWaitTimeout, defaultReplayWaitTimeout))
+}
+
+func (s *Service) decodeVerifiedSeqFor(streamNS int64) uint64 {
+	s.decodeVerifyMu.Lock()
+	defer s.decodeVerifyMu.Unlock()
+	if streamNS != 0 && s.decodeVerifiedStream == streamNS {
+		return s.decodeVerifiedSeq
+	}
+	return 0
+}
+
+func (s *Service) recordDecodeVerified(streamNS int64, seq uint64) {
+	if streamNS == 0 || seq == 0 {
+		return
+	}
+	s.decodeVerifyMu.Lock()
+	defer s.decodeVerifyMu.Unlock()
+	if streamNS < s.decodeVerifiedStream {
+		return
+	}
+	if streamNS > s.decodeVerifiedStream {
+		s.decodeVerifiedStream = streamNS
+		s.decodeVerifiedSeq = seq
+		return
+	}
+	if seq > s.decodeVerifiedSeq {
+		s.decodeVerifiedSeq = seq
+	}
+}
+
+func (s *Service) clearDecodeVerified(streamNS int64) {
+	s.decodeVerifyMu.Lock()
+	defer s.decodeVerifyMu.Unlock()
+	if streamNS == 0 || s.decodeVerifiedStream == streamNS {
+		s.decodeVerifiedSeq = 0
+	}
+}
 
 func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if s.streamJS == nil {
@@ -3058,16 +3179,19 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("inspect stream %q: %w", s.streamName, err)
 	}
+	streamNS := info.Created.UnixNano()
 	if info.Config.Retention != jetstream.LimitsPolicy ||
 		info.Config.MaxAge > 0 ||
 		(info.Config.MaxMsgs > 0 && info.Config.Discard != jetstream.DiscardNew) ||
 		(info.Config.MaxBytes > 0 && info.Config.Discard != jetstream.DiscardNew) ||
 		info.Config.MaxMsgsPerSubject > 0 {
+		s.clearDecodeVerified(streamNS)
 		return fmt.Errorf("cannot replay %q: %w (retention=%s, max_age=%s, max_msgs=%d, max_bytes=%d, max_msgs_per_subject=%d, discard=%s)",
 			s.streamName, errStreamHistoryIncomplete,
 			info.Config.Retention, info.Config.MaxAge, info.Config.MaxMsgs, info.Config.MaxBytes, info.Config.MaxMsgsPerSubject, info.Config.Discard)
 	}
 	if !(info.State.Msgs == 0 && info.State.LastSeq == 0) && (info.State.FirstSeq != 1 || info.State.Msgs != info.State.LastSeq) {
+		s.clearDecodeVerified(streamNS)
 		return fmt.Errorf("cannot replay %q: %w (first_seq=%d, last_seq=%d, msgs=%d)", s.streamName, errStreamHistoryIncomplete, info.State.FirstSeq, info.State.LastSeq, info.State.Msgs)
 	}
 	// Rita's Reactor terminates undecodable records before calling the handler,
@@ -3075,22 +3199,65 @@ func (s *Service) verifyReplayHistory(ctx context.Context) error {
 	// via Evolve (which returns undecodableEvent on any unpack failure) before
 	// clearing SQLite or marking a rebuild complete.
 	if s.es != nil && info.State.Msgs > 0 {
+		checkUpTo := info.State.LastSeq
+		verifiedSeq := s.decodeVerifiedSeqFor(streamNS)
+		if verifiedSeq > checkUpTo {
+			s.clearDecodeVerified(streamNS)
+			verifiedSeq = 0
+		}
+		if checkUpTo <= verifiedSeq {
+			return nil
+		}
 		evolveCtx := ctx
 		var cancelEvolve context.CancelFunc
-		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-			evolveCtx, cancelEvolve = context.WithTimeout(ctx, cmp.Or(s.decideTimeout, defaultDecideTimeout))
+		var probeBudget time.Duration
+		if deadline, hasDeadline := ctx.Deadline(); hasDeadline {
+			if rem := time.Until(deadline); rem > 10*time.Millisecond {
+				probeBudget = min(2*time.Second, rem/5)
+				evolveCtx, cancelEvolve = context.WithTimeout(ctx, rem-probeBudget)
+				defer cancelEvolve()
+			}
+		} else {
+			budget := s.replayOpTimeout()
+			if budget > 10*time.Millisecond {
+				probeBudget = min(2*time.Second, budget/5)
+			}
+			evolveCtx, cancelEvolve = context.WithTimeout(ctx, budget-probeBudget)
 			defer cancelEvolve()
 		}
-		if _, err := s.es.Evolve(evolveCtx, decodeCheckEvolver{}, rita.WithFilters("item")); err != nil {
+		checker := &decodeCheckEvolver{}
+		if fn := s.decodeCheckHook.Load(); fn != nil && *fn != nil {
+			checker.hook = *fn
+		}
+		opts := []rita.EvolveOption{
+			rita.WithFilters("item"),
+			rita.WithStopSequence(checkUpTo),
+		}
+		if verifiedSeq > 0 {
+			opts = append(opts, rita.WithAfterSequence(verifiedSeq))
+		}
+		evolvedSeq, err := s.es.Evolve(evolveCtx, checker, opts...)
+		if err != nil {
 			if evolveCtx.Err() != nil {
+				progressSeq := max(evolvedSeq, checker.lastSeq)
+				if progressSeq > verifiedSeq && progressSeq <= checkUpTo &&
+					errors.Is(evolveCtx.Err(), context.DeadlineExceeded) &&
+					ctx.Err() == nil && probeBudget > 0 {
+					checkCtx, cancelCheck := context.WithTimeout(ctx, probeBudget)
+					liveNS, idErr := s.liveStreamCreatedNS(checkCtx)
+					cancelCheck()
+					if idErr == nil && liveNS == streamNS {
+						s.recordDecodeVerified(streamNS, progressSeq)
+					}
+				}
 				return evolveCtx.Err()
 			}
-			var evErr *rita.EvolveError
-			if errors.As(err, &evErr) {
+			if _, ok := errors.AsType[*rita.EvolveError](err); ok {
 				return fmt.Errorf("cannot replay %q: %w: %w: %w", s.streamName, errStreamHistoryIncomplete, errStreamUndecodable, err)
 			}
 			return fmt.Errorf("cannot replay %q: %w: %w", s.streamName, errStreamHistoryIncomplete, err)
 		}
+		s.recordDecodeVerified(streamNS, checkUpTo)
 	}
 	return nil
 }
@@ -3480,8 +3647,11 @@ func (s *Service) clearReplayIncomplete(ctx context.Context) error {
 
 // replayMarkerGen reads the durable marker's generation and presence.
 func (s *Service) replayMarkerGen(ctx context.Context) (gen uint64, exists bool, err error) {
-	err = s.db.WriteTX(ctx, func(tx *sqlite.Conn) error {
-		if err := execRebuildStateDDL(tx); err != nil {
+	err = s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
+		tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_rebuild_state'`)
+		defer func() { _ = tblStmt.Finalize() }()
+		hasTbl, err := tblStmt.Step()
+		if err != nil || !hasTbl {
 			return err
 		}
 		stmt := tx.Prep(`SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?`)
@@ -3501,27 +3671,7 @@ func (s *Service) replayMarkerGen(ctx context.Context) (gen uint64, exists bool,
 }
 
 func (s *Service) replayIncomplete(ctx context.Context) (bool, error) {
-	var incomplete bool
-	err := s.db.ReadTX(ctx, func(tx *sqlite.Conn) error {
-		tblStmt := tx.Prep(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projection_rebuild_state'`)
-		defer func() { _ = tblStmt.Finalize() }()
-		hasTbl, err := tblStmt.Step()
-		if err != nil || !hasTbl {
-			return err
-		}
-		stmt := tx.Prep(`SELECT incomplete FROM projection_rebuild_state WHERE reactor_name = ?`)
-		defer stmt.Reset()
-		stmt.BindText(1, ReactorName)
-		hasRow, err := stmt.Step()
-		if err != nil {
-			return err
-		}
-		// Row existence is the marker; the value is the generation it
-		// belongs to (possibly 0 for a reset written before any forced
-		// lifecycle claimed a generation).
-		incomplete = hasRow
-		return nil
-	})
+	_, incomplete, err := s.replayMarkerGen(ctx)
 	return incomplete, err
 }
 
