@@ -111,16 +111,17 @@ func TestServiceReplayTimeoutRecoversReadinessOnLateCatchup(t *testing.T) {
 	// original actor when the actor was resolved from mutable preference,
 	// but an explicit actor/title change under that identity still conflicts.
 	const retryID = "client-retry-1"
-	if _, _, appended, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "alice", true); err != nil || !appended {
-		t.Fatalf("initial client-ID append = (appended=%t, err=%v), want (true, nil)", appended, err)
+	epoch := svc.StreamEpoch()
+	if res, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "alice", true, new(epoch)); err != nil || !res.Appended {
+		t.Fatalf("initial client-ID append = (%+v, err=%v), want (appended=true, nil)", res, err)
 	}
-	if id, _, appended, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", false); err != nil || appended || id != retryID {
-		t.Fatalf("retry with changed implicit preference = (%q, appended=%t, err=%v), want original id, false, nil", id, appended, err)
+	if res, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", false, new(epoch)); err != nil || res.Appended || res.ID != retryID {
+		t.Fatalf("retry with changed implicit preference = (%+v, err=%v), want original id, appended=false, nil", res, err)
 	}
-	if _, _, _, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", true); !errors.Is(err, ErrItemAlreadyExists) {
+	if _, err := svc.CreateItemWithID(ctx, retryID, "Retry item", "bob", true, new(epoch)); !errors.Is(err, ErrItemAlreadyExists) {
 		t.Fatalf("retry with explicit actor change err = %v, want ErrItemAlreadyExists", err)
 	}
-	if _, _, _, err := svc.CreateItemWithID(ctx, retryID, "Changed title", "alice", false); !errors.Is(err, ErrItemAlreadyExists) {
+	if _, err := svc.CreateItemWithID(ctx, retryID, "Changed title", "alice", false, new(epoch)); !errors.Is(err, ErrItemAlreadyExists) {
 		t.Fatalf("retry with changed title err = %v, want ErrItemAlreadyExists", err)
 	}
 
@@ -939,8 +940,9 @@ func TestCreateItemWithIDRejectsPrunedDeletedID(t *testing.T) {
 	}
 
 	// Genuinely unused client ID succeeds on intact stream.
-	if id, _, appended, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true); err != nil || !appended || id != "deleted-client-id" {
-		t.Fatalf("CreateItemWithID(deleted-client-id) = (%q, %v, %v), want created", id, appended, err)
+	epoch := svc.StreamEpoch()
+	if res, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true, new(epoch)); err != nil || !res.Appended || res.ID != "deleted-client-id" {
+		t.Fatalf("CreateItemWithID(deleted-client-id) = (%+v, %v), want created", res, err)
 	}
 	if _, _, err := svc.DeleteItem(ctx, "deleted-client-id", "alice", nil); err != nil {
 		t.Fatalf("DeleteItem: %v", err)
@@ -975,12 +977,12 @@ func TestCreateItemWithIDRejectsPrunedDeletedID(t *testing.T) {
 	}
 
 	// Retrying the pruned deleted item's client ID must be rejected and leave it deleted.
-	if _, _, _, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true); !errors.Is(err, ErrItemAlreadyExists) {
+	if _, err := svc.CreateItemWithID(ctx, "deleted-client-id", "To Delete", "alice", true, new(epoch)); !errors.Is(err, ErrItemAlreadyExists) {
 		t.Fatalf("CreateItemWithID(pruned deleted-client-id) err = %v, want ErrItemAlreadyExists", err)
 	}
 	// A genuinely fresh client ID must still be accepted after the same purge.
-	if id, _, appended, err := svc.CreateItemWithID(ctx, "fresh-client-id", "Fresh Item", "alice", true); err != nil || !appended || id != "fresh-client-id" {
-		t.Fatalf("CreateItemWithID(fresh-client-id) after purge = (%q, %v, %v), want created", id, appended, err)
+	if res, err := svc.CreateItemWithID(ctx, "fresh-client-id", "Fresh Item", "alice", true, new(epoch)); err != nil || !res.Appended || res.ID != "fresh-client-id" {
+		t.Fatalf("CreateItemWithID(fresh-client-id) after purge = (%+v, %v), want created", res, err)
 	}
 	snap, err := svc.Snapshot(ctx)
 	if err != nil {
@@ -3052,5 +3054,219 @@ func TestVerifyReplayHistoryReservesDeadlineForIdentityProbe(t *testing.T) {
 	}
 	if got := svc.decodeVerifiedSeqFor(streamNS); got != totalItems {
 		t.Fatalf("decodeVerifiedSeqFor after resume = %d, want %d", got, totalItems)
+	}
+}
+
+func TestCreateItemWithIDCrossStreamEpochContract(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "ritastar.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const storeName = "ritastar-create-epoch-contract"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+
+	svc := NewService(es, store, log, WithStreamIdentity(js, "ES_"+storeName))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	epochA := svc.StreamEpoch()
+	if epochA == 0 {
+		t.Fatal("expected non-zero initial StreamEpoch")
+	}
+
+	// Missing epoch with non-empty clientID must be rejected; invalid ID takes precedence.
+	if _, err := svc.CreateItemWithID(ctx, "cid-no-epoch", "Title", "alice", true, nil); !errors.Is(err, ErrEpochRequired) {
+		t.Fatalf("CreateItemWithID(nil epoch) err = %v, want ErrEpochRequired", err)
+	}
+	if _, err := svc.CreateItemWithID(ctx, "bad.id", "Title", "alice", true, nil); !errors.Is(err, ErrInvalidItemID) {
+		t.Fatalf("CreateItemWithID(invalid id, nil epoch) err = %v, want ErrInvalidItemID", err)
+	}
+
+	// Create cid-1 and cid-del on stream A, delete cid-del, and purge its history
+	// while keeping a surviving item so cid-del lives only in projection_used_item_ids.
+	res, err := svc.CreateItemWithID(ctx, "cid-1", "First Stream Item", "alice", true, new(epochA))
+	if err != nil || !res.Appended || res.ID != "cid-1" || res.Epoch != epochA {
+		t.Fatalf("initial cid-1 create = (%+v, %v), want appended at epoch %d", res, err, epochA)
+	}
+	retryRes, err := svc.CreateItemWithID(ctx, "cid-1", "First Stream Item", "alice", true, new(epochA))
+	if err != nil || retryRes.Appended || retryRes.ID != "cid-1" || retryRes.Epoch != epochA {
+		t.Fatalf("same-stream cid-1 retry = (%+v, %v), want idempotent ack at epoch %d", retryRes, err, epochA)
+	}
+	// Durable-only consumer recreation keeps StreamEpoch unchanged and preserves
+	// idempotent retry for cid-1.
+	if err := es.DeleteReactor(ctx, ReactorName); err != nil {
+		t.Fatalf("DeleteReactor: %v", err)
+	}
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start(false) after durable-only deletion: %v", err)
+	}
+	if got := svc.StreamEpoch(); got != epochA {
+		t.Fatalf("StreamEpoch after durable-only rebind = %d, want unchanged %d", got, epochA)
+	}
+	if retryAfterRebind, err := svc.CreateItemWithID(ctx, "cid-1", "First Stream Item", "alice", true, new(epochA)); err != nil || retryAfterRebind.Appended || retryAfterRebind.ID != "cid-1" {
+		t.Fatalf("cid-1 retry after durable-only rebind = (%+v, %v), want idempotent ack", retryAfterRebind, err)
+	}
+
+	// Now create cid-del, delete it, and purge its history while keeping a
+	// surviving item so cid-del lives only in projection_used_item_ids.
+	if delRes, err := svc.CreateItemWithID(ctx, "cid-del", "To Delete", "alice", true, new(epochA)); err != nil || !delRes.Appended {
+		t.Fatalf("cid-del create = (%+v, %v), want appended", delRes, err)
+	}
+	if _, _, err := svc.DeleteItem(ctx, "cid-del", "alice", new(epochA)); err != nil {
+		t.Fatalf("DeleteItem(cid-del): %v", err)
+	}
+	survivingID, _, err := svc.CreateItem(ctx, "Survivor", "alice")
+	if err != nil {
+		t.Fatalf("CreateItem survivor: %v", err)
+	}
+	waitDeadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && snap.CheckpointSeq >= 4 && len(snap.Items) == 2 {
+			foundSurvivor := false
+			for _, it := range snap.Items {
+				if it.Id == survivingID {
+					foundSurvivor = true
+				}
+			}
+			if foundSurvivor {
+				break
+			}
+		}
+		if time.Now().After(waitDeadline) {
+			t.Fatalf("timed out waiting for stream A checkpoint 4 projection (err=%v)", snapErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	streamA, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream(stream A): %v", err)
+	}
+	if err := streamA.Purge(ctx, jetstream.WithPurgeKeep(1)); err != nil {
+		t.Fatalf("streamA.Purge(keep=1): %v", err)
+	}
+	if _, err := svc.CreateItemWithID(ctx, "cid-del", "To Delete", "alice", true, new(epochA)); !errors.Is(err, ErrItemAlreadyExists) {
+		t.Fatalf("pruned cid-del retry at epochA err = %v, want ErrItemAlreadyExists", err)
+	}
+
+	// Externally replace stream A -> B BEFORE Start(false): retrying with epochA
+	// must fail with ErrProjectorUnavailable and append 0 messages to stream B.
+	if err := js.DeleteStream(ctx, "ES_"+storeName); err != nil {
+		t.Fatalf("DeleteStream(stream A): %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	}); err != nil {
+		t.Fatalf("EnsureEventStore(stream B): %v", err)
+	}
+	if _, err := svc.CreateItemWithID(ctx, "cid-1", "First Stream Item", "alice", true, new(epochA)); !errors.Is(err, ErrProjectorUnavailable) {
+		t.Fatalf("cid-1 retry against unverified replacement stream err = %v, want ErrProjectorUnavailable", err)
+	}
+	streamB, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream(stream B): %v", err)
+	}
+	if info, err := streamB.Info(ctx); err != nil || info.State.Msgs != 0 {
+		t.Fatalf("stream B before Start(false) info=(%+v, %v), want 0 msgs", info, err)
+	}
+
+	// Start(false) verifies replacement stream B, advances StreamEpoch, and
+	// atomically clears predecessor used-ID reservations.
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start(false) on stream B: %v", err)
+	}
+	epochB := svc.StreamEpoch()
+	if epochB == 0 || epochB == epochA {
+		t.Fatalf("stream B StreamEpoch = %d, want distinct non-zero epoch from %d", epochB, epochA)
+	}
+
+	// Stale cross-stream retries (existing ID, unused ID, and empty-clientID fenced create)
+	// using epochA must all fail with ErrStaleEpoch and append 0 messages.
+	for _, tc := range []struct {
+		name     string
+		clientID string
+		title    string
+	}{
+		{name: "predecessor cid-1", clientID: "cid-1", title: "First Stream Item"},
+		{name: "predecessor cid-del", clientID: "cid-del", title: "To Delete"},
+		{name: "unused id", clientID: "cid-unused", title: "Unused"},
+		{name: "empty clientID fenced", clientID: "", title: "Fenced"},
+	} {
+		staleRes, err := svc.CreateItemWithID(ctx, tc.clientID, tc.title, "alice", true, new(epochA))
+		if !errors.Is(err, ErrStaleEpoch) || staleRes.Epoch != epochB {
+			t.Fatalf("stale %s create = (%+v, %v), want ErrStaleEpoch with epoch %d", tc.name, staleRes, err, epochB)
+		}
+	}
+	if info, err := streamB.Info(ctx); err != nil || info.State.Msgs != 0 {
+		t.Fatalf("stream B after stale epochA creates info=(%+v, %v), want 0 msgs", info, err)
+	}
+
+	// Fresh creates on stream B with epochB (including reusing predecessor cid-1
+	// and cid-del) succeed because reservations were cleared on replacement.
+	fresh1, err := svc.CreateItemWithID(ctx, "cid-1", "Replacement Stream Item", "bob", true, new(epochB))
+	if err != nil || !fresh1.Appended || fresh1.ID != "cid-1" || fresh1.Epoch != epochB {
+		t.Fatalf("fresh cid-1 on stream B = (%+v, %v), want appended at epoch %d", fresh1, err, epochB)
+	}
+	freshDel, err := svc.CreateItemWithID(ctx, "cid-del", "Reused Deleted ID", "bob", true, new(epochB))
+	if err != nil || !freshDel.Appended || freshDel.ID != "cid-del" || freshDel.Epoch != epochB {
+		t.Fatalf("fresh cid-del on stream B = (%+v, %v), want appended at epoch %d", freshDel, err, epochB)
+	}
+	fresh2, err := svc.CreateItemWithID(ctx, "cid-2", "New ID On B", "bob", true, new(epochB))
+	if err != nil || !fresh2.Appended || fresh2.ID != "cid-2" || fresh2.Epoch != epochB {
+		t.Fatalf("fresh cid-2 on stream B = (%+v, %v), want appended at epoch %d", fresh2, err, epochB)
+	}
+	if _, _, err := svc.CreateItem(ctx, "Unfenced On B", "bob"); err != nil {
+		t.Fatalf("unfenced CreateItem on stream B: %v", err)
+	}
+	if info, err := streamB.Info(ctx); err != nil || info.State.Msgs != 4 {
+		t.Fatalf("stream B after 4 fresh creates info=(%+v, %v), want 4 msgs", info, err)
 	}
 }

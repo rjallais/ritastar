@@ -61,6 +61,7 @@ const (
 var errUnsupportedCommandBody = errors.New("unsupported command body")
 
 const staleEpochMessage = "The board source changed. Reload the page to see current items."
+const staleCreateEpochMessage = "The board source changed since this submission started. Reload the page or start a new submission on the current board."
 
 type epochSignal struct {
 	set bool
@@ -568,6 +569,11 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 		return
 	}
+	expectedEpoch, parseErr := parseOptionalEpoch(sigs.Epoch)
+	if parseErr != nil {
+		http.Error(w, "invalid epoch value", http.StatusBadRequest)
+		return
+	}
 	submittedActor := sigs.Actor
 	actor, actorChanged := h.resolveActor(r, submittedActor, sigs.ClientID)
 	actorExplicit := h.admittedAuthEnabled(ctx) || strings.TrimSpace(submittedActor) != ""
@@ -588,14 +594,18 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		}
 		clientID = sigs.NewSubmission
 	}
-	_, synced, appended, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit)
+	res, err := h.service.CreateItemWithAccount(ctx, clientID, sigs.Title, actor, accountID, actorExplicit, expectedEpoch)
 	if err != nil {
 		if errors.Is(err, ErrTitleEmpty) || errors.Is(err, ErrTitleTooLong) {
-			h.respondValidationError(w, r, isDatastar, actor, submittedActor, sigs.Title, clientID, err.Error())
+			h.respondValidationError(w, r, isDatastar, actor, submittedActor, sigs.Title, clientID, res.Epoch, err.Error())
 			return
 		}
-		if errors.Is(err, ErrInvalidItemID) {
+		if errors.Is(err, ErrInvalidItemID) || errors.Is(err, ErrEpochRequired) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, ErrStaleEpoch) {
+			h.respondCreateStaleEpoch(w, r, isDatastar, expectedEpoch)
 			return
 		}
 		if errors.Is(err, ErrItemAlreadyExists) {
@@ -603,7 +613,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 				http.Error(w, err.Error(), http.StatusConflict)
 				return
 			}
-			h.respondCreateConflict(w, r, actor, submittedActor, sigs.Title, clientID)
+			h.respondCreateConflict(w, r, actor, submittedActor, sigs.Title, clientID, res.Epoch)
 			return
 		}
 		if errors.Is(err, ErrProjectorUnavailable) {
@@ -622,7 +632,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 	// Only a newly appended item saves the actor preference: an idempotent
 	// acknowledgment of an earlier submission must not overwrite a newer
 	// preference saved since (e.g. by another tab).
-	if actorChanged && appended {
+	if actorChanged && res.Appended {
 		h.saveActorCookie(w, r, actor)
 	}
 
@@ -633,19 +643,21 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 		}
 		defer h.closeSSE(ctx, sse)
 		patch := map[string]any{
-			"title":        "",
-			"clientId":     "",
-			"_error":       "",
-			"_createAcked": true,
+			"title":           "",
+			"clientId":        "",
+			"_error":          "",
+			"_createAcked":    true,
+			"_submitConflict": false,
+			"_submitStale":    "",
 		}
-		if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
+		if rebuilding, _ := h.service.rebuildState(); !res.Synced || rebuilding {
 			patch["_boardNotice"] = "Item saved; board update may appear shortly."
 		}
 		_ = sse.MarshalAndPatchSignals(patch)
 		return
 	}
 
-	if rebuilding, _ := h.service.rebuildState(); !synced || rebuilding {
+	if rebuilding, _ := h.service.rebuildState(); !res.Synced || rebuilding {
 		respondFormPending(w, "Item saved, but the board is still updating.")
 		return
 	}
@@ -1826,11 +1838,39 @@ func (h *Handlers) respondStaleItemError(w http.ResponseWriter, r *http.Request,
 	_ = sse.MarshalAndPatchSignals(patch)
 }
 
+func (h *Handlers) respondCreateStaleEpoch(w http.ResponseWriter, r *http.Request, isDatastar bool, expectedEpoch *uint64) {
+	if !isDatastar {
+		h.respondStaleEpochError(w, r, false, "", "", nil)
+		return
+	}
+	sse := h.newOneShotSSE(w, r)
+	if sse == nil {
+		http.Error(w, staleEpochMessage, http.StatusConflict)
+		return
+	}
+	defer h.closeSSE(r.Context(), sse)
+	epochStr := ""
+	if expectedEpoch != nil {
+		epochStr = strconv.FormatUint(*expectedEpoch, 10)
+	}
+	_ = sse.MarshalAndPatchSignals(map[string]any{
+		"_boardError":     staleEpochMessage,
+		"_error":          staleCreateEpochMessage,
+		"_submitConflict": true,
+		"_submitStale":    epochStr,
+	})
+}
+
 // respondCreateConflict preserves the native Append draft and offers an
 // explicit action to start a new submission without silently rotating its ID.
-func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, submittedActor, title, clientID string) {
+func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, submittedActor, title, clientID string, decisionEpoch uint64) {
 	const msg = "This submission ID is already in use. Start a new submission to append this edited draft as a separate item."
 	rebuildGenBefore := h.service.rebuildGeneration()
+	epochBefore := h.service.streamEpoch.Load()
+	if decisionEpoch != epochBefore {
+		h.respondStaleEpochError(w, r, false, "", "", nil)
+		return
+	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusConflict)
 		return
@@ -1851,24 +1891,30 @@ func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request,
 		http.Error(w, msg, http.StatusConflict)
 		return
 	}
+	if h.service.streamEpoch.Load() != epochBefore || rendered.Epoch != decisionEpoch {
+		h.respondStaleEpochError(w, r, false, "", "", nil)
+		return
+	}
 	displayActor := actor
 	if authEnabled {
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	preservedID := clientID
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered:      &rendered,
-		actor:         displayActor,
-		hasSavedActor: h.savedActor(r) != "",
-		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
-		formActor:     &submittedActor,
-		titleError:    msg,
-		formClientID:  &preservedID,
-		formConflict:  true,
-		status:        http.StatusConflict,
-		hasAuthSnap:   true,
-		authEnabled:   authEnabled,
-		access:        access,
+		rendered:       &rendered,
+		hasStreamEpoch: true,
+		streamEpoch:    decisionEpoch,
+		actor:          displayActor,
+		hasSavedActor:  h.savedActor(r) != "",
+		formTitle:      strings.ToValidUTF8(title, "\uFFFD"),
+		formActor:      &submittedActor,
+		titleError:     msg,
+		formClientID:   &preservedID,
+		formConflict:   true,
+		status:         http.StatusConflict,
+		hasAuthSnap:    true,
+		authEnabled:    authEnabled,
+		access:         access,
 	})
 }
 
@@ -1876,7 +1922,9 @@ func (h *Handlers) respondValidationError(
 	w http.ResponseWriter,
 	r *http.Request,
 	isDatastar bool,
-	actor, submittedActor, title, clientID, msg string,
+	actor, submittedActor, title, clientID string,
+	decisionEpoch uint64,
+	msg string,
 ) {
 	if isDatastar {
 		sse := h.newOneShotSSE(w, r)
@@ -1891,6 +1939,11 @@ func (h *Handlers) respondValidationError(
 	}
 
 	rebuildGenBefore := h.service.rebuildGeneration()
+	epochBefore := h.service.streamEpoch.Load()
+	if decisionEpoch != epochBefore {
+		h.respondStaleEpochError(w, r, false, "", "", nil)
+		return
+	}
 	if rebuilding, _ := h.service.rebuildState(); rebuilding {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
@@ -1907,7 +1960,10 @@ func (h *Handlers) respondValidationError(
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
-	if rebuilding, _ := h.service.rebuildState(); rebuilding || h.service.rebuildGeneration() != rebuildGenBefore {
+	if rebuilding, _ := h.service.rebuildState(); rebuilding ||
+		h.service.rebuildGeneration() != rebuildGenBefore ||
+		h.service.streamEpoch.Load() != epochBefore ||
+		rendered.Epoch != decisionEpoch {
 		http.Error(w, msg, http.StatusUnprocessableEntity)
 		return
 	}
@@ -1916,17 +1972,19 @@ func (h *Handlers) respondValidationError(
 		displayActor = h.actorForDisplay(r, authEnabled)
 	}
 	h.renderIndex(w, r, indexRenderOpts{
-		rendered:      &rendered,
-		actor:         displayActor,
-		hasSavedActor: h.savedActor(r) != "",
-		formTitle:     strings.ToValidUTF8(title, "\uFFFD"),
-		formActor:     &submittedActor,
-		formClientID:  &clientID,
-		titleError:    msg,
-		status:        http.StatusUnprocessableEntity,
-		hasAuthSnap:   true,
-		authEnabled:   authEnabled,
-		access:        access,
+		rendered:       &rendered,
+		hasStreamEpoch: true,
+		streamEpoch:    decisionEpoch,
+		actor:          displayActor,
+		hasSavedActor:  h.savedActor(r) != "",
+		formTitle:      strings.ToValidUTF8(title, "\uFFFD"),
+		formActor:      &submittedActor,
+		formClientID:   &clientID,
+		titleError:     msg,
+		status:         http.StatusUnprocessableEntity,
+		hasAuthSnap:    true,
+		authEnabled:    authEnabled,
+		access:         access,
 	})
 }
 
@@ -2082,6 +2140,8 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 	}
 	if opts.hasStreamEpoch {
 		view.StreamEpoch = opts.streamEpoch
+	} else if opts.rendered != nil {
+		view.StreamEpoch = opts.rendered.Epoch
 	} else {
 		view.StreamEpoch = h.service.streamEpoch.Load()
 	}
@@ -2310,7 +2370,7 @@ func (h *Handlers) readCommandInput(w http.ResponseWriter, r *http.Request, isDa
 	if err := r.ParseForm(); err != nil {
 		return sigs, err
 	}
-	if len(r.PostForm["completed"]) > 1 || len(r.PostForm["epoch"]) > 1 || len(r.PostForm["clientId"]) > 1 {
+	if len(r.PostForm["completed"]) > 1 || len(r.PostForm["epoch"]) > 1 || len(r.PostForm["clientId"]) > 1 || len(r.PostForm["newSubmission"]) > 1 {
 		return sigs, errUnsupportedCommandBody
 	}
 	sigs.Title = r.PostFormValue("title")

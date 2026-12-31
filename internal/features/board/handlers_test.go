@@ -593,7 +593,11 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`data-seq="1"`,
 		`data-gen="`,
 		`data-src="`,
-		`id="board-region" class="stack" data-seq="0" data-gen="0" data-src="0"`,
+		`id="board-region" class="stack" data-seq="0" data-gen="0" data-src="0" data-epoch="3"`,
+		`<input type="hidden" name="epoch" value="3">`,
+		`&#34;epoch&#34;:&#34;3&#34;`,
+		`&#34;_boardEpoch&#34;:&#34;3&#34;`,
+		`id="new-item-stale-link"`,
 		`&amp;auth=0`,
 		`without Datastar, item actions use your saved actor preference.`,
 		`if (sourceChanged || epochChanged || regressed) { if ($_acceptedDeleteIds?.includes(rid)) { $_acceptedDeleteIds = $_acceptedDeleteIds.filter(x =&gt; x !== rid); } const row = document.getElementById(&#39;item-&#39; + rid); if (row) { row.removeAttribute(&#39;data-delete-accepted&#39;); const hadConfirm = row.hasAttribute(&#39;data-confirm-delete&#39;); const aeDel = document.activeElement; const confirmFocused = !!aeDel &amp;&amp; row.contains(aeDel) &amp;&amp; (aeDel.id === &#39;delete-confirm-&#39; + rid || aeDel.dataset?.cancelDelete === rid); row.removeAttribute(&#39;data-confirm-delete&#39;); if (hadConfirm &amp;&amp; confirmFocused) { requestAnimationFrame(() =&gt; { const cur = document.activeElement; if (!cur || cur === document.body || cur === document.documentElement || cur === aeDel) { document.getElementById(&#39;delete-trigger-&#39; + rid)?.focus(); } }); } } if (saved) { const next = { ...$_renameSaved }; delete next[rid]; $_renameSaved = next; } }`,
@@ -619,13 +623,16 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if (t === 'finished') { if ($_createAcked) { $_statusNotice = 'Item appended.';`,
 		`if (t === 'error' && st === '409') {`,
 		`if (t === 'error' && st === '413') {`,
-		`else if ($_error !== '' && !$_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; }`,
+		`else if ($_submitConflict) { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit.conflict = true; } else if ($_error !== '') { if (d.el._unresolvedSubmit) d.el._unresolvedSubmit = undefined; }`,
 		`if (t === 'finished' && d.el._replayStarted && !d.el._replayFailed && !$_replayPendingResult) $_statusNotice = 'Read model replayed from JetStream.';`,
 		`!$_pendingRenameIds.includes(id) && !($_pendingItemId === id && $_itemsPending)`,
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.' || $_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
+		`if (currentEpoch !== '' && el._unresolvedSubmit.epoch !== currentEpoch) { el._unresolvedSubmit.conflict = true; $_submitConflict = true; $_submitStale = el._unresolvedSubmit.epoch;`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
-		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) hi.value = ''; } $_submitConflict = false; $_error = ''; f?.requestSubmit();`,
+		`data-show="$_submitConflict && ($_submitStale === '' || ($_boardEpoch !== '' && $_boardEpoch !== $_submitStale))"`,
+		`data-show="$_submitStale !== ''"`,
+		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) { hi.defaultValue = ''; hi.value = ''; } const he = f.elements.namedItem('epoch'); const regionEpoch = document.getElementById('board-region')?.dataset.epoch ?? ''; if (he && regionEpoch !== '') { he.defaultValue = regionEpoch; he.value = regionEpoch; } } $_submitConflict = false; $_submitStale = ''; $_error = ''; if ($_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = ''; f?.requestSubmit();`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
@@ -687,9 +694,9 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 	if !strings.Contains(recoveryHTML, `data-on:ritastar-stream-reconnect="if (document.hidden || (el._streamInflight || 0) > 0) return; const u = el.getAttribute('data-stream-url'); if (u) { const c = (el._streamController = new AbortController()); @get(u, {retry: 'never', openWhenHidden: true, requestCancellation: c, filterSignals: {include: /^$/}}) }"`) {
 		t.Fatal("reconnect handler must read data-stream-url and pass it to @get")
 	}
-	if !strings.Contains(recoveryHTML, "if (id === 'board-region' && t === 'datastar-patch-elements') { window.__ritastarBoardStream?.syncURL(document.getElementById('board-stream-host'), document.getElementById('board-region')); return; }") ||
-		!strings.Contains(recoveryHTML, "if (region) window.__ritastarBoardStream?.syncURL(el, region);") {
-		t.Fatal("board updates and mutation observer must refresh s, g, and src via __ritastarBoardStream.syncURL")
+	if !strings.Contains(recoveryHTML, "if (id === 'board-region' && t === 'datastar-patch-elements') { const region = document.getElementById('board-region'); window.__ritastarBoardStream?.syncURL(document.getElementById('board-stream-host'), region); if (region?.dataset.epoch !== undefined && $_boardEpoch !== region.dataset.epoch) $_boardEpoch = region.dataset.epoch; return; }") ||
+		!strings.Contains(recoveryHTML, "if (region) { window.__ritastarBoardStream?.syncURL(el, region); if (region.dataset.epoch !== undefined &amp;&amp; $_boardEpoch !== region.dataset.epoch) $_boardEpoch = region.dataset.epoch; }") {
+		t.Fatal("board updates and mutation observer must refresh s, g, and src via __ritastarBoardStream.syncURL and sync _boardEpoch")
 	}
 	if !strings.Contains(recoveryHTML, "if (id === 'board-stream-host') { window.__ritastarBoardStream?.handleFetch(d.el, t, d.argsRaw, $_accessMismatch, (s) => { $_streamState = s; }); return; }") {
 		t.Fatal("board-stream-host fetch events must delegate to __ritastarBoardStream.handleFetch")
@@ -974,10 +981,11 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 
 	h := NewHandlers(svc, nil, log, false, "test-boot")
+	epochStr := strconv.FormatUint(svc.StreamEpoch(), 10)
 	badDraft := strings.Repeat("a", MaxTitleRunes) + "\xff"
 	rec := httptest.NewRecorder()
 	clientID := "validation-retry-id"
-	req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+badDraft+"&clientId="+clientID))
+	req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+badDraft+"&clientId="+clientID+"&epoch="+epochStr))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	h.CreateItem(rec, req)
 
@@ -1000,6 +1008,9 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	}
 	if !strings.Contains(body, `name="clientId" value="`+clientID+`"`) {
 		t.Fatalf("validation response did not preserve client ID %q", clientID)
+	}
+	if !strings.Contains(body, `<input type="hidden" name="epoch" value="`+epochStr+`">`) {
+		t.Fatalf("validation response did not preserve source epoch %q", epochStr)
 	}
 	if !strings.Contains(body, `id="actor-name" name="actor" type="text" value=""`) {
 		t.Fatalf("validation response changed the submitted blank actor: %s", body)
@@ -1025,7 +1036,7 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	aliceSameName := &auth.User{ID: "u-alice-2", DisplayName: "Alice", Role: auth.RoleMember}
 	bob := &auth.User{ID: "u-bob", DisplayName: "Bob", Role: auth.RoleMember}
 	postAuthCreate := func(u *auth.User, clientID, title string) *httptest.ResponseRecorder {
-		r := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+title+"&clientId="+clientID)).
+		r := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title="+title+"&clientId="+clientID+"&epoch="+epochStr)).
 			WithContext(auth.WithUser(ctx, u))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
@@ -2150,5 +2161,314 @@ func TestReadCommandInputRejectsRepeatedClientID(t *testing.T) {
 	sigs, err = h.readCommandInput(httptest.NewRecorder(), omittedJSON, true)
 	if err != nil || sigs.ClientID != "" {
 		t.Fatalf("omitted JSON clientId = (%+v, %v), want ClientID=\"\"", sigs, err)
+	}
+
+	dupNewSub := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader("title=Alpha&newSubmission=a&newSubmission=b"))
+	dupNewSub.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if _, err := h.readCommandInput(httptest.NewRecorder(), dupNewSub, false); !errors.Is(err, errUnsupportedCommandBody) {
+		t.Fatalf("repeated form newSubmission err = %v, want errUnsupportedCommandBody", err)
+	}
+}
+
+func TestCreateItemCrossStreamEpochContractHTTP(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	log := logger.New(logger.Options{Level: "error", Output: io.Discard})
+
+	store, err := db.Open(ctx, filepath.Join(tmpDir, "create-epoch.sqlite"), false)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+
+	natsSrv, err := embeddednats.Start(embeddednats.Config{
+		Host:         "127.0.0.1",
+		Port:         -1,
+		StoreDir:     filepath.Join(tmpDir, "nats"),
+		ReadyTimeout: 5 * time.Second,
+		Logger:       log,
+	})
+	if err != nil {
+		t.Fatalf("embeddednats.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = natsSrv.Close() })
+
+	reg, err := RegisterEvents()
+	if err != nil {
+		t.Fatalf("RegisterEvents: %v", err)
+	}
+	mgr, err := rita.New(natsSrv.Conn(), rita.WithRegistry(reg), rita.WithLogger(log))
+	if err != nil {
+		t.Fatalf("rita.New: %v", err)
+	}
+	const storeName = "ritastar-create-epoch-http"
+	es, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	})
+	if err != nil {
+		t.Fatalf("EnsureEventStore: %v", err)
+	}
+	js, err := jetstream.New(natsSrv.Conn())
+	if err != nil {
+		t.Fatalf("jetstream.New: %v", err)
+	}
+
+	svc := NewService(es, store, log, WithStreamIdentity(js, "ES_"+storeName))
+	t.Cleanup(func() {
+		cctx, cc := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cc()
+		_ = svc.Close(cctx)
+	})
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start: %v", err)
+	}
+
+	h := NewHandlers(svc, nil, log, false, "test-boot")
+	r := chi.NewRouter()
+	RegisterRoutes(r, h)
+
+	doGet := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	postForm := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	postJSON := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/board/items", strings.NewReader(body)).WithContext(ctx)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Datastar-Request", "true")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	epochA := svc.StreamEpoch()
+	epochAStr := strconv.FormatUint(epochA, 10)
+
+	// GET / stamps epochA onto #new-item-form, #board-region, and initial Datastar signals.
+	idxA := doGet("/")
+	if idxA.Code != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", idxA.Code)
+	}
+	bodyA := idxA.Body.String()
+	for _, want := range []string{
+		`<input type="hidden" name="epoch" value="` + epochAStr + `">`,
+		`data-epoch="` + epochAStr + `"`,
+		`&#34;epoch&#34;:&#34;` + epochAStr + `&#34;`,
+		`&#34;_boardEpoch&#34;:&#34;` + epochAStr + `&#34;`,
+	} {
+		if !strings.Contains(bodyA, want) && !strings.Contains(bodyA, strings.ReplaceAll(want, "&#34;", `"`)) {
+			t.Fatalf("GET / on stream A missing %q", want)
+		}
+	}
+
+	// clientId without epoch and invalid/empty epoch return 400 in both modes.
+	if rec := postForm("title=NoEpoch&clientId=cid-missing-epoch"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("form clientId without epoch status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON(`{"title":"NoEpoch","clientId":"cid-missing-epoch"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("JSON clientId without epoch status = %d, want 400; body=%q", rec.Code, rec.Body.String())
+	}
+	if rec := postForm("title=BadEpoch&clientId=cid-bad&epoch=abc"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("form invalid epoch status = %d, want 400", rec.Code)
+	}
+	if rec := postForm("title=EmptyEpoch&clientId=cid-empty&epoch="); rec.Code != http.StatusBadRequest {
+		t.Fatalf("form empty epoch status = %d, want 400", rec.Code)
+	}
+	if rec := postJSON(`{"title":"EmptyEpoch","clientId":"cid-empty","epoch":""}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("JSON empty epoch status = %d, want 400", rec.Code)
+	}
+
+	// Omitted clientId and omitted epoch still succeed in both modes.
+	if rec := postForm("title=UnfencedForm&actor=alice"); rec.Code != http.StatusSeeOther && rec.Code != http.StatusAccepted {
+		t.Fatalf("unfenced form create status = %d, want 303 or 202; body=%q", rec.Code, rec.Body.String())
+	}
+	if rec := postJSON(`{"title":"UnfencedJSON","actor":"alice"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"_createAcked":true`) {
+		t.Fatalf("unfenced JSON create = (%d, %q), want (200, _createAcked:true)", rec.Code, rec.Body.String())
+	}
+
+	// Create + same-stream retry + same-stream 409 conflict with epochA.
+	if rec := postForm("title=Alpha&actor=alice&clientId=cid-a&epoch="+epochAStr); rec.Code != http.StatusSeeOther && rec.Code != http.StatusAccepted {
+		t.Fatalf("stream A form create status = %d, want 303 or 202; body=%q", rec.Code, rec.Body.String())
+	}
+	streamA, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream(stream A): %v", err)
+	}
+	beforeRetryInfo, err := streamA.Info(ctx)
+	if err != nil {
+		t.Fatalf("streamA.Info before retry: %v", err)
+	}
+	if rec := postForm("title=Alpha&actor=alice&clientId=cid-a&epoch="+epochAStr); rec.Code != http.StatusSeeOther && rec.Code != http.StatusAccepted {
+		t.Fatalf("stream A exact retry status = %d, want 303 or 202", rec.Code)
+	}
+	if afterRetryInfo, err := streamA.Info(ctx); err != nil || afterRetryInfo.State.Msgs != beforeRetryInfo.State.Msgs {
+		t.Fatalf("stream A msg count after exact retry = (%+v, %v), want %d", afterRetryInfo, err, beforeRetryInfo.State.Msgs)
+	}
+	conflictRec := postForm("title=Different&actor=alice&clientId=cid-a&epoch="+epochAStr)
+	if conflictRec.Code != http.StatusConflict {
+		t.Fatalf("same-stream conflict status = %d, want 409", conflictRec.Code)
+	}
+	conflictBody := conflictRec.Body.String()
+	if !strings.Contains(conflictBody, `<input type="hidden" name="epoch" value="`+epochAStr+`">`) || !strings.Contains(conflictBody, `name="newSubmission"`) {
+		t.Fatalf("same-stream 409 HTML missing preserved epoch %s or newSubmission button", epochAStr)
+	}
+
+	// Replace stream A -> B and restart service so StreamEpoch advances to epochB.
+	if err := js.DeleteStream(ctx, "ES_"+storeName); err != nil {
+		t.Fatalf("DeleteStream(stream A): %v", err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if _, err := events.EnsureEventStore(ctx, mgr, rita.EventStoreConfig{
+		Name:    storeName,
+		Storage: jetstream.MemoryStorage,
+	}); err != nil {
+		t.Fatalf("EnsureEventStore(stream B): %v", err)
+	}
+	if err := svc.Start(ctx, false); err != nil {
+		t.Fatalf("svc.Start(false) on stream B: %v", err)
+	}
+	epochB := svc.StreamEpoch()
+	epochBStr := strconv.FormatUint(epochB, 10)
+	if epochB == 0 || epochB == epochA {
+		t.Fatalf("epochB = %d, want distinct non-zero epoch from %d", epochB, epochA)
+	}
+	streamB, err := js.Stream(ctx, "ES_"+storeName)
+	if err != nil {
+		t.Fatalf("js.Stream(stream B): %v", err)
+	}
+
+	// Stale form POST (clientId + epochA) and stale newSubmission (+ epochA) return 409 reload page.
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "stale clientId", body: "title=Alpha&actor=alice&clientId=cid-a&epoch=" + epochAStr},
+		{name: "stale newSubmission", body: "title=Different&actor=alice&clientId=cid-a&newSubmission=cid-new&epoch=" + epochAStr},
+	} {
+		rec := postForm(tc.body)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s status = %d, want 409; body=%q", tc.name, rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "Reload") || !strings.Contains(rec.Body.String(), `href="/"`) {
+			t.Fatalf("%s body = %q, want reload instruction and GET link", tc.name, rec.Body.String())
+		}
+	}
+
+	// Stale Datastar JSON POST returns 200 SSE with stale conflict signals and no _createAcked.
+	staleDS := postJSON(`{"title":"Alpha","actor":"alice","clientId":"cid-a","epoch":"` + epochAStr + `"}`)
+	if staleDS.Code != http.StatusOK {
+		t.Fatalf("stale Datastar JSON status = %d, want 200 SSE; body=%q", staleDS.Code, staleDS.Body.String())
+	}
+	staleDSBody := staleDS.Body.String()
+	if strings.Contains(staleDSBody, `"_createAcked"`) {
+		t.Fatalf("stale Datastar create must not emit _createAcked:\n%s", staleDSBody)
+	}
+	var stalePatch struct {
+		BoardError     string `json:"_boardError"`
+		Error          string `json:"_error"`
+		SubmitConflict bool   `json:"_submitConflict"`
+		SubmitStale    string `json:"_submitStale"`
+	}
+	decodedStale := false
+	for line := range strings.SplitSeq(staleDSBody, "\n") {
+		payload, ok := strings.CutPrefix(line, "data: signals ")
+		if !ok {
+			continue
+		}
+		if err := json.Unmarshal([]byte(payload), &stalePatch); err != nil {
+			t.Fatalf("decode stale create SSE signals %q: %v", payload, err)
+		}
+		decodedStale = true
+		break
+	}
+	if !decodedStale {
+		t.Fatalf("stale Datastar create SSE missing signals line:\n%s", staleDSBody)
+	}
+	if !strings.Contains(stalePatch.BoardError, "Reload") || stalePatch.Error == "" || !stalePatch.SubmitConflict || stalePatch.SubmitStale != epochAStr {
+		t.Fatalf("stale create patch = %+v, want Reload _boardError, non-empty _error, _submitConflict=true, _submitStale=%q", stalePatch, epochAStr)
+	}
+
+	if info, err := streamB.Info(ctx); err != nil || info.State.Msgs != 0 {
+		t.Fatalf("stream B after stale HTTP creates info=(%+v, %v), want 0 msgs", info, err)
+	}
+
+	// Fresh GET / renders epochB.
+	idxB := doGet("/")
+	if idxB.Code != http.StatusOK {
+		t.Fatalf("GET / on stream B status = %d, want 200", idxB.Code)
+	}
+	bodyB := idxB.Body.String()
+	for _, want := range []string{
+		`<input type="hidden" name="epoch" value="` + epochBStr + `">`,
+		`data-epoch="` + epochBStr + `"`,
+		`&#34;epoch&#34;:&#34;` + epochBStr + `&#34;`,
+		`&#34;_boardEpoch&#34;:&#34;` + epochBStr + `&#34;`,
+	} {
+		if !strings.Contains(bodyB, want) && !strings.Contains(bodyB, strings.ReplaceAll(want, "&#34;", `"`)) {
+			t.Fatalf("GET / on stream B missing %q", want)
+		}
+	}
+
+	// Fresh creates on stream B (form reusing stream A's cid-a + Datastar JSON with new ID) succeed.
+	if rec := postForm("title=FreshOnB&actor=bob&clientId=cid-a&epoch="+epochBStr); rec.Code != http.StatusSeeOther && rec.Code != http.StatusAccepted {
+		t.Fatalf("fresh form create on stream B status = %d, want 303 or 202; body=%q", rec.Code, rec.Body.String())
+	}
+	dsFresh := postJSON(`{"title":"FreshJSONOnB","actor":"bob","clientId":"cid-b","epoch":"` + epochBStr + `"}`)
+	if dsFresh.Code != http.StatusOK {
+		t.Fatalf("fresh Datastar create on stream B status = %d, want 200; body=%q", dsFresh.Code, dsFresh.Body.String())
+	}
+	dsFreshBody := dsFresh.Body.String()
+	for _, want := range []string{`"_createAcked":true`, `"_submitConflict":false`, `"_submitStale":""`, `"clientId":""`, `"title":""`} {
+		if !strings.Contains(dsFreshBody, want) {
+			t.Fatalf("fresh Datastar create SSE missing %s:\n%s", want, dsFreshBody)
+		}
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		snap, snapErr := svc.Snapshot(ctx)
+		if snapErr == nil && len(snap.Items) == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for 2 projected items on stream B (err=%v)", snapErr)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
+func TestCreateValidationAndConflictRejectMovedEpoch(t *testing.T) {
+	t.Parallel()
+
+	svc := &Service{hub: NewBroadcaster(0)}
+	h := NewHandlers(svc, nil, slog.New(slog.DiscardHandler), false, "test-boot")
+	req := httptest.NewRequest(http.MethodPost, "/board/items", nil)
+
+	// Move streamEpoch ahead of decisionEpoch before rendering.
+	svc.streamEpoch.Store(9)
+
+	valRec := httptest.NewRecorder()
+	h.respondValidationError(valRec, req, false, "alice", "alice", "Draft", "cid-old", 8, ErrTitleTooLong.Error())
+	if valRec.Code != http.StatusConflict || !strings.Contains(valRec.Body.String(), "Reload") || strings.Contains(valRec.Body.String(), `value="cid-old"`) {
+		t.Fatalf("respondValidationError with moved epoch = (%d, %q), want 409 reload without cid-old", valRec.Code, valRec.Body.String())
+	}
+
+	confRec := httptest.NewRecorder()
+	h.respondCreateConflict(confRec, req, "alice", "alice", "Draft", "cid-old", 8)
+	if confRec.Code != http.StatusConflict || !strings.Contains(confRec.Body.String(), "Reload") || strings.Contains(confRec.Body.String(), `value="cid-old"`) {
+		t.Fatalf("respondCreateConflict with moved epoch = (%d, %q), want 409 reload without cid-old", confRec.Code, confRec.Body.String())
 	}
 }
