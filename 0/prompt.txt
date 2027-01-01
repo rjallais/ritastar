@@ -1,0 +1,36 @@
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- All 3 checks passed on 464d5aa.
+- 3 new comments:
+  - coderabbitai: "Automatic reviews are disabled for this repository. - [ ] Trigger review [Configure automatic reviews](https://docs.coderabbit.ai/pr-reviews/when-reviews-run#configure) A board source change can ma..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+  - coderabbitai on internal/features/board/pages/index.templ: "** Minor** · **Functional Correctness** · **Quick win** Keep a stale hidden `clientId` blocked until the user explicitly starts a new submission. A server-rendered conflict page keeps the rejected ..." https://github.com/rjallais/ritastar/pull/35#discussion_r5113865335
+  - coderabbitai on internal/features/board/pages/index.templ: "Analysis chain Script executed: ```shell #!/bin/bash set -u printf '%s\n' '--- revision ---' git rev-parse HEAD git log -1 --format='%h %s' printf '%s\n' '--- relevant files and instructions ---' r..." https://github.com/rjallais/ritastar/pull/35#discussion_r5113889571
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Wait for the next hourly PR review window and run local review loop while you wait
+
+---
+
+[T3 Code: scheduled task "scheduled-task:4847f96d-8ea7-4410-9948-e1def14084c4" sent this prompt, not the user typing in this chat.]
+
+The next hourly CodeRabbit PR review window is now open for PR #35 (https://github.com/rjallais/ritastar/pull/35). Check PR #35 is still open on 464d5aa, post '@coderabbitai full review' via pull_request_respond, call watch_pull_request on PR #35, and wait for the review to complete.
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 3 new comments:
+  - coderabbitai: "The change is mergeable with a small follow-up: if the stream changes between a rejected create decision and its Datastar response, users see a generic error instead of stale-submission recovery gu..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+  - coderabbitai: "#### Actionable comments posted: [1](<https://app.coderabbit.ai/change-stack/rjallais/ritastar/pull/35/commits/464d5aaeeceb1a7f7eb051866a05b8db5987f679/runs/7d2b3a61-0070-4d67-ba15-c5134dc74256/fil..." https://github.com/rjallais/ritastar/pull/35#pullrequestreview-6580503119
+  - coderabbitai on internal/features/board/handlers.go: "** Minor** · **Functional Correctness** · **Quick win** **Check the decision epoch before returning Datastar create errors.** If a stream replacement completes after the service rejects a create bu..." https://github.com/rjallais/ritastar/pull/35#discussion_r5114139188
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
