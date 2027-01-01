@@ -1,0 +1,24 @@
+Run local first, then fix until clean
+
+---
+
+yes<runtime_info>In case you're asked: you are running in T3 Code through the Antigravity harness, as gemini-helium with xhigh reasoning effort. No need to mention this otherwise. You can embed images, video, and audio using Markdown image syntax with absolute file paths. Link every other file you cite or produce by its absolute path, as in [http.ts:42](/abs/path/http.ts:42), so the user can open it in T3 Code's files viewer.</runtime_info>
+Use `t3_feedback` only when the user asks you to send T3 feedback.
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 3 new comments:
+  - coderabbitai: "A board source change can make an ordinary retry from a conflict page create a new item without confirmation; the risk is limited to that recovery path. Walkthrough The board create flow now carrie..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+  - coderabbitai: "#### Actionable comments posted: [1](<https://app.coderabbit.ai/change-stack/rjallais/ritastar/pull/35/commits/0b52544335a1e095d58932a06b80a0c40129b198/runs/42d87eca-5202-4ebd-af10-db75e3b2de01/fil..." https://github.com/rjallais/ritastar/pull/35#pullrequestreview-6580196869
+  - coderabbitai on internal/features/board/pages/index.templ: "** Minor** · **Functional Correctness** · **Quick win** Keep a stale hidden `clientId` blocked until the user explicitly starts a new submission. A server-rendered conflict page keeps the rejected ..." https://github.com/rjallais/ritastar/pull/35#discussion_r5113865335
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
