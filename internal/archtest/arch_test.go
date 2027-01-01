@@ -140,12 +140,14 @@ func parseImports(t *testing.T, fset *token.FileSet, absPath string) []string {
 }
 
 // relDisplay renders absPath relative to root for readable failures.
+// Separators are normalized to slashes so comparisons against
+// slash-separated allowlist paths work on Windows too.
 func relDisplay(root, absPath string) string {
 	rel, err := filepath.Rel(root, absPath)
 	if err != nil {
-		return absPath
+		return filepath.ToSlash(absPath)
 	}
-	return rel
+	return filepath.ToSlash(rel)
 }
 
 // TestPkgNeverImportsInternal enforces invariant 1a: ritastar/pkg/...
@@ -373,6 +375,8 @@ func TestEveryPOSTRouteHasLimitClass(t *testing.T) {
 	}
 
 	seenPOST := map[string]bool{}
+	seenInProd := map[string]bool{}
+	seenInDev := map[string]bool{}
 	for _, env := range []string{string(config.EnvProd), string(config.EnvDev)} {
 		routes, err := router.InspectRoutes(build(env))
 		if err != nil {
@@ -384,7 +388,16 @@ func TestEveryPOSTRouteHasLimitClass(t *testing.T) {
 			}
 			key := rt.Method + " " + rt.Path
 			seenPOST[key] = true
-			if _, ok := allowlisted[key]; ok {
+			if env == string(config.EnvProd) {
+				seenInProd[key] = true
+			} else {
+				seenInDev[key] = true
+			}
+			// The allowlist exemption applies in dev only: a
+			// production registration of an allowlisted route is a
+			// failure (it would ship an unclassified mutation
+			// endpoint), not an exemption.
+			if _, ok := allowlisted[key]; ok && env == string(config.EnvDev) {
 				continue
 			}
 			if rt.Class == middleware.ClassExempt {
@@ -409,8 +422,11 @@ func TestEveryPOSTRouteHasLimitClass(t *testing.T) {
 		}
 	}
 	for key := range allowlisted {
-		if !seenPOST[key] {
-			t.Errorf("archtest: allowlisted route %q no longer exists; remove it from the allowlist in internal/archtest/arch_test.go", key)
+		if seenInProd[key] {
+			t.Errorf("archtest: allowlisted dev-only route %q is registered in production; the /reload exemption applies in dev only — remove the production registration or classify it in middleware.ClassifyRoute", key)
+		}
+		if !seenInDev[key] {
+			t.Errorf("archtest: allowlisted route %q no longer exists in dev mode; remove it from the allowlist in internal/archtest/arch_test.go", key)
 		}
 	}
 }
