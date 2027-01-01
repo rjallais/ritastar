@@ -386,6 +386,28 @@ var sqlitexExecNames = map[string]bool{
 	"ExecuteScriptFS":    true,
 }
 
+// rawPrepNames lists the statement-preparation method names on
+// *sqlite.Conn (zombiezen.com/go/sqlite) that turn a caller-supplied
+// SQL string into an executable *sqlite.Stmt: Conn.Prep, Conn.Prepare
+// and Conn.PrepareTransient. A prepared statement can carry any SQL,
+// so handlers.go files must not call them at all — the generated zz
+// writers use exactly this preparation-plus-Step() path
+// (internal/db/zz/apply_item_deleted.go), and raw preparation in a
+// handler would bypass the WriteTX / zz / sqlitex-exec checks above.
+// (sqlitex.PrepareTransientFS is a package-level function in sqlitex,
+// not a Conn method, and stays governed by the sqlitex exec names.)
+var rawPrepNames = map[string]bool{
+	"Prep":             true,
+	"Prepare":          true,
+	"PrepareTransient": true,
+}
+
+// isRawPrepName reports whether sel is a raw statement-preparation
+// method name (see rawPrepNames).
+func isRawPrepName(sel string) bool {
+	return rawPrepNames[sel]
+}
+
 // sqlitexImportAliases returns the local names bound to
 // zombiezen.com/go/sqlite/sqlitex in f (the default "sqlitex" when
 // unaliased) and whether sqlitex is dot-imported.
@@ -440,7 +462,9 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // is a forbidden SQLite write in a handlers.go file: a WriteTX /
 // Once<Verb>* selector call anywhere, or a mutating zz constructor
 // accessed through the zz import (including prepared-statement
-// constructors whose Run executes the write).
+// constructors whose Run executes the write), or a raw
+// statement-preparation call (tx.Prep / tx.Prepare /
+// tx.PrepareTransient on a *sqlite.Conn) anywhere.
 func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
@@ -452,6 +476,9 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		}
 		if id, ok := fun.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(fun.Sel.Name) {
 			return "sqlitex." + fun.Sel.Name, true
+		}
+		if isRawPrepName(fun.Sel.Name) {
+			return fun.Sel.Name, true
 		}
 	case *ast.Ident:
 		if dotZZ && isZZMutatingConstructor(fun.Name) {
@@ -501,6 +528,9 @@ func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sq
 	}
 	if id, ok := sel.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(sel.Sel.Name) {
 		return "sqlitex." + sel.Sel.Name, true
+	}
+	if isRawPrepName(sel.Sel.Name) {
+		return sel.Sel.Name, true
 	}
 	return "", false
 }
@@ -625,6 +655,19 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 			}
 			return true
 		})
+		// Positions of selector member names (SelectorExpr.Sel): ast.Inspect
+		// visits a Sel identifier as a bare *ast.Ident, but it is a qualified
+		// member reference (e.g. service.CreateItemWithAccount under a zz
+		// dot-import), not an unqualified dot-imported capture, so the
+		// bare-identifier pass below must skip it. Actual dot-imported
+		// captures are still detected through forbiddenValueName.
+		selMemberPos := map[token.Pos]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if sel, ok := n.(*ast.SelectorExpr); ok {
+				selMemberPos[sel.Sel.Pos()] = true
+			}
+			return true
+		})
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
@@ -649,7 +692,7 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 						relDisplay(root, absPath), pos.Line, name)
 				}
 			case *ast.Ident:
-				if directCallIdentPos[node.Pos()] {
+				if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] {
 					return true
 				}
 				if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX); bad {
@@ -960,6 +1003,9 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 		{"read-only zz capture allowed", "func() { g := GetUserById; _ = g(tx) }()", true, nil},
 		{"read-only sqlitex name allowed", "func() { p := PrepareTransientFS; _ = p(tx) }()", true, nil},
 		{"non-dot bare Execute ignored", "func() { run := Execute; _ = run(tx) }()", false, nil},
+		{"selector member under dot-import allowed", "func() { _ = service.CreateItemWithAccount() }()", true, nil},
+		{"dot-import capture still flagged", "func() { _ = ApplyItemDeleted }()", true, []string{"ApplyItemDeleted"}},
+		{"raw Prep flagged", "func() { stmt := tx.Prep(\"DELETE FROM items\"); _, _ = stmt.Step() }()", true, []string{"Prep"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -989,6 +1035,13 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 				}
 				return true
 			})
+			selMemberPos := map[token.Pos]bool{}
+			ast.Inspect(f, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					selMemberPos[sel.Sel.Pos()] = true
+				}
+				return true
+			})
 			var got []string
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
@@ -1008,7 +1061,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 						got = append(got, name)
 					}
 				case *ast.Ident:
-					if directCallIdentPos[node.Pos()] {
+					if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] {
 						return true
 					}
 					if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX); bad {
@@ -1051,6 +1104,10 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"sqlitex Execute call", "sqlitex.Execute(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Execute"}},
 		{"sqlitex ExecScript call", "sqlitex.ExecScript(tx, \"DELETE FROM items\")", []string{"sqlitex.ExecScript"}},
 		{"sqlitex read-only name allowed", "sqlitex.PrepareTransientFS(tx)", nil},
+		{"raw Prep DELETE flagged", "func() { stmt := tx.Prep(\"DELETE FROM items\"); _, _ = stmt.Step() }()", []string{"Prep"}},
+		{"raw Prepare flagged", "tx.Prepare(\"DELETE FROM items\")", []string{"Prepare"}},
+		{"raw PrepareTransient flagged", "tx.PrepareTransient(\"DELETE FROM items\")", []string{"PrepareTransient"}},
+		{"zz Once control still flagged", "zz.OnceApplyItemDeleted(tx, p)", []string{"OnceApplyItemDeleted"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
