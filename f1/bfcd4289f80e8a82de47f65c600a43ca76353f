@@ -1,0 +1,24 @@
+pkg/nats/path_identity.go
+  h_5f9163df4afaee 153-167,179-180,183,206,208
+pkg/nats/path_identity_test.go
+  h_5f9163df4afaee 10,790-815
+pkg/nats/publication_watch.go
+  h_5f9163df4afaee 252-258,468,623,985-1003,1006,1013-1018,1030,1038,1043-1048,1050,1058-1085,1102,1278,1298
+pkg/nats/publication_watch_test.go
+  h_5f9163df4afaee 2340-2557
+pkg/nats/reservation.go
+  h_5f9163df4afaee 684
+pkg/nats/reservation_test.go
+  h_5f9163df4afaee 3988-4023
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f1bfcd4289f80e8a82de47f65c600a43ca76353f",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
