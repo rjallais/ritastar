@@ -1,0 +1,443 @@
+// Package archtest mechanically enforces the architectural invariants
+// documented in AGENTS.md. These tests run as part of `go test ./...`
+// with zero new dependencies: they parse sources with go/parser and
+// walk the live Chi router via router.InspectRoutes.
+//
+// Invariants covered (see https://github.com/rjallais/ritastar/issues/44):
+//
+//  1. Package dependency direction (pkg/ must not import internal/,
+//     common must not import auth/domain slices, auth must not import
+//     domain slices, domain slices must not import sibling slices).
+//  2. CQRS handler write isolation: handlers.go files under
+//     internal/features/* must not call SQLite write helpers.
+//  3. SSE compression invariant: only internal/datastarstream and
+//     internal/middleware/compression.go may import
+//     github.com/CAFxX/httpcompression.
+//  4. Route rate-limit classification: every POST route except the
+//     explicitly allowlisted dev-only /reload must classify as
+//     non-ClassExempt.
+//
+// Failure messages name the offending file/package and cite the
+// invariant so contributors know how to fix violations.
+package archtest_test
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+
+	"ritastar/internal/config"
+	"ritastar/internal/features/auth"
+	"ritastar/internal/features/board"
+	"ritastar/internal/middleware"
+	"ritastar/internal/router"
+
+	"github.com/alexedwards/scs/v2"
+)
+
+// repoRoot locates the repository root from this test file's path.
+// Using runtime.Caller keeps the test working regardless of the
+// working directory `go test` runs in.
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("archtest: cannot locate test file via runtime.Caller")
+	}
+	// <root>/internal/archtest/arch_test.go -> <root>
+	root := filepath.Dir(filepath.Dir(filepath.Dir(file)))
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Fatalf("archtest: repo root %q does not contain go.mod: %v", root, err)
+	}
+	return root
+}
+
+// importPathForFile converts an absolute .go file path under root to its
+// module import path (module is "ritastar", see go.mod).
+func importPathForFile(root, absPath string) string {
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil {
+		return absPath
+	}
+	dir := filepath.Dir(rel)
+	if dir == "." {
+		return "ritastar"
+	}
+	return "ritastar/" + filepath.ToSlash(dir)
+}
+
+// sliceOf returns the feature slice for an import path under
+// ritastar/internal/features/<slice>/..., or "" if the path is not in a
+// feature slice.
+func sliceOf(importPath string) string {
+	const prefix = "ritastar/internal/features/"
+	rest, ok := strings.CutPrefix(importPath, prefix)
+	if !ok {
+		return ""
+	}
+	slice, _, _ := strings.Cut(rest, "/")
+	return slice
+}
+
+// isPkgImport reports whether path is under ritastar/pkg/.
+func isPkgImport(path string) bool {
+	return strings.HasPrefix(path, "ritastar/pkg/")
+}
+
+// isInternalImport reports whether path is under ritastar/internal/.
+func isInternalImport(path string) bool {
+	return strings.HasPrefix(path, "ritastar/internal/")
+}
+
+// walkGoFiles visits every .go file under root (excluding .git).
+func walkGoFiles(t *testing.T, root string, fn func(absPath string)) {
+	t.Helper()
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "vendor" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") {
+			fn(path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("archtest: walk repo: %v", err)
+	}
+}
+
+// parseImports returns the import paths declared in a .go file.
+func parseImports(t *testing.T, fset *token.FileSet, absPath string) []string {
+	t.Helper()
+	f, err := parser.ParseFile(fset, absPath, nil, parser.ImportsOnly)
+	if err != nil {
+		t.Fatalf("archtest: parse %s: %v", absPath, err)
+	}
+	paths := make([]string, 0, len(f.Imports))
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			t.Fatalf("archtest: unquote import in %s: %v", absPath, err)
+		}
+		paths = append(paths, p)
+	}
+	return paths
+}
+
+// relDisplay renders absPath relative to root for readable failures.
+func relDisplay(root, absPath string) string {
+	rel, err := filepath.Rel(root, absPath)
+	if err != nil {
+		return absPath
+	}
+	return rel
+}
+
+// TestPkgNeverImportsInternal enforces invariant 1a: ritastar/pkg/...
+// never imports ritastar/internal/... (pkg must stay usable without
+// reaching into internal implementation details).
+func TestPkgNeverImportsInternal(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	walkGoFiles(t, root, func(absPath string) {
+		importer := importPathForFile(root, absPath)
+		if !isPkgImport(importer) {
+			return
+		}
+		for _, imp := range parseImports(t, fset, absPath) {
+			if isInternalImport(imp) {
+				t.Errorf("%s (%s) imports %q: invariant violated — ritastar/pkg/... must never import ritastar/internal/... (see AGENTS.md, pkg/ vs internal/)",
+					relDisplay(root, absPath), importer, imp)
+			}
+		}
+	})
+}
+
+// TestFeatureSliceDependencyDirection enforces invariant 1b–1d:
+//
+//   - internal/features/common/... never imports features/auth or any
+//     domain slice (common is shared layout/theme plumbing only).
+//   - internal/features/auth/... never imports a domain slice.
+//   - A domain slice (any slice other than common/auth) never imports
+//     a sibling domain slice directly. Importing common (and, for
+//     board, auth's policy helpers such as RequirePolicy/CanMutate) is
+//     allowed: auth is the shared identity slice, not a domain peer.
+//     Subpackages of the same slice (e.g. board/pages) are allowed.
+//
+// Test files (*_test.go) are checked too: a test-only import of a
+// sibling slice would still create a compile-time coupling the
+// invariant exists to prevent.
+func TestFeatureSliceDependencyDirection(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	walkGoFiles(t, root, func(absPath string) {
+		importer := importPathForFile(root, absPath)
+		importerSlice := sliceOf(importer)
+		if importerSlice == "" {
+			return
+		}
+		for _, imp := range parseImports(t, fset, absPath) {
+			impSlice := sliceOf(imp)
+			if impSlice == "" || impSlice == importerSlice {
+				continue
+			}
+			switch importerSlice {
+			case "common":
+				t.Errorf("%s (%s) imports %q: invariant violated — internal/features/common/... must never import features/auth or domain slices such as board (common is shared plumbing only; see AGENTS.md)",
+					relDisplay(root, absPath), importer, imp)
+			case "auth":
+				// common is shared plumbing (layouts/theme), not a
+				// domain slice, so auth -> common is legitimate.
+				if impSlice != "common" {
+					t.Errorf("%s (%s) imports %q: invariant violated — internal/features/auth/... must never import domain slices (auth is the shared identity slice; domain slices depend on auth, not vice versa; see AGENTS.md)",
+						relDisplay(root, absPath), importer, imp)
+				}
+			default:
+				// Domain slice: common and auth are legitimate shared
+				// dependencies; any other slice is a sibling domain slice.
+				if impSlice != "common" && impSlice != "auth" {
+					t.Errorf("%s (%s) imports %q: invariant violated — domain slice %q must not import sibling domain slice %q directly (see AGENTS.md feature-slice layering)",
+						relDisplay(root, absPath), importer, imp, importerSlice, impSlice)
+				}
+			}
+		}
+	})
+}
+
+// writeHelperPrefixes lists zz (sqlc) helper name prefixes that mutate
+// SQLite read-model tables. Read-only helpers (OnceGet*, OnceRead*,
+// OnceCount*, OnceList*) are deliberately not matched.
+var writeHelperPrefixes = []string{
+	"OnceApply",
+	"OnceCreate",
+	"OnceAppend",
+	"OnceDelete",
+	"OnceReset",
+	"OnceUpdate",
+	"OnceUpsert",
+	"OnceClear",
+	"OnceCommit",
+	"OnceSave",
+	"OnceTrim",
+}
+
+// isWriteHelperCall reports whether a selector call name is a SQLite
+// write helper forbidden in handlers.go files.
+func isWriteHelperCall(sel string) bool {
+	if sel == "WriteTX" || sel == "WriteBatchTX" {
+		return true
+	}
+	for _, p := range writeHelperPrefixes {
+		if strings.HasPrefix(sel, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestHandlersNeverCallSQLiteWrites enforces invariant 2: handlers.go
+// files inside internal/features/* must not call SQLite write helpers
+// (WriteTX, WriteBatchTX, zz.OnceApply*/OnceCreate*/OnceAppend*/
+// OnceDelete*/OnceReset* and other mutating Once* helpers). Read-only
+// lookups such as ReadTX + zz.OnceGetUserById remain allowed. Writes
+// belong in service.go behind rita commands (es.Decide) — see AGENTS.md
+// invariant 1 (CQRS Write vs. Read Separation).
+//
+// The check is AST-based: it flags actual selector calls (x.Name(...))
+// rather than comments or string literals mentioning the helpers.
+func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	featuresDir := filepath.Join(root, "internal", "features")
+	fset := token.NewFileSet()
+
+	var handlerFiles []string
+	err := filepath.WalkDir(featuresDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Name() == "handlers.go" {
+			handlerFiles = append(handlerFiles, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("archtest: walk features: %v", err)
+	}
+	sort.Strings(handlerFiles)
+	if len(handlerFiles) == 0 {
+		t.Fatalf("archtest: no handlers.go files found under %s — invariant 2 would be vacuous", featuresDir)
+	}
+
+	for _, absPath := range handlerFiles {
+		f, err := parser.ParseFile(fset, absPath, nil, 0)
+		if err != nil {
+			t.Fatalf("archtest: parse %s: %v", absPath, err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if isWriteHelperCall(sel.Sel.Name) {
+				pos := fset.Position(sel.Pos())
+				t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+					relDisplay(root, absPath), pos.Line, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+}
+
+// TestCompressionImportAllowlist enforces invariant 3: only
+// internal/datastarstream and internal/middleware/compression.go may
+// import github.com/CAFxX/httpcompression. SSE handlers must go through
+// datastarstream so compression negotiation stays inside the SSE
+// stream (wrapping an SSE handler with httpcompression would break
+// flushing / double-compress).
+func TestCompressionImportAllowlist(t *testing.T) {
+	t.Parallel()
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	const forbidden = "github.com/CAFxX/httpcompression"
+	walkGoFiles(t, root, func(absPath string) {
+		importer := importPathForFile(root, absPath)
+		allowed := importer == "ritastar/internal/datastarstream" ||
+			relDisplay(root, absPath) == "internal/middleware/compression.go"
+		if allowed {
+			return
+		}
+		for _, imp := range parseImports(t, fset, absPath) {
+			if imp == forbidden {
+				t.Errorf("%s (%s) imports %q: invariant violated — only internal/datastarstream and internal/middleware/compression.go may import %q (SSE compression invariant; route SSE through datastarstream.NewSSE instead of wrapping with httpcompression; see AGENTS.md)",
+					relDisplay(root, absPath), importer, imp, imp)
+			}
+		}
+	})
+}
+
+// TestEveryPOSTRouteHasLimitClass enforces invariant 4: walking
+// router.InspectRoutes, every POST route except the explicitly
+// allowlisted dev-only POST /reload must have a non-ClassExempt
+// LimitPolicy classification (ClassifyRoute). The router is built in
+// both dev and prod modes so dev-only routes are covered too; /reload
+// only exists in dev mode and is the single allowlisted exception.
+func TestEveryPOSTRouteHasLimitClass(t *testing.T) {
+	t.Parallel()
+	log := slog.New(slog.DiscardHandler)
+
+	build := func(env string) http.Handler {
+		t.Helper()
+		h, err := router.New(router.Options{
+			Config:   config.Config{Env: env},
+			BootID:   "boot-archtest",
+			Board:    board.NewService(nil, nil, log),
+			Auth:     auth.NewService(nil, log, auth.WithHashParams(auth.TestHashParams())),
+			Sessions: scs.New(),
+			Logger:   log,
+		})
+		if err != nil {
+			t.Fatalf("archtest: router.New(env=%s): %v", env, err)
+		}
+		return h
+	}
+
+	// Explicit allowlist: dev-only routes exempt from limit
+	// classification. Keep this list tiny and justified.
+	allowlisted := map[string]string{
+		"POST /reload": "dev-only hot-reload trigger (mountDevReload); loopback dev tooling, not a production mutation endpoint",
+	}
+
+	seenPOST := map[string]bool{}
+	for _, env := range []string{string(config.EnvProd), string(config.EnvDev)} {
+		routes, err := router.InspectRoutes(build(env))
+		if err != nil {
+			t.Fatalf("archtest: InspectRoutes(env=%s): %v", env, err)
+		}
+		for _, rt := range routes {
+			if rt.Method != http.MethodPost {
+				continue
+			}
+			key := rt.Method + " " + rt.Path
+			seenPOST[key] = true
+			if _, ok := allowlisted[key]; ok {
+				continue
+			}
+			if rt.Class == middleware.ClassExempt {
+				t.Errorf("route %s (env=%s) classifies as %v: invariant violated — every POST route except allowlisted dev-only /reload must have a non-ClassExempt limit classification; classify it in middleware.ClassifyRoute (internal/middleware/limits.go) (see AGENTS.md route limit classification)",
+					key, env, rt.Class)
+			}
+		}
+	}
+
+	// Guard against a vacuous pass: the real mutation POSTs must have
+	// been seen, and the allowlist entry must still exist in dev mode.
+	for _, want := range []string{
+		"POST /login",
+		"POST /register",
+		"POST /logout",
+		"POST /board/items",
+		"POST /board/replay",
+		"POST /reload",
+	} {
+		if !seenPOST[want] {
+			t.Errorf("archtest: expected POST route %q was not observed in InspectRoutes output (dev+prod); route table changed — update this guard and ClassifyRoute together", want)
+		}
+	}
+	for key := range allowlisted {
+		if !seenPOST[key] {
+			t.Errorf("archtest: allowlisted route %q no longer exists; remove it from the allowlist in internal/archtest/arch_test.go", key)
+		}
+	}
+}
+
+// TestZZWriteHelperClassifier pins the write-helper classifier so a
+// future rename cannot silently widen/narrow invariant 2. Read-only
+// helpers used by current handlers (OnceGetUserById) must stay allowed.
+func TestZZWriteHelperClassifier(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"WriteTX", "WriteBatchTX",
+		"OnceApplyItemCreated", "OnceCreateUser", "OnceAppendEventLog",
+		"OnceDeleteItem", "OnceResetProjectionCheckpoint",
+		"OnceUpdateItem", "OnceUpsertItem", "OnceClearItems",
+		"OnceCommitSession", "OnceSaveProjectionCheckpoint", "OnceTrimEventLog",
+	} {
+		if !isWriteHelperCall(name) {
+			t.Errorf("isWriteHelperCall(%q) = false, want true (write helper)", name)
+		}
+	}
+	for _, name := range []string{
+		"ReadTX",
+		"OnceGetUserById", "OnceGetUserByEmail",
+		"OnceReadAllItems", "OnceCountUsers", "OnceListItems",
+	} {
+		if isWriteHelperCall(name) {
+			t.Errorf("isWriteHelperCall(%q) = true, want false (read-only helper must remain allowed in handlers.go)", name)
+		}
+	}
+}
