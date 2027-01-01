@@ -2192,6 +2192,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 	}
 
 	formClientID := ""
+	formClientIDPreserved := false
 	formReplacementID := ""
 	if access >= boardAccessMember {
 		formClientID = uuid.New().String()
@@ -2199,6 +2200,7 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 	}
 	if opts.formClientID != nil && *opts.formClientID != "" {
 		formClientID = *opts.formClientID
+		formClientIDPreserved = true
 	}
 
 	return pages.IndexProps{
@@ -2210,22 +2212,23 @@ func (h *Handlers) buildIndexProps(ctx context.Context, opts indexRenderOpts) (p
 			AuthEnabled: authEnabled,
 			User:        navUserFromContext(ctx),
 		},
-		Board:             view,
-		BoardHTML:         boardHTML,
-		BoardDigest:       boardDigest,
-		BoardSeq:          boardSeq,
-		BoardGen:          boardGen,
-		BoardSrc:          boardSrc,
-		AuthEnabled:       authEnabled,
-		CanMutate:         access >= boardAccessMember,
-		Actor:             opts.actor,
-		HasSavedActor:     opts.hasSavedActor,
-		FormTitle:         opts.formTitle,
-		FormActor:         opts.formActor,
-		FormClientID:      formClientID,
-		FormReplacementID: formReplacementID,
-		TitleError:        opts.titleError,
-		FormConflict:      opts.formConflict,
+		Board:                 view,
+		BoardHTML:             boardHTML,
+		BoardDigest:           boardDigest,
+		BoardSeq:              boardSeq,
+		BoardGen:              boardGen,
+		BoardSrc:              boardSrc,
+		AuthEnabled:           authEnabled,
+		CanMutate:             access >= boardAccessMember,
+		Actor:                 opts.actor,
+		HasSavedActor:         opts.hasSavedActor,
+		FormTitle:             opts.formTitle,
+		FormActor:             opts.formActor,
+		FormClientID:          formClientID,
+		FormClientIDPreserved: formClientIDPreserved,
+		FormReplacementID:     formReplacementID,
+		TitleError:            opts.titleError,
+		FormConflict:          opts.formConflict,
 	}, nil
 }
 

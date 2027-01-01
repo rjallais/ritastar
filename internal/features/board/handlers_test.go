@@ -629,10 +629,13 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		`if ($_boardError === 'Could not confirm the delete. Check the board or try again.' || $_boardError === 'Could not confirm the update. Check the board or try again.' || $_boardError === 'Request is too large to send. Shorten the actor name and try again.' || $_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = '';`,
 		`if (el._unresolvedSubmit.conflict) { $_submitConflict = true; return; }`,
 		`if (currentEpoch !== '' && el._unresolvedSubmit.epoch !== currentEpoch) { el._unresolvedSubmit.conflict = true; $_submitConflict = true; $_submitStale = el._unresolvedSubmit.epoch;`,
+		`if (hi && hi.value && hi.hasAttribute('data-preserved') && formEpoch !== '' && currentEpoch !== '' && formEpoch !== currentEpoch) { el._unresolvedSubmit = { id: hi.value, key: k, epoch: formEpoch, conflict: true }; $_submitConflict = true; $_submitStale = formEpoch;`,
+		`if (hi && !canReuseID) { hi.defaultValue = ''; hi.value = ''; hi.removeAttribute('data-preserved'); }`,
+		`if (hi) { hi.defaultValue = ''; hi.value = ''; hi.removeAttribute('data-preserved'); } const he = d.el.elements.namedItem('epoch');`,
 		`if (k !== el._unresolvedSubmit.key) { $_submitConflict = true;`,
 		`data-show="$_submitConflict && ($_submitStale === '' || ($_boardEpoch !== '' && $_boardEpoch !== $_submitStale))"`,
 		`data-show="$_submitStale !== ''"`,
-		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) { hi.defaultValue = ''; hi.value = ''; } const he = f.elements.namedItem('epoch'); const regionEpoch = document.getElementById('board-region')?.dataset.epoch ?? ''; if (he && regionEpoch !== '') { he.defaultValue = regionEpoch; he.value = regionEpoch; } } $_submitConflict = false; $_submitStale = ''; $_error = ''; if ($_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = ''; f?.requestSubmit();`,
+		`const f = el.form; if (f) { f._unresolvedSubmit = undefined; const hi = f.elements.namedItem('clientId'); if (hi) { hi.defaultValue = ''; hi.value = ''; hi.removeAttribute('data-preserved'); } const he = f.elements.namedItem('epoch'); const regionEpoch = document.getElementById('board-region')?.dataset.epoch ?? ''; if (he && regionEpoch !== '') { he.defaultValue = regionEpoch; he.value = regionEpoch; } } $_submitConflict = false; $_submitStale = ''; $_error = ''; if ($_boardError === 'The board source changed. Reload the page to see current items.') $_boardError = ''; f?.requestSubmit();`,
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("rendered HTML missing %q", want)
@@ -668,6 +671,39 @@ func TestBoardTemplatesRenderFocusAndPendingAttributes(t *testing.T) {
 		t.Fatal("rendered delete form missing native submit fallback that hides after initialization")
 	}
 	nativeHTML := html
+	props.FormClientID = "fresh-unused-id"
+	props.FormClientIDPreserved = false
+	props.FormConflict = false
+	buf.Reset()
+	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.Index fresh clientId render: %v", err)
+	}
+	if freshHTML := buf.String(); !strings.Contains(freshHTML, `<input type="hidden" name="clientId" value="fresh-unused-id">`) || strings.Contains(freshHTML, `data-preserved="true"`) {
+		t.Fatal("fresh pre-minted clientId must not carry data-preserved")
+	}
+	props.FormClientID = "preserved-conflict-id"
+	props.FormClientIDPreserved = false
+	props.FormConflict = true
+	buf.Reset()
+	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.Index conflict clientId render: %v", err)
+	}
+	if !strings.Contains(buf.String(), `<input type="hidden" name="clientId" value="preserved-conflict-id" data-preserved="true">`) {
+		t.Fatal("conflict clientId must carry data-preserved")
+	}
+	props.FormClientID = "preserved-validation-id"
+	props.FormClientIDPreserved = true
+	props.FormConflict = false
+	buf.Reset()
+	if err := pages.Index(props).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("pages.Index validation clientId render: %v", err)
+	}
+	if !strings.Contains(buf.String(), `<input type="hidden" name="clientId" value="preserved-validation-id" data-preserved="true">`) {
+		t.Fatal("preserved validation clientId must carry data-preserved")
+	}
+	props.FormClientID = ""
+	props.FormClientIDPreserved = false
+	props.FormConflict = false
 	props.Board.CanReplay = true
 	props.Board.ReplayFailed = true
 	buf.Reset()
@@ -1006,8 +1042,8 @@ func TestRespondValidationErrorSanitizesInvalidUTF8Draft(t *testing.T) {
 	if !strings.Contains(body, `value="`+wantTitle+`"`) {
 		t.Fatalf("expected sanitized draft %q in input value", wantTitle)
 	}
-	if !strings.Contains(body, `name="clientId" value="`+clientID+`"`) {
-		t.Fatalf("validation response did not preserve client ID %q", clientID)
+	if !strings.Contains(body, `name="clientId" value="`+clientID+`" data-preserved="true"`) {
+		t.Fatalf("validation response did not preserve client ID %q with data-preserved", clientID)
 	}
 	if !strings.Contains(body, `<input type="hidden" name="epoch" value="`+epochStr+`">`) {
 		t.Fatalf("validation response did not preserve source epoch %q", epochStr)
@@ -2273,6 +2309,9 @@ func TestCreateItemCrossStreamEpochContractHTTP(t *testing.T) {
 			t.Fatalf("GET / on stream A missing %q", want)
 		}
 	}
+	if strings.Contains(bodyA, `data-preserved="true"`) {
+		t.Fatal("ordinary GET / must not mark pre-minted clientId as data-preserved")
+	}
 
 	// clientId without epoch and invalid/empty epoch return 400 in both modes.
 	if rec := postForm("title=NoEpoch&clientId=cid-missing-epoch"); rec.Code != http.StatusBadRequest {
@@ -2322,8 +2361,10 @@ func TestCreateItemCrossStreamEpochContractHTTP(t *testing.T) {
 		t.Fatalf("same-stream conflict status = %d, want 409", conflictRec.Code)
 	}
 	conflictBody := conflictRec.Body.String()
-	if !strings.Contains(conflictBody, `<input type="hidden" name="epoch" value="`+epochAStr+`">`) || !strings.Contains(conflictBody, `name="newSubmission"`) {
-		t.Fatalf("same-stream 409 HTML missing preserved epoch %s or newSubmission button", epochAStr)
+	if !strings.Contains(conflictBody, `<input type="hidden" name="clientId" value="cid-a" data-preserved="true">`) ||
+		!strings.Contains(conflictBody, `<input type="hidden" name="epoch" value="`+epochAStr+`">`) ||
+		!strings.Contains(conflictBody, `name="newSubmission"`) {
+		t.Fatalf("same-stream 409 HTML missing preserved clientId, epoch %s, or newSubmission button", epochAStr)
 	}
 
 	// Replace stream A -> B and restart service so StreamEpoch advances to epochB.
