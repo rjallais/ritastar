@@ -33,6 +33,7 @@ type renderedBoard struct {
 	Seq    uint64
 	Gen    uint64
 	Src    uint64
+	Epoch  uint64
 }
 
 func (r renderedBoard) cachedBytes() int { return len(r.HTML) }
@@ -57,6 +58,7 @@ func renderBoardRegion(ctx context.Context, view pages.BoardView, gen, src uint6
 		Seq:    view.CheckpointSeq,
 		Gen:    gen,
 		Src:    src,
+		Epoch:  view.StreamEpoch,
 	}, nil
 }
 

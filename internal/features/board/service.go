@@ -41,9 +41,14 @@ var ErrReplayPending = errors.New("board replay is still catching up")
 // because no verified projection consumer is currently available to apply it.
 var ErrProjectorUnavailable = errors.New("board projector is unavailable")
 
-// ErrStaleEpoch is returned when a row command targets a stream epoch that
-// no longer matches the board's current event stream.
+// ErrStaleEpoch is returned when an epoch-fenced command targets a stream epoch
+// that no longer matches the board's current event stream.
 var ErrStaleEpoch = errors.New("board source changed; reload to see current items")
+
+// ErrEpochRequired is returned when a client-ID create/retry request omits the
+// source stream epoch needed to distinguish stale cross-stream retries from
+// fresh creates after stream replacement.
+var ErrEpochRequired = errors.New("board source epoch is required for client-ID create requests")
 
 // errReactorIdentityMismatch marks a bind attempt whose stream identity
 // does not match the identity validated by startLocked's preflight. It is
@@ -87,6 +92,16 @@ type Snapshot struct {
 	Items         []*zz.ItemModel
 	Events        []*zz.EventLogModel
 	CheckpointSeq uint64
+}
+
+// CreateResult reports the outcome of a board item creation or idempotent retry.
+// On domain validation, conflict, or stale-epoch errors, Epoch still carries the
+// stream epoch observed when the decision was evaluated.
+type CreateResult struct {
+	ID       string
+	Synced   bool
+	Appended bool
+	Epoch    uint64
 }
 
 // ActiveCount returns the number of incomplete items in the snapshot.
@@ -947,6 +962,13 @@ func (s *Service) Broadcaster() *Broadcaster {
 	return s.hub
 }
 
+// StreamEpoch returns the current event-stream source epoch. It advances only
+// on verified stream replacement, never on durable consumer recreation or
+// same-stream replay.
+func (s *Service) StreamEpoch() uint64 {
+	return s.streamEpoch.Load()
+}
+
 // Snapshot reads the current projected board items, recent event log, and checkpoint sequence.
 func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 	var snap Snapshot
@@ -977,45 +999,55 @@ func (s *Service) Snapshot(ctx context.Context) (Snapshot, error) {
 // CreateItem validates and records a new item through Rita, returning its
 // generated ID and whether the SQLite projection caught up within the bounded wait.
 func (s *Service) CreateItem(ctx context.Context, title, actor string) (string, bool, error) {
-	id, synced, _, err := s.CreateItemWithID(ctx, "", title, actor, false)
-	return id, synced, err
+	res, err := s.CreateItemWithAccount(ctx, "", title, actor, "", false, nil)
+	return res.ID, res.Synced, err
 }
 
 // CreateItemWithID is like CreateItem, but uses clientID when it is a valid
 // item ID so retrying an unconfirmed submission returns the original item
-// instead of appending a duplicate. actorExplicit indicates whether the
-// actor was explicitly part of the submitted command: for an idempotent
-// retry, an implicit current preference reuses the original event actor,
-// while an explicit actor change conflicts. The third result reports
-// whether this call newly appended the item (false for an idempotent
-// acknowledgment), so callers can avoid side effects such as saving the
-// actor preference on a retry.
-func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string, actorExplicit bool) (string, bool, bool, error) {
-	return s.CreateItemWithAccount(ctx, clientID, title, actor, "", actorExplicit)
+// instead of appending a duplicate. A non-empty clientID requires a non-nil
+// expectedEpoch (returning ErrEpochRequired otherwise) so stale cross-stream
+// retries can be distinguished from fresh creates after stream replacement.
+// actorExplicit indicates whether the actor was explicitly part of the
+// submitted command: for an idempotent retry, an implicit current preference
+// reuses the original event actor, while an explicit actor change conflicts.
+// CreateResult.Appended reports whether this call newly appended the item
+// (false for an idempotent acknowledgment), so callers can avoid side effects
+// such as saving the actor preference on a retry.
+func (s *Service) CreateItemWithID(ctx context.Context, clientID, title, actor string, actorExplicit bool, expectedEpoch *uint64) (CreateResult, error) {
+	return s.CreateItemWithAccount(ctx, clientID, title, actor, "", actorExplicit, expectedEpoch)
 }
 
 // CreateItemWithAccount is like CreateItemWithID, but also binds authenticated
 // accountID to the created item so idempotent retries match by account ID
 // rather than display name alone.
-func (s *Service) CreateItemWithAccount(ctx context.Context, clientID, title, actor, accountID string, actorExplicit bool) (string, bool, bool, error) {
+func (s *Service) CreateItemWithAccount(ctx context.Context, clientID, title, actor, accountID string, actorExplicit bool, expectedEpoch *uint64) (CreateResult, error) {
 	id := uuid.New().String()
 	idempotent := false
 	if clientID != "" {
 		if !IsValidItemID(clientID) {
-			return "", false, false, ErrInvalidItemID
+			return CreateResult{}, ErrInvalidItemID
+		}
+		if expectedEpoch == nil {
+			return CreateResult{}, ErrEpochRequired
 		}
 		id = clientID
 		idempotent = true
 	}
-	_, synced, _, appended, err := s.decideWithDuplicateCreate(ctx, id, &CmdCreateItem{
+	_, synced, epoch, appended, err := s.decideWithDuplicateCreate(ctx, id, &CmdCreateItem{
 		Title:     title,
 		Actor:     actor,
 		AccountID: accountID,
-	}, nil, idempotent, actorExplicit)
+	}, expectedEpoch, idempotent, actorExplicit)
 	if err != nil {
-		return "", false, false, err
+		return CreateResult{Epoch: epoch}, err
 	}
-	return id, synced, appended, nil
+	return CreateResult{
+		ID:       id,
+		Synced:   synced,
+		Appended: appended,
+		Epoch:    epoch,
+	}, nil
 }
 
 // ToggleItem sets completion on an existing item through Rita, returning
@@ -1717,6 +1749,9 @@ func (s *Service) decideWithDuplicateCreate(
 	var lastErr error
 	for range maxDecideTries {
 		sourceEpoch := s.streamEpoch.Load()
+		if expectedEpoch != nil && sourceEpoch != *expectedEpoch {
+			return 0, false, sourceEpoch, false, ErrStaleEpoch
+		}
 		agg := &ItemAggregate{ID: itemID}
 		model := rita.NewModel(agg)
 		evolveSeq, err := s.es.Evolve(decideCtx, model, rita.WithFilters(EntityID(itemID)))
@@ -2063,6 +2098,9 @@ func (s *Service) decideWithDuplicateCreate(
 		lastErr = err
 	}
 
+	if currentEpoch := s.streamEpoch.Load(); expectedEpoch != nil && currentEpoch != *expectedEpoch {
+		return 0, false, currentEpoch, false, ErrStaleEpoch
+	}
 	return 0, false, s.streamEpoch.Load(), false, fmt.Errorf("optimistic concurrency retry exhausted: %w", lastErr)
 }
 
