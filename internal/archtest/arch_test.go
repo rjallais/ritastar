@@ -46,7 +46,12 @@ import (
 
 // repoRoot locates the repository root from this test file's path.
 // Using runtime.Caller keeps the test working regardless of the
-// working directory `go test` runs in.
+// working directory `go test` runs in. With -trimpath (or
+// GOFLAGS=-trimpath) runtime.Caller instead yields a module-relative
+// path such as "ritastar/internal/archtest/arch_test.go", whose
+// three-fold parent is not the checkout root; in that case (and
+// whenever the caller-derived root has no go.mod) fall back to
+// walking upward from the test working directory to find go.mod.
 func repoRoot(t *testing.T) string {
 	t.Helper()
 	_, file, _, ok := runtime.Caller(0)
@@ -55,10 +60,32 @@ func repoRoot(t *testing.T) string {
 	}
 	// <root>/internal/archtest/arch_test.go -> <root>
 	root := filepath.Dir(filepath.Dir(filepath.Dir(file)))
-	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
-		t.Fatalf("archtest: repo root %q does not contain go.mod: %v", root, err)
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+		return root
 	}
-	return root
+	if wd, err := os.Getwd(); err == nil {
+		if found, ok := findRepoRootUpward(wd); ok {
+			return found
+		}
+	}
+	t.Fatalf("archtest: repo root %q does not contain go.mod and no go.mod found walking up from the test working directory", root)
+	return ""
+}
+
+// findRepoRootUpward walks up from start looking for a directory
+// containing go.mod.
+func findRepoRootUpward(start string) (string, bool) {
+	dir := start
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
+			return dir, true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false
+		}
+		dir = parent
+	}
 }
 
 // importPathForFile converts an absolute .go file path under root to its
@@ -254,6 +281,90 @@ func isWriteHelperCall(sel string) bool {
 	return false
 }
 
+// mutatingVerbs lists the bare (non-Once) zz constructor verb prefixes
+// that prepare or execute a mutating statement, e.g.
+// zz.ApplyItemDeleted(tx).Run(params) or zz.CreateUser(tx). Read-only
+// constructors (Get*, List*, Find*, Count*, Read*) are not matched.
+// These are only forbidden when accessed through the zz import (see
+// isZZMutatingConstructor): the same verb prefixes on other receivers
+// are legitimate in handlers (strings.TrimSpace,
+// service.CreateItemWithAccount, ...).
+var mutatingVerbs = []string{
+	"Apply",
+	"Create",
+	"Append",
+	"Delete",
+	"Reset",
+	"Update",
+	"Upsert",
+	"Clear",
+	"Commit",
+	"Save",
+	"Trim",
+}
+
+// isZZMutatingConstructor reports whether sel is a mutating zz
+// (sqlc-gen-zombiezen) helper: either a Once<Verb>* one-shot helper
+// or a bare <Verb>* prepared-statement constructor (whose Run method
+// executes the write, as in zz.ApplyItemDeleted(tx).Run(params),
+// equivalent to zz.OnceApplyItemDeleted(tx, params)). Read-only
+// constructors (Get*, List*, Find*, Count*, Read*) return false.
+func isZZMutatingConstructor(sel string) bool {
+	if isWriteHelperCall(sel) {
+		return true
+	}
+	for _, v := range mutatingVerbs {
+		if strings.HasPrefix(sel, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// zzImportAliases returns the local names bound to
+// ritastar/internal/db/zz in f (the default "zz" when unaliased) and
+// whether zz is dot-imported (calls then appear as plain identifiers).
+func zzImportAliases(f *ast.File) (map[string]bool, bool) {
+	aliases := map[string]bool{}
+	dot := false
+	for _, imp := range f.Imports {
+		p, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || p != "ritastar/internal/db/zz" {
+			continue
+		}
+		if imp.Name == nil {
+			aliases["zz"] = true
+		} else if imp.Name.Name == "." {
+			dot = true
+		} else if imp.Name.Name != "_" {
+			aliases[imp.Name.Name] = true
+		}
+	}
+	return aliases, dot
+}
+
+// forbiddenHandlerCallName returns the offending helper name if call
+// is a forbidden SQLite write in a handlers.go file: a WriteTX /
+// Once<Verb>* selector call anywhere, or a mutating zz constructor
+// accessed through the zz import (including prepared-statement
+// constructors whose Run executes the write).
+func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool) (string, bool) {
+	switch fun := call.Fun.(type) {
+	case *ast.SelectorExpr:
+		if isWriteHelperCall(fun.Sel.Name) {
+			return fun.Sel.Name, true
+		}
+		if id, ok := fun.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(fun.Sel.Name) {
+			return fun.Sel.Name, true
+		}
+	case *ast.Ident:
+		if dotZZ && isZZMutatingConstructor(fun.Name) {
+			return fun.Name, true
+		}
+	}
+	return "", false
+}
+
 // TestHandlersNeverCallSQLiteWrites enforces invariant 2: handlers.go
 // files inside internal/features/* must not call SQLite write helpers
 // (WriteTX, WriteBatchTX, zz.OnceApply*/OnceCreate*/OnceAppend*/
@@ -296,19 +407,16 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 		if err != nil {
 			t.Fatalf("archtest: parse %s: %v", absPath, err)
 		}
+		zzAliases, dotZZ := zzImportAliases(f)
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
 				return true
 			}
-			sel, ok := call.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			if isWriteHelperCall(sel.Sel.Name) {
-				pos := fset.Position(sel.Pos())
-				t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
-					relDisplay(root, absPath), pos.Line, sel.Sel.Name)
+			if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ); bad {
+				pos := fset.Position(call.Pos())
+				t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+					relDisplay(root, absPath), pos.Line, name)
 			}
 			return true
 		})
@@ -455,5 +563,79 @@ func TestZZWriteHelperClassifier(t *testing.T) {
 		if isWriteHelperCall(name) {
 			t.Errorf("isWriteHelperCall(%q) = true, want false (read-only helper must remain allowed in handlers.go)", name)
 		}
+	}
+	// Bare prepared-statement constructors accessed through zz are
+	// mutating too: zz.ApplyItemDeleted(tx).Run(p) executes the same
+	// DELETE as zz.OnceApplyItemDeleted(tx, p). Their read-only
+	// counterparts must stay allowed.
+	for _, name := range []string{
+		"ApplyItemDeleted", "ApplyItemCreated", "CreateUser",
+		"AppendEventLog", "DeleteItem", "ResetProjectionCheckpoint",
+		"UpdateItem", "UpsertUser", "ClearItems",
+		"CommitSession", "SaveProjectionCheckpoint", "TrimEventLog",
+	} {
+		if !isZZMutatingConstructor(name) {
+			t.Errorf("isZZMutatingConstructor(%q) = false, want true (mutating zz constructor)", name)
+		}
+	}
+	for _, name := range []string{
+		"GetUserById", "GetUserByEmail", "ListItems",
+		"FindSession", "CountUsers", "ReadAllItems",
+	} {
+		if isZZMutatingConstructor(name) {
+			t.Errorf("isZZMutatingConstructor(%q) = true, want false (read-only zz constructor must remain allowed in handlers.go)", name)
+		}
+	}
+}
+
+// TestForbiddenHandlerCallZZScoping pins the zz-scoping of the
+// prepared-statement check: a mutating constructor reached through
+// the zz import (zz.ApplyItemDeleted(tx).Run(p)) is forbidden, its
+// read-only counterpart (zz.GetUserById(tx).Run()) is allowed, and
+// lookalike verb-prefixed calls on other receivers
+// (strings.TrimSpace, service.CreateItemWithAccount) stay allowed.
+func TestForbiddenHandlerCallZZScoping(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"prepared mutating zz constructor", "zz.ApplyItemDeleted(tx).Run(p)", []string{"ApplyItemDeleted"}},
+		{"prepared read-only zz constructor", "zz.GetUserById(tx).Run()", nil},
+		{"one-shot mutating zz helper", "zz.OnceApplyItemDeleted(tx, p)", []string{"OnceApplyItemDeleted"}},
+		{"one-shot read-only zz helper", "zz.OnceGetUserById(tx, id)", nil},
+		{"verb-prefixed service call", "h.service.CreateItemWithAccount(ctx)", nil},
+		{"verb-prefixed strings call", "strings.TrimSpace(s)", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "probe.go", src, 0)
+			if err != nil {
+				t.Fatalf("parse probe: %v", err)
+			}
+			zzAliases, dotZZ := zzImportAliases(f)
+			var got []string
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ); bad {
+					got = append(got, name)
+				}
+				return true
+			})
+			if len(got) != len(tc.want) {
+				t.Fatalf("forbidden calls = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("forbidden call %d = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }
