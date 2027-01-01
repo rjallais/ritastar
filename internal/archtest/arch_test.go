@@ -394,6 +394,83 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 	return "", false
 }
 
+// forbiddenSelectorName returns the offending helper name if expr is a
+// selector reference to a forbidden helper used as a value (a method
+// value such as store.WriteTX or zz.ApplyItemDeleted, not a direct
+// call). Read-only references (store.ReadTX, zz.GetUserById) and
+// lookalike zz type references (zz.ItemModel) return false.
+func forbiddenSelectorName(expr ast.Expr, zzAliases map[string]bool) (string, bool) {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return "", false
+	}
+	if isWriteHelperCall(sel.Sel.Name) {
+		return sel.Sel.Name, true
+	}
+	if id, ok := sel.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(sel.Sel.Name) {
+		return sel.Sel.Name, true
+	}
+	return "", false
+}
+
+// methodValueAliases collects local names bound to a forbidden helper
+// through a method-value assignment in f (write := store.WriteTX,
+// var f = zz.ApplyItemDeleted, write, other := store.WriteTX, ...).
+// Only straightforward := / var bindings whose right-hand side is a
+// single forbidden selector reference are tracked; multi-value calls
+// and reassignment after binding are out of scope for this syntactic
+// check. A later call through an alias (write(ctx, fn)) is then
+// flagged exactly like the direct call.
+func methodValueAliases(f *ast.File, zzAliases map[string]bool) map[string]string {
+	aliases := map[string]string{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			if stmt.Tok != token.DEFINE && stmt.Tok != token.ASSIGN {
+				return true
+			}
+			if len(stmt.Lhs) != len(stmt.Rhs) {
+				return true
+			}
+			for i, lhs := range stmt.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				if name, bad := forbiddenSelectorName(stmt.Rhs[i], zzAliases); bad {
+					aliases[id.Name] = name
+				}
+			}
+		case *ast.ValueSpec:
+			if len(stmt.Names) != len(stmt.Values) {
+				return true
+			}
+			for i, nameIdent := range stmt.Names {
+				if nameIdent.Name == "_" {
+					continue
+				}
+				if name, bad := forbiddenSelectorName(stmt.Values[i], zzAliases); bad {
+					aliases[nameIdent.Name] = name
+				}
+			}
+		}
+		return true
+	})
+	return aliases
+}
+
+// forbiddenHandlerSelector returns the offending helper name if node
+// is a forbidden method-value reference: a bare selector naming a
+// forbidden helper (store.WriteTX passed as a value, zz.ApplyItemDeleted
+// captured in a closure, ...). Direct calls are handled by
+// forbiddenHandlerCallName and are excluded here so each violation is
+// reported once. Parent pointers are not available during ast.Inspect,
+// so TestHandlersNeverCallSQLiteWrites collects direct-call selector
+// positions first and excludes them.
+func forbiddenHandlerSelector(expr ast.Expr, zzAliases map[string]bool) (string, bool) {
+	return forbiddenSelectorName(expr, zzAliases)
+}
+
 // TestHandlersNeverCallSQLiteWrites enforces invariant 2: handlers.go
 // files inside internal/features/* must not call SQLite write helpers
 // (WriteTX, WriteBatchTX, zz.OnceApply*/OnceCreate*/OnceAppend*/
@@ -403,7 +480,9 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 // invariant 1 (CQRS Write vs. Read Separation).
 //
 // The check is AST-based: it flags actual selector calls (x.Name(...))
-// rather than comments or string literals mentioning the helpers.
+// and method-value references (write := store.WriteTX; write(...), or a
+// bare store.WriteTX passed as a value) rather than comments or string
+// literals mentioning the helpers.
 func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 	t.Parallel()
 	root := repoRoot(t)
@@ -437,15 +516,41 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 			t.Fatalf("archtest: parse %s: %v", absPath, err)
 		}
 		zzAliases, dotZZ := zzImportAliases(f)
+		mvAliases := methodValueAliases(f, zzAliases)
+		// Positions of selector expressions already reported as direct
+		// calls, so the method-value pass does not double-report them.
+		directCallSelPos := map[token.Pos]bool{}
 		ast.Inspect(f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
+			if call, ok := n.(*ast.CallExpr); ok {
+				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+					directCallSelPos[sel.Pos()] = true
+				}
 			}
-			if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ); bad {
-				pos := fset.Position(call.Pos())
-				t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
-					relDisplay(root, absPath), pos.Line, name)
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.CallExpr:
+				if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ); bad {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+						relDisplay(root, absPath), pos.Line, name)
+				} else if id, ok := node.Fun.(*ast.Ident); ok {
+					if name, aliased := mvAliases[id.Name]; aliased {
+						pos := fset.Position(node.Pos())
+						t.Errorf("%s:%d: call to %s via method-value alias %q: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+							relDisplay(root, absPath), pos.Line, name, id.Name)
+					}
+				}
+			case *ast.SelectorExpr:
+				if directCallSelPos[node.Pos()] {
+					return true
+				}
+				if name, bad := forbiddenHandlerSelector(node, zzAliases); bad {
+					pos := fset.Position(node.Pos())
+					t.Errorf("%s:%d: method-value reference to %s: invariant violated — handlers.go must not reference SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors) even as a value; execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+						relDisplay(root, absPath), pos.Line, name)
+				}
 			}
 			return true
 		})
@@ -614,6 +719,83 @@ func TestZZWriteHelperClassifier(t *testing.T) {
 		if isZZMutatingConstructor(name) {
 			t.Errorf("isZZMutatingConstructor(%q) = true, want false (read-only zz constructor must remain allowed in handlers.go)", name)
 		}
+	}
+}
+
+// TestForbiddenHandlerMethodValues pins method-value detection for
+// invariant 2: a forbidden helper captured as a value
+// (write := store.WriteTX; write(ctx, fn)) or referenced bare
+// (_ = store.WriteTX) is flagged exactly like the direct call, while
+// read-only method values (ReadTX, zz.GetUserById) and zz type
+// references (zz.ItemModel) stay allowed.
+func TestForbiddenHandlerMethodValues(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"direct WriteTX call", "store.WriteTX(ctx, fn)", []string{"WriteTX"}},
+		{"method-value WriteTX invoked", "func() { write := store.WriteTX; _ = write(ctx, fn) }()", []string{"WriteTX", "WriteTX"}},
+		{"method-value WriteTX bare reference", "func() { _ = store.WriteTX }()", []string{"WriteTX"}},
+		{"direct ReadTX call", "store.ReadTX(ctx, fn)", nil},
+		{"method-value ReadTX invoked", "func() { read := store.ReadTX; _ = read(ctx, fn) }()", nil},
+		{"method-value zz mutating invoked", "func() { f := zz.ApplyItemDeleted; _ = f(tx) }()", []string{"ApplyItemDeleted", "ApplyItemDeleted"}},
+		{"method-value zz one-shot invoked", "func() { f := zz.OnceApplyItemDeleted; _ = f(tx, p) }()", []string{"OnceApplyItemDeleted", "OnceApplyItemDeleted"}},
+		{"method-value zz mutating bare", "func() { _ = zz.ApplyItemDeleted }()", []string{"ApplyItemDeleted"}},
+		{"method-value zz read-only invoked", "func() { f := zz.GetUserById; _ = f(tx) }()", nil},
+		{"zz type reference", "func() { _ = zz.ItemModel{} }()", nil},
+		{"var method-value WriteTX", "func() { var write = store.WriteTX; _ = write(ctx, fn) }()", []string{"WriteTX", "WriteTX"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "probe.go", src, 0)
+			if err != nil {
+				t.Fatalf("parse probe: %v", err)
+			}
+			zzAliases, dotZZ := zzImportAliases(f)
+			mvAliases := methodValueAliases(f, zzAliases)
+			directCallSelPos := map[token.Pos]bool{}
+			ast.Inspect(f, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
+						directCallSelPos[sel.Pos()] = true
+					}
+				}
+				return true
+			})
+			var got []string
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.CallExpr:
+					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ); bad {
+						got = append(got, name)
+					} else if id, ok := node.Fun.(*ast.Ident); ok {
+						if name, aliased := mvAliases[id.Name]; aliased {
+							got = append(got, name)
+						}
+					}
+				case *ast.SelectorExpr:
+					if directCallSelPos[node.Pos()] {
+						return true
+					}
+					if name, bad := forbiddenHandlerSelector(node, zzAliases); bad {
+						got = append(got, name)
+					}
+				}
+				return true
+			})
+			if len(got) != len(tc.want) {
+				t.Fatalf("forbidden = %v, want %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Errorf("forbidden %d = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
 	}
 }
 
