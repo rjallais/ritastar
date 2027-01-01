@@ -3985,3 +3985,42 @@ func TestReserveStoreReStatFailureFailsClosed(t *testing.T) {
 		t.Fatalf("root stat calls = %d, want at least 2 (fresh stat + re-stat)", got)
 	}
 }
+
+func TestCommitReservationReleaseRecordsRemovedStorePath(t *testing.T) {
+	// Not parallel: reads storeAliasMutationLog without a retention hold.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parentJS := filepath.Join(tmp, "parent", "jetstream")
+	nestedJS := filepath.Join(parentJS, "jetstream")
+	if err := os.MkdirAll(nestedJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nestedKey := nestedJS + "\x00."
+	storeReserveMu.Lock()
+	res := &storeReservation{
+		done:                  make(chan struct{}),
+		gen:                   nextReservationGenLocked(),
+		tail:                  ".",
+		resetting:             true,
+		wasReset:              true,
+		root:                  nestedJS,
+		storeDir:              parentJS,
+		jetstreamPath:         nestedJS,
+		resetRemovedStorePath: parentJS,
+	}
+	storeReservations[nestedKey] = res
+	capture := captureAliasMutationLocked(parentJS)
+	// Release without publishing (simulating a failed nested reset after RemoveAll).
+	commitReservationReleaseLocked(nestedKey, nil, false)
+	tail, tailOK := publicationAliasMutationLogTailLocked(capture)
+	storeReserveMu.Unlock()
+
+	if !tailOK || len(tail) != 1 || tail[0].target != nestedJS || tail[0].removedTarget != parentJS {
+		t.Fatalf("release alias-mutation tail = (ok=%t, %+v), want [{target:%q removedTarget:%q}]", tailOK, tail, nestedJS, parentJS)
+	}
+	if ok, _ := publicationGlobalRevProvenUnrelated(capture, parentJS, time.Now().Add(2*time.Second)); ok {
+		t.Fatal("failed nested reset release omitted resetRemovedStorePath and let parent publisher keep stale snapshot")
+	}
+}

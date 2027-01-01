@@ -681,7 +681,7 @@ func commitReservationReleaseLocked(key string, matched []string, unresolved boo
 		if unresolved {
 			bumpAliasMutationRevForTargetLocked("")
 		}
-		bumpAliasMutationRevForTargetLocked(target)
+		bumpAliasMutationRevForTargetWithRemovedLocked(target, released.resetRemovedStorePath)
 		if target != "" {
 			// The bumped entry is needed only while a watcher
 			// records this target or an admission hold pins it;

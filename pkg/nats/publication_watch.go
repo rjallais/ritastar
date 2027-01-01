@@ -247,42 +247,15 @@ func resettingCandidatesProvenUnrelated(changed []reservationSnapshot, publishKe
 	return wasResetCandidatesProvenUnrelated(proof, publishKey, publishTail, storeDir, publishJS, publishInfo, deadline)
 }
 
-// changedResettingSnapshotsLocked returns snapshots of the resetting
-// candidates in candidates that are still present in storeReservations
-// but are no longer resetting with the snapshot's resetRev (their
-// reset completed or advanced during the publication window). A
-// candidate that released entirely does not invalidate the snapshot,
-// matching the previous all-unchanged check. Callers must hold
-// storeReserveMu.
-func changedResettingSnapshotsLocked(candidates []reservationSnapshot) []reservationSnapshot {
-	var changed []reservationSnapshot
-	for _, snap := range candidates {
-		if !snap.resetting || snap.res == nil {
-			continue
-		}
-		for _, existing := range storeReservations {
-			if existing == snap.res {
-				if !existing.resetting || existing.resetRev != snap.resetRev {
-					changed = append(changed, snap)
-				}
-				break
-			}
-		}
-	}
-	return changed
-}
-
 // currentChangedResettingSnapshotsLocked returns CURRENT snapshots of
 // the resetting candidates in candidates whose resetRev advanced (or
-// whose reset completed) since the publication snapshot. Unlike
-// changedResettingSnapshotsLocked, which returns the stale snapshots,
-// each returned snapshot is captured from the live reservation under
-// the mutex, so the unrelatedness proof and its subsequent
-// revalidation compare the same state: proving distinct targets for a
-// stale snapshot while revalidating against the changed candidate
-// would always fail and exhaust the publisher retries on unrelated
-// churn (review 6534150863 Minor 5076934500). Callers must hold
-// storeReserveMu.
+// whose reset completed) since the publication snapshot. Each returned
+// snapshot is captured from the live reservation under the mutex, so
+// the unrelatedness proof and its subsequent revalidation compare the
+// same state: proving distinct targets for a stale snapshot while
+// revalidating against the changed candidate would always fail and
+// exhaust the publisher retries on unrelated churn (review 6534150863
+// Minor 5076934500). Callers must hold storeReserveMu.
 func currentChangedResettingSnapshotsLocked(candidates []reservationSnapshot) []reservationSnapshot {
 	var changed []reservationSnapshot
 	for _, snap := range candidates {
@@ -492,7 +465,7 @@ func publicationAliasKeys(publishKey, storeDir, publishJS string) ([]string, err
 // unwatchPublicationAliasesLocked(aliasKeys).
 func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (aliasKeys []string, publishJS string, revs, epochs map[string]uint64, aliasCapture aliasMutationCapture, freshInfo os.FileInfo, freshErr error, err error) {
 	_, publishTail, _ := strings.Cut(publishKey, "\x00")
-	publishJS, err = logicalJetstreamPathBounded(storeDir, deadline)
+	publishJS, err = logicalJetstreamPathBoundedScoped(storeDir, deadline, logicalJetstreamPathScope())
 	if err != nil {
 		return nil, "", nil, nil, aliasMutationCapture{}, nil, nil, errStoreBusy
 	}
@@ -647,7 +620,7 @@ func beginPublicationWatch(publishKey, storeDir string, deadline time.Time) (ali
 		// resolution runs before any lock is taken; on failure the
 		// previous attempt pre-watch is still registered and must be
 		// ended under the mutex before returning busy.
-		currentJS, jsErr := logicalJetstreamPathBounded(storeDir, deadline)
+		currentJS, jsErr := logicalJetstreamPathBoundedScoped(storeDir, deadline, logicalJetstreamPathScope())
 		if jsErr != nil {
 			storeReserveMu.Lock()
 			unwatchPublicationPreWatchLocked(publishKey, preAliasCapture)
@@ -1005,23 +978,44 @@ func publicationGlobalRevProvenUnrelatedSince(captured aliasMutationCapture, pro
 	return true, newRev
 }
 
+// pathContainsDir reports whether ancestor equals or contains path after
+// cleaning, matching on path-segment boundaries so "/data" contains
+// "/data/nested" but not "/data-other".
+func pathContainsDir(ancestor, path string) bool {
+	if ancestor == "" || path == "" {
+		return false
+	}
+	anc := filepath.Clean(ancestor)
+	p := filepath.Clean(path)
+	if !filepath.IsAbs(anc) || !filepath.IsAbs(p) {
+		return false
+	}
+	rel, err := filepath.Rel(anc, p)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 // publicationAliasTargetsProvenUnrelated proves every distinct
 // non-publishJS target in tail denotes a different live directory or
 // a confirmed-absent one. Untied entries fail closed. Filesystem
 // probes run outside storeReserveMu; callers must not hold it.
 func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publishJS string, deadline time.Time) bool {
 	seen := map[string]struct{}{}
+	removedTargets := map[string]struct{}{}
 	var targets []string
 	// appendTarget queues one bumped directory for the live
 	// comparison below. A target string-equal to publishJS is
 	// skipped only for the published child itself: the scoped
 	// revision check has already failed closed for that bump
 	// (publicationAliasRevUnchangedLocked), so it needs no live
-	// proof. A removal target string-equal to publishJS is the
-	// opposite: the reset removed the publisher's own directory,
-	// so independence can never be proven for that entry and the
-	// caller retries (or fails busy) instead of publishing a
-	// stale identity over the recreation.
+	// proof. A removal target equal to or containing publishJS is
+	// the opposite: the reset removed the publisher's own directory
+	// (possibly via recursive os.RemoveAll of an ancestor), so
+	// independence can never be proven for that entry and the caller
+	// retries (or fails busy) instead of publishing a stale identity
+	// over the recreation.
 	appendTarget := func(target string) {
 		if _, dup := seen[target]; dup {
 			return
@@ -1033,7 +1027,7 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 		if entry.target == "" {
 			return false
 		}
-		if entry.removedTarget == publishJS {
+		if entry.removedTarget != "" && (entry.removedTarget == publishJS || pathContainsDir(entry.removedTarget, publishJS)) {
 			return false
 		}
 		if entry.target != publishJS {
@@ -1041,22 +1035,53 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 		}
 		if entry.removedTarget != "" {
 			appendTarget(entry.removedTarget)
+			removedTargets[entry.removedTarget] = struct{}{}
 		}
 	}
 	probeDeadline := probeDeadlineFor(deadline)
 	for _, target := range targets {
+		// Unique scope per proof, shared between the live comparison
+		// and its missing-target fallback stat so neither can join an
+		// older unscoped leader and consume a pre-proof verdict
+		// (CodeRabbit 6542176080 Minor 5083631730).
+		proofScope := logicalJetstreamPathScope()
+		_, isRemoved := removedTargets[target]
 		_, res, err := runBoundedIdentityProbeResult(
-			// Unique scope per proof, as in
-			// wasResetCandidatesProvenUnrelated (CodeRabbit 6542176080 Minor
-			// 5083631730): never join an older leader and consume a verdict
-			// captured before this proof's window opened.
-			identityProbeKey("publication-globalrev", target+"\x00"+logicalJetstreamPathScope(), publishJS),
+			identityProbeKey("publication-globalrev", target+"\x00"+proofScope, publishJS),
 			dedupeProbePaths([]string{target, publishJS}),
 			probeDeadline,
 			func() (identityProbeResult, error) {
 				same, bothExisted, cmpErr := sameLiveFilesystemTargetStatusFn(target, publishJS)
 				if cmpErr != nil {
 					return identityProbeResult{}, cmpErr
+				}
+				if !same && isRemoved {
+					// A real (non-symlink) directory alias (e.g. a bind mount)
+					// removed via os.RemoveAll also removes descendants beneath
+					// it. Final symlinks are excluded because RemoveAll unlinks
+					// the link itself without descending into its target.
+					linfo, lerr := os.Lstat(target)
+					if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+						return identityProbeResult{}, lerr
+					}
+					if lerr == nil && linfo.IsDir() && linfo.Mode()&os.ModeSymlink == 0 {
+						dir := filepath.Clean(publishJS)
+						for {
+							parent := filepath.Dir(dir)
+							if parent == dir {
+								break
+							}
+							dir = parent
+							ancSame, _, ancErr := sameLiveFilesystemTargetStatusFn(target, dir)
+							if ancErr != nil {
+								return identityProbeResult{}, ancErr
+							}
+							if ancSame {
+								same = true
+								break
+							}
+						}
+					}
 				}
 				return identityProbeResult{same: same, bothExisted: bothExisted}, nil
 			})
@@ -1074,7 +1099,7 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 		// budget failure, a permission error, or a non-directory
 		// — also fails closed: only a confirmed os.ErrNotExist
 		// from the bounded stat proves absence.
-		info, serr := statDirForIdentityBounded(target, probeDeadline)
+		info, serr := statDirForIdentityBoundedScoped(target, probeDeadline, proofScope)
 		if serr != nil || info == nil || !info.IsDir() {
 			if serr != nil && errors.Is(serr, os.ErrNotExist) {
 				continue
@@ -1250,6 +1275,7 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 	// post-capture insertion denoting this target, invalidates the
 	// snapshot. The returned seen state is built from this fresh
 	// snapshot so the commit lock never trusts pre-probe membership.
+	preProbeCandidates := candidates
 	candidates = snapshotAliasCandidatesLocked()
 	for _, c := range candidates {
 		if _, same := sameTargetKeys[c.key]; same && c.gen > publishAliasCapture.genSeq {
@@ -1269,7 +1295,7 @@ func publicationSnapshotValidWithDeadline(publishKey, storeDir, publishJS string
 			return false, nil
 		}
 	}
-	changedResetting := changedResettingSnapshotsLocked(candidates)
+	changedResetting := currentChangedResettingSnapshotsLocked(preProbeCandidates)
 	storeReserveMu.Unlock()
 	if len(changedResetting) > 0 && !resettingCandidatesProvenUnrelated(changedResetting, publishKey, publishTail, storeDir, publishJS, publishInfo, deadline) {
 		return false, nil

@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -784,5 +785,31 @@ func TestStoreReservationKeyBoundedStalledStatFailsClosed(t *testing.T) {
 	}
 	if key != storeJS+"\x00." || info == nil || !info.IsDir() {
 		t.Fatalf("storeReservationKeyBounded = (%q, %v), want jetstream key with dir info", key, info)
+	}
+}
+
+func TestLiveAliasPathsAndSplitExistingPrefix(t *testing.T) {
+	t.Parallel()
+
+	if filepath.Separator == '/' {
+		gotStore, gotJS := liveAliasPaths("/ritastar-missing-root-xyz/store")
+		if strings.HasPrefix(gotStore, "//") || strings.HasPrefix(gotJS, "//") {
+			t.Fatalf("liveAliasPaths returned unclean double-slash paths: store=%q js=%q", gotStore, gotJS)
+		}
+		if gotStore != "/ritastar-missing-root-xyz/store" || gotJS != "/ritastar-missing-root-xyz/store/jetstream" {
+			t.Fatalf("liveAliasPaths = (%q, %q), want clean single-slash paths", gotStore, gotJS)
+		}
+	}
+
+	if sameStoreDir("ritastar-rel-a/nats", "ritastar-rel-b/nats") {
+		t.Fatal("sameStoreDir treated distinct relative paths ritastar-rel-a/nats and ritastar-rel-b/nats as equal")
+	}
+	if !sameStoreDir("ritastar-rel-a/nats", "ritastar-rel-a/nats") {
+		t.Fatal("sameStoreDir treated identical relative paths as distinct")
+	}
+	if abs, err := filepath.Abs("ritastar-rel-a/nats"); err == nil {
+		if !sameStoreDir("ritastar-rel-a/nats", abs) {
+			t.Fatalf("sameStoreDir(%q, %q) = false, want true", "ritastar-rel-a/nats", abs)
+		}
 	}
 }
