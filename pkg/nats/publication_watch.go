@@ -978,10 +978,6 @@ func publicationGlobalRevProvenUnrelatedSince(captured aliasMutationCapture, pro
 	return true, newRev
 }
 
-// publicationAliasTargetsProvenUnrelated proves every distinct
-// non-publishJS target in tail denotes a different live directory or
-// a confirmed-absent one. Untied entries fail closed. Filesystem
-// probes run outside storeReserveMu; callers must not hold it.
 // pathContainsDir reports whether ancestor equals or contains path after
 // cleaning, matching on path-segment boundaries so "/data" contains
 // "/data/nested" but not "/data-other".
@@ -1001,6 +997,10 @@ func pathContainsDir(ancestor, path string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
+// publicationAliasTargetsProvenUnrelated proves every distinct
+// non-publishJS target in tail denotes a different live directory or
+// a confirmed-absent one. Untied entries fail closed. Filesystem
+// probes run outside storeReserveMu; callers must not hold it.
 func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publishJS string, deadline time.Time) bool {
 	seen := map[string]struct{}{}
 	removedTargets := map[string]struct{}{}
