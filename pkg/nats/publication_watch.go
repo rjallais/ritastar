@@ -1027,7 +1027,7 @@ func publicationAliasTargetsProvenUnrelated(tail []aliasMutationLogEntry, publis
 		if entry.target == "" {
 			return false
 		}
-		if entry.removedTarget != "" && pathContainsDir(entry.removedTarget, publishJS) {
+		if entry.removedTarget != "" && (entry.removedTarget == publishJS || pathContainsDir(entry.removedTarget, publishJS)) {
 			return false
 		}
 		if entry.target != publishJS {

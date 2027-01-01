@@ -2483,6 +2483,10 @@ func TestPublicationAliasTargetsRejectsAncestorRemovedTarget(t *testing.T) {
 	if !publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: otherChildJS, removedTarget: ancLink}}, nestedJS, deadline) {
 		t.Fatal("proof rejected final symlink unlinked without removing ancestor target")
 	}
+	// Exact-match parity: equal non-absolute removedTarget and publishJS must still fail closed.
+	if publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: otherChildJS, removedTarget: "rel/data/jetstream"}}, "rel/data/jetstream", deadline) {
+		t.Fatal("proof accepted exact-match non-absolute removedTarget equal to publishJS")
+	}
 }
 
 func TestPublicationSnapshotValidChecksPreProbeResettingCandidate(t *testing.T) {
