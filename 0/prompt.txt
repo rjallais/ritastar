@@ -1,0 +1,31 @@
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- All 3 checks passed on 529eaf9.
+- 2 new comments:
+  - coderabbitai: "Automatic reviews are disabled for this repository. - [ ] Trigger review [Configure automatic reviews](https://docs.coderabbit.ai/pr-reviews/when-reviews-run#configure) The change is mergeable with..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+  - coderabbitai on internal/features/board/handlers.go: "** Minor** · **Functional Correctness** · **Quick win** **Check the decision epoch before returning Datastar create errors.** If a stream replacement completes after the service rejects a create bu..." https://github.com/rjallais/ritastar/pull/35#discussion_r5114139188
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Wait for the next hourly PR review window and run local review loop while you wait
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #35 (https://github.com/rjallais/ritastar/pull/35), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "No actionable comments were generated in the recent review. The architecture assessment raised merge risk from minimal to low. Walkthrough The board create flow now carries the source stream epoch ..." https://github.com/rjallais/ritastar/pull/35#issuecomment-8266494411
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Sounds good!
