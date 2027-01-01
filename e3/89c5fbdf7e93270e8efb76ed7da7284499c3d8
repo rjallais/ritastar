@@ -1,0 +1,16 @@
+pkg/nats/publication_watch.go
+  h_5f9163df4afaee 1030
+pkg/nats/publication_watch_test.go
+  h_5f9163df4afaee 2486-2489
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e389c5fbdf7e93270e8efb76ed7da7284499c3d8",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
