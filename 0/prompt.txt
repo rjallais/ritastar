@@ -1,0 +1,31 @@
+Yes, run local review
+
+---
+
+Open a follow-up GitHub issue, wait for the next hourly window
+
+---
+
+[T3 Code: scheduled task "scheduled-task:3e617431-a720-4d6c-bba6-8fb0b4a00862" sent this prompt, not the user typing in this chat.]
+
+The next hourly CodeRabbit PR review window is now open for PR #36 (https://github.com/rjallais/ritastar/pull/36). Check PR #36 is still open on e34d842, post '@coderabbitai full review' via pull_request_respond, call watch_pull_request on PR #36, and wait for the review to complete.
+
+---
+
+Update on pull request #36 (https://github.com/rjallais/ritastar/pull/36), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "> [!NOTE] > > > Currently processing new changes in this PR. This may take a few minutes, please wait... Review info Run configuration - **Source mode**: Auto - **Repository**: Unavailable - **Bran..." https://github.com/rjallais/ritastar/pull/36#issuecomment-8272648331
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Update on pull request #36 (https://github.com/rjallais/ritastar/pull/36), which T3 Code is watching for you:
+- 1 new comment:
+  - coderabbitai: "No actionable comments were generated in the recent review. The NATS split preserves the existing behavior and regression tests, with no identified blocker beyond the normal pre-merge checks. Walkt..." https://github.com/rjallais/ritastar/pull/36#issuecomment-8272648331
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
+
+---
+
+Go ahead
