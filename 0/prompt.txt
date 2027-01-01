@@ -1,0 +1,13 @@
+Go ahead
+
+---
+
+Update on pull request #38 (https://github.com/rjallais/ritastar/pull/38), which T3 Code is watching for you:
+- All 3 checks passed on 7402c05.
+- 4 new comments:
+  - coderabbitai: "The fixes look sound, but two new regression tests can pass even when the behavior they guard is broken, so those two changes are less protected against regression than they appear. Walkthrough The..." https://github.com/rjallais/ritastar/pull/38#issuecomment-8274518128
+  - coderabbitai: "#### Actionable comments posted: [2](<https://app.coderabbit.ai/change-stack/rjallais/ritastar/pull/38/commits/7402c05846dcce527cb8dde1c9d021dd5c29f540/runs/27655fcb-d9be-46c6-846c-ca05d1a24f58/fil..." https://github.com/rjallais/ritastar/pull/38#pullrequestreview-6581525431
+  - coderabbitai on pkg/nats/publication_watch_test.go: "** Minor** · **Functional Correctness** · **Quick win** **Use a distinct alias path to exercise the pre-probe check.** Setting `jetstreamPath` to `watchJS` triggers the existing rejection at `pkg/n..." https://github.com/rjallais/ritastar/pull/38#discussion_r5115044863
+  - coderabbitai on pkg/nats/reservation_test.go: "** Minor** · **Functional Correctness** · **Quick win** **Isolate the capture so log pruning cannot hide the regression.** This capture does not register a log-retention hold. After Line 4018 unloc..." https://github.com/rjallais/ritastar/pull/38#discussion_r5115044870
+
+Look into each item and act on it as your task requires. This PR stays linked and watched, so do not link, watch, or list it again. End your turn when you are done, and T3 Code wakes you on the next change. When you hand the work back to the user, call unwatch_pull_request first so the thread returns to their inbox.
