@@ -117,12 +117,12 @@ func sliceOf(importPath string) string {
 
 // isPkgImport reports whether path is under ritastar/pkg/.
 func isPkgImport(path string) bool {
-	return strings.HasPrefix(path, "ritastar/pkg/")
+	return path == "ritastar/pkg" || strings.HasPrefix(path, "ritastar/pkg/")
 }
 
 // isInternalImport reports whether path is under ritastar/internal/.
 func isInternalImport(path string) bool {
-	return strings.HasPrefix(path, "ritastar/internal/")
+	return path == "ritastar/internal" || strings.HasPrefix(path, "ritastar/internal/")
 }
 
 // walkGoFiles visits every .go file under root (excluding .git).
@@ -196,6 +196,35 @@ func TestPkgNeverImportsInternal(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestPkgInternalImportPredicates pins the base-package coverage of
+// the invariant 1a predicates: a file directly under pkg/ has import
+// path ritastar/pkg (no trailing slash), and an import of the bare
+// ritastar/internal package must be caught too. Lookalike prefixes
+// (ritastar/pkgfoo, ritastar/internalfoo) must stay excluded.
+func TestPkgInternalImportPredicates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		path string
+		pkg  bool
+		in   bool
+	}{
+		{"ritastar/pkg", true, false},
+		{"ritastar/pkg/validate", true, false},
+		{"ritastar/pkgfoo", false, false},
+		{"ritastar/internal", false, true},
+		{"ritastar/internal/config", false, true},
+		{"ritastar/internalfoo", false, false},
+		{"ritastar", false, false},
+	} {
+		if got := isPkgImport(tc.path); got != tc.pkg {
+			t.Errorf("isPkgImport(%q) = %v, want %v", tc.path, got, tc.pkg)
+		}
+		if got := isInternalImport(tc.path); got != tc.in {
+			t.Errorf("isInternalImport(%q) = %v, want %v", tc.path, got, tc.in)
+		}
+	}
 }
 
 // TestFeatureSliceDependencyDirection enforces invariant 1b–1d:
