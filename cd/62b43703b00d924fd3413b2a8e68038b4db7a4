@@ -1,0 +1,16 @@
+pkg/nats/publication_watch_test.go
+  h_5f9163df4afaee 2498-2499,2504-2507,2548-2551
+pkg/nats/reservation_test.go
+  h_5f9163df4afaee 3990,4017,4020-4022
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cd62b43703b00d924fd3413b2a8e68038b4db7a4",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
