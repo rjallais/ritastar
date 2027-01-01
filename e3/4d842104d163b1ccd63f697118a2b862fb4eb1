@@ -1,0 +1,32 @@
+pkg/nats/fs_sync.go
+  h_5f9163df4afaee 1-470
+pkg/nats/fs_sync_test.go
+  h_5f9163df4afaee 1-542
+pkg/nats/identity_probe.go
+  h_5f9163df4afaee 1-1025
+pkg/nats/identity_probe_test.go
+  h_5f9163df4afaee 1-1145
+pkg/nats/path_identity.go
+  h_5f9163df4afaee 1-1175
+pkg/nats/path_identity_test.go
+  h_5f9163df4afaee 1-788
+pkg/nats/publication_watch.go
+  h_5f9163df4afaee 1-1310
+pkg/nats/publication_watch_test.go
+  h_5f9163df4afaee 1-2339
+pkg/nats/reservation.go
+  h_5f9163df4afaee 1-1695
+pkg/nats/reservation_test.go
+  h_5f9163df4afaee 642-645,649-650,653,657,666-670,673-674,676-677,679,684-689,875,877-879,881-883,885-886,1707,1709-1718,1720-1722,1950,1952-1953,1955-1957,1959-1960,1964-1970,1972-1975,1977-1979,1981-1983,1985-1987,1989-1990,1992-2000,2002-2004,2006-2023,2025-2028,2030-2031,2033-2034,2392-2397,3460-3466,3468,3470-3471,3473,3475,3477,3479-3480,3686
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e34d842104d163b1ccd63f697118a2b862fb4eb1",
+  "prompts": {},
+  "humans": {
+    "h_5f9163df4afaee": {
+      "author": "René Jallais <commits@jallais.dev>"
+    }
+  }
+}
