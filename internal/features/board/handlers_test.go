@@ -2508,8 +2508,63 @@ func TestCreateValidationAndConflictRejectMovedEpoch(t *testing.T) {
 	}
 
 	confRec := httptest.NewRecorder()
-	h.respondCreateConflict(confRec, req, "alice", "alice", "Draft", "cid-old", 8)
+	h.respondCreateConflict(confRec, req, false, "alice", "alice", "Draft", "cid-old", 8)
 	if confRec.Code != http.StatusConflict || !strings.Contains(confRec.Body.String(), "Reload") || strings.Contains(confRec.Body.String(), `value="cid-old"`) {
 		t.Fatalf("respondCreateConflict with moved epoch = (%d, %q), want 409 reload without cid-old", confRec.Code, confRec.Body.String())
+	}
+
+	assertStaleCreateSSE := func(name string, rec *httptest.ResponseRecorder, wantEpoch string) {
+		t.Helper()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 SSE; body=%q", name, rec.Code, rec.Body.String())
+		}
+		var patch struct {
+			BoardError     string `json:"_boardError"`
+			Error          string `json:"_error"`
+			SubmitConflict bool   `json:"_submitConflict"`
+			SubmitStale    string `json:"_submitStale"`
+		}
+		decoded := false
+		for line := range strings.SplitSeq(rec.Body.String(), "\n") {
+			payload, ok := strings.CutPrefix(line, "data: signals ")
+			if !ok {
+				continue
+			}
+			if err := json.Unmarshal([]byte(payload), &patch); err != nil {
+				t.Fatalf("%s decode SSE signals %q: %v", name, payload, err)
+			}
+			decoded = true
+			break
+		}
+		if !decoded {
+			t.Fatalf("%s SSE missing signals line:\n%s", name, rec.Body.String())
+		}
+		if !strings.Contains(patch.BoardError, "Reload") || patch.Error == "" || !patch.SubmitConflict || patch.SubmitStale != wantEpoch {
+			t.Fatalf("%s patch = %+v, want Reload _boardError, non-empty _error, _submitConflict=true, _submitStale=%q", name, patch, wantEpoch)
+		}
+	}
+
+	// Datastar responses when streamEpoch moved past decisionEpoch emit stale SSE signals.
+	dsValMoved := httptest.NewRecorder()
+	h.respondValidationError(dsValMoved, req, true, "alice", "alice", "Draft", "cid-old", 8, ErrTitleTooLong.Error())
+	assertStaleCreateSSE("datastar respondValidationError moved epoch", dsValMoved, "8")
+
+	dsConfMoved := httptest.NewRecorder()
+	h.respondCreateConflict(dsConfMoved, req, true, "alice", "alice", "Draft", "cid-old", 8)
+	assertStaleCreateSSE("datastar respondCreateConflict moved epoch", dsConfMoved, "8")
+
+	// When streamEpoch matches decisionEpoch, existing Datastar responses are preserved.
+	svc.streamEpoch.Store(8)
+	dsValSame := httptest.NewRecorder()
+	h.respondValidationError(dsValSame, req, true, "alice", "alice", "Draft", "cid-old", 8, ErrTitleTooLong.Error())
+	if dsValSame.Code != http.StatusOK || !strings.Contains(dsValSame.Body.String(), `"`+ErrTitleTooLong.Error()+`"`) ||
+		strings.Contains(dsValSame.Body.String(), `"_submitConflict"`) || strings.Contains(dsValSame.Body.String(), `"_submitStale"`) || strings.Contains(dsValSame.Body.String(), `"_boardError"`) {
+		t.Fatalf("datastar respondValidationError same epoch = (%d, %q), want validation _error only", dsValSame.Code, dsValSame.Body.String())
+	}
+
+	dsConfSame := httptest.NewRecorder()
+	h.respondCreateConflict(dsConfSame, req, true, "alice", "alice", "Draft", "cid-old", 8)
+	if dsConfSame.Code != http.StatusConflict || !strings.Contains(dsConfSame.Body.String(), ErrItemAlreadyExists.Error()) {
+		t.Fatalf("datastar respondCreateConflict same epoch = (%d, %q), want 409 %q", dsConfSame.Code, dsConfSame.Body.String(), ErrItemAlreadyExists.Error())
 	}
 }

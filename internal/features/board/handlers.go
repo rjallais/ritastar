@@ -609,11 +609,7 @@ func (h *Handlers) CreateItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, ErrItemAlreadyExists) {
-			if isDatastar {
-				http.Error(w, err.Error(), http.StatusConflict)
-				return
-			}
-			h.respondCreateConflict(w, r, actor, submittedActor, sigs.Title, clientID, res.Epoch)
+			h.respondCreateConflict(w, r, isDatastar, actor, submittedActor, sigs.Title, clientID, res.Epoch)
 			return
 		}
 		if errors.Is(err, ErrProjectorUnavailable) {
@@ -1863,7 +1859,15 @@ func (h *Handlers) respondCreateStaleEpoch(w http.ResponseWriter, r *http.Reques
 
 // respondCreateConflict preserves the native Append draft and offers an
 // explicit action to start a new submission without silently rotating its ID.
-func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, actor, submittedActor, title, clientID string, decisionEpoch uint64) {
+func (h *Handlers) respondCreateConflict(w http.ResponseWriter, r *http.Request, isDatastar bool, actor, submittedActor, title, clientID string, decisionEpoch uint64) {
+	if isDatastar {
+		if decisionEpoch != h.service.StreamEpoch() {
+			h.respondCreateStaleEpoch(w, r, true, &decisionEpoch)
+			return
+		}
+		http.Error(w, ErrItemAlreadyExists.Error(), http.StatusConflict)
+		return
+	}
 	const msg = "This submission ID is already in use. Start a new submission to append this edited draft as a separate item."
 	rebuildGenBefore := h.service.rebuildGeneration()
 	epochBefore := h.service.streamEpoch.Load()
@@ -1927,6 +1931,10 @@ func (h *Handlers) respondValidationError(
 	msg string,
 ) {
 	if isDatastar {
+		if decisionEpoch != h.service.StreamEpoch() {
+			h.respondCreateStaleEpoch(w, r, true, &decisionEpoch)
+			return
+		}
 		sse := h.newOneShotSSE(w, r)
 		if sse == nil {
 			return
