@@ -332,13 +332,29 @@ var mutatingVerbs = []string{
 	"Trim",
 }
 
+// isZZGeneratedTypeName reports whether sel names a generated zz type
+// rather than a generated function: parameter structs (<Helper>Params),
+// prepared-statement structs (<Helper>Stmt), and result structs
+// (<Helper>Res, e.g. ListActiveSessionsRes). Generated functions never
+// carry these suffixes, so a type reference such as
+// zz.ApplyItemDeletedParams must not be treated as the mutating
+// constructor zz.ApplyItemDeleted even though it shares the verb prefix.
+func isZZGeneratedTypeName(sel string) bool {
+	return strings.HasSuffix(sel, "Params") || strings.HasSuffix(sel, "Stmt") || strings.HasSuffix(sel, "Res")
+}
+
 // isZZMutatingConstructor reports whether sel is a mutating zz
 // (sqlc-gen-zombiezen) helper: either a Once<Verb>* one-shot helper
 // or a bare <Verb>* prepared-statement constructor (whose Run method
 // executes the write, as in zz.ApplyItemDeleted(tx).Run(params),
 // equivalent to zz.OnceApplyItemDeleted(tx, params)). Read-only
 // constructors (Get*, List*, Find*, Count*, Read*) return false.
+// Generated type names (<Helper>Params/<Helper>Stmt/<Helper>Res) are
+// never constructors and return false.
 func isZZMutatingConstructor(sel string) bool {
+	if isZZGeneratedTypeName(sel) {
+		return false
+	}
 	if isWriteHelperCall(sel) {
 		return true
 	}
@@ -348,6 +364,54 @@ func isZZMutatingConstructor(sel string) bool {
 		}
 	}
 	return false
+}
+
+// sqlitexExecNames lists the raw-execution entry points in
+// zombiezen.com/go/sqlite/sqlitex that run a caller-supplied SQL string
+// against a *sqlite.Conn. Any of them can DELETE/UPDATE/INSERT directly,
+// bypassing the WriteTX and zz helper checks, so handlers.go files must
+// not call them at all (read-only lookups go through ReadTX + zz helpers).
+var sqlitexExecNames = map[string]bool{
+	"Exec":               true,
+	"Execute":            true,
+	"ExecFS":             true,
+	"ExecuteFS":          true,
+	"ExecTransient":      true,
+	"ExecuteTransient":   true,
+	"ExecTransientFS":    true,
+	"ExecuteTransientFS": true,
+	"ExecScript":         true,
+	"ExecuteScript":      true,
+	"ExecScriptFS":       true,
+	"ExecuteScriptFS":    true,
+}
+
+// sqlitexImportAliases returns the local names bound to
+// zombiezen.com/go/sqlite/sqlitex in f (the default "sqlitex" when
+// unaliased) and whether sqlitex is dot-imported.
+func sqlitexImportAliases(f *ast.File) (map[string]bool, bool) {
+	aliases := map[string]bool{}
+	dot := false
+	for _, imp := range f.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || path != "zombiezen.com/go/sqlite/sqlitex" {
+			continue
+		}
+		if imp.Name == nil {
+			aliases["sqlitex"] = true
+		} else if imp.Name.Name == "." {
+			dot = true
+		} else if imp.Name.Name != "_" {
+			aliases[imp.Name.Name] = true
+		}
+	}
+	return aliases, dot
+}
+
+// isSQLiteXExecName reports whether sel is a raw sqlitex execution entry
+// point (see sqlitexExecNames).
+func isSQLiteXExecName(sel string) bool {
+	return sqlitexExecNames[sel]
 }
 
 // zzImportAliases returns the local names bound to
@@ -377,7 +441,7 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // Once<Verb>* selector call anywhere, or a mutating zz constructor
 // accessed through the zz import (including prepared-statement
 // constructors whose Run executes the write).
-func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool) (string, bool) {
+func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
 		if isWriteHelperCall(fun.Sel.Name) {
@@ -386,9 +450,15 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		if id, ok := fun.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(fun.Sel.Name) {
 			return fun.Sel.Name, true
 		}
+		if id, ok := fun.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(fun.Sel.Name) {
+			return "sqlitex." + fun.Sel.Name, true
+		}
 	case *ast.Ident:
 		if dotZZ && isZZMutatingConstructor(fun.Name) {
 			return fun.Name, true
+		}
+		if dotSQLiteX && isSQLiteXExecName(fun.Name) {
+			return "sqlitex." + fun.Name, true
 		}
 	}
 	return "", false
@@ -399,7 +469,7 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 // value such as store.WriteTX or zz.ApplyItemDeleted, not a direct
 // call). Read-only references (store.ReadTX, zz.GetUserById) and
 // lookalike zz type references (zz.ItemModel) return false.
-func forbiddenSelectorName(expr ast.Expr, zzAliases map[string]bool) (string, bool) {
+func forbiddenSelectorName(expr ast.Expr, zzAliases map[string]bool, sqlitexAliases ...map[string]bool) (string, bool) {
 	sel, ok := expr.(*ast.SelectorExpr)
 	if !ok {
 		return "", false
@@ -409,6 +479,11 @@ func forbiddenSelectorName(expr ast.Expr, zzAliases map[string]bool) (string, bo
 	}
 	if id, ok := sel.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(sel.Sel.Name) {
 		return sel.Sel.Name, true
+	}
+	for _, aliases := range sqlitexAliases {
+		if id, ok := sel.X.(*ast.Ident); ok && aliases[id.Name] && isSQLiteXExecName(sel.Sel.Name) {
+			return "sqlitex." + sel.Sel.Name, true
+		}
 	}
 	return "", false
 }
@@ -421,7 +496,7 @@ func forbiddenSelectorName(expr ast.Expr, zzAliases map[string]bool) (string, bo
 // and reassignment after binding are out of scope for this syntactic
 // check. A later call through an alias (write(ctx, fn)) is then
 // flagged exactly like the direct call.
-func methodValueAliases(f *ast.File, zzAliases map[string]bool) map[string]string {
+func methodValueAliases(f *ast.File, zzAliases map[string]bool, sqlitexAliases ...map[string]bool) map[string]string {
 	aliases := map[string]string{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch stmt := n.(type) {
@@ -437,7 +512,7 @@ func methodValueAliases(f *ast.File, zzAliases map[string]bool) map[string]strin
 				if !ok || id.Name == "_" {
 					continue
 				}
-				if name, bad := forbiddenSelectorName(stmt.Rhs[i], zzAliases); bad {
+				if name, bad := forbiddenSelectorName(stmt.Rhs[i], zzAliases, sqlitexAliases...); bad {
 					aliases[id.Name] = name
 				}
 			}
@@ -449,7 +524,7 @@ func methodValueAliases(f *ast.File, zzAliases map[string]bool) map[string]strin
 				if nameIdent.Name == "_" {
 					continue
 				}
-				if name, bad := forbiddenSelectorName(stmt.Values[i], zzAliases); bad {
+				if name, bad := forbiddenSelectorName(stmt.Values[i], zzAliases, sqlitexAliases...); bad {
 					aliases[nameIdent.Name] = name
 				}
 			}
@@ -467,8 +542,8 @@ func methodValueAliases(f *ast.File, zzAliases map[string]bool) map[string]strin
 // reported once. Parent pointers are not available during ast.Inspect,
 // so TestHandlersNeverCallSQLiteWrites collects direct-call selector
 // positions first and excludes them.
-func forbiddenHandlerSelector(expr ast.Expr, zzAliases map[string]bool) (string, bool) {
-	return forbiddenSelectorName(expr, zzAliases)
+func forbiddenHandlerSelector(expr ast.Expr, zzAliases map[string]bool, sqlitexAliases ...map[string]bool) (string, bool) {
+	return forbiddenSelectorName(expr, zzAliases, sqlitexAliases...)
 }
 
 // TestHandlersNeverCallSQLiteWrites enforces invariant 2: handlers.go
@@ -516,7 +591,8 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 			t.Fatalf("archtest: parse %s: %v", absPath, err)
 		}
 		zzAliases, dotZZ := zzImportAliases(f)
-		mvAliases := methodValueAliases(f, zzAliases)
+		sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
+		mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases)
 		// Positions of selector expressions already reported as direct
 		// calls, so the method-value pass does not double-report them.
 		directCallSelPos := map[token.Pos]bool{}
@@ -531,14 +607,14 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
-				if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ); bad {
+				if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX); bad {
 					pos := fset.Position(node.Pos())
-					t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+					t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors/sqlitex raw execution such as sqlitex.Execute); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
 						relDisplay(root, absPath), pos.Line, name)
 				} else if id, ok := node.Fun.(*ast.Ident); ok {
 					if name, aliased := mvAliases[id.Name]; aliased {
 						pos := fset.Position(node.Pos())
-						t.Errorf("%s:%d: call to %s via method-value alias %q: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+						t.Errorf("%s:%d: call to %s via method-value alias %q: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors/sqlitex raw execution such as sqlitex.Execute); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
 							relDisplay(root, absPath), pos.Line, name, id.Name)
 					}
 				}
@@ -546,9 +622,9 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 				if directCallSelPos[node.Pos()] {
 					return true
 				}
-				if name, bad := forbiddenHandlerSelector(node, zzAliases); bad {
+				if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases); bad {
 					pos := fset.Position(node.Pos())
-					t.Errorf("%s:%d: method-value reference to %s: invariant violated — handlers.go must not reference SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors) even as a value; execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
+					t.Errorf("%s:%d: method-value reference to %s: invariant violated — handlers.go must not reference SQLite write helpers (WriteTX/WriteBatchTX/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors/sqlitex raw execution such as sqlitex.Execute) even as a value; execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
 						relDisplay(root, absPath), pos.Line, name)
 				}
 			}
@@ -720,6 +796,25 @@ func TestZZWriteHelperClassifier(t *testing.T) {
 			t.Errorf("isZZMutatingConstructor(%q) = true, want false (read-only zz constructor must remain allowed in handlers.go)", name)
 		}
 	}
+	// Generated type names share verb prefixes with their constructors
+	// (ApplyItemDeletedParams vs ApplyItemDeleted) but are types, not
+	// functions: they must stay allowed so handlers can declare params.
+	for _, name := range []string{
+		"ApplyItemDeletedParams", "ApplyItemDeletedStmt",
+		"OnceApplyItemDeletedParams", "CreateUserStmt", "ListActiveSessionsRes",
+	} {
+		if isZZMutatingConstructor(name) {
+			t.Errorf("isZZMutatingConstructor(%q) = true, want false (generated zz type must remain allowed in handlers.go)", name)
+		}
+		if !isZZGeneratedTypeName(name) {
+			t.Errorf("isZZGeneratedTypeName(%q) = false, want true (generated zz type)", name)
+		}
+	}
+	for _, name := range []string{"ApplyItemDeleted", "OnceApplyItemDeleted", "GetUserById"} {
+		if isZZGeneratedTypeName(name) {
+			t.Errorf("isZZGeneratedTypeName(%q) = true, want false (generated zz function)", name)
+		}
+	}
 }
 
 // TestForbiddenHandlerMethodValues pins method-value detection for
@@ -746,17 +841,25 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 		{"method-value zz read-only invoked", "func() { f := zz.GetUserById; _ = f(tx) }()", nil},
 		{"zz type reference", "func() { _ = zz.ItemModel{} }()", nil},
 		{"var method-value WriteTX", "func() { var write = store.WriteTX; _ = write(ctx, fn) }()", []string{"WriteTX", "WriteTX"}},
+		{"zz Params type reference", "func(p zz.ApplyItemDeletedParams) { _ = p }", nil},
+		{"zz Stmt type reference", "func() { var s *zz.ApplyItemDeletedStmt; _ = s }()", nil},
+		{"zz Res type reference", "func() { _ = zz.ListActiveSessionsRes{} }()", nil},
+		{"sqlitex Execute DELETE", "sqlitex.Execute(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Execute"}},
+		{"sqlitex Exec DELETE", "sqlitex.Exec(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Exec"}},
+		{"sqlitex method-value invoked", "func() { exec := sqlitex.Execute; _ = exec(tx, \"DELETE FROM items\", nil) }()", []string{"sqlitex.Execute", "sqlitex.Execute"}},
+		{"sqlitex method-value bare", "func() { _ = sqlitex.Execute }()", []string{"sqlitex.Execute"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
+			src := "package probe\n\nimport (\n\"ritastar/internal/db/zz\"\n\"zombiezen.com/go/sqlite/sqlitex\"\n)\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
 			fset := token.NewFileSet()
 			f, err := parser.ParseFile(fset, "probe.go", src, 0)
 			if err != nil {
 				t.Fatalf("parse probe: %v", err)
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
-			mvAliases := methodValueAliases(f, zzAliases)
+			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
+			mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases)
 			directCallSelPos := map[token.Pos]bool{}
 			ast.Inspect(f, func(n ast.Node) bool {
 				if call, ok := n.(*ast.CallExpr); ok {
@@ -770,7 +873,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.CallExpr:
-					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ); bad {
+					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX); bad {
 						got = append(got, name)
 					} else if id, ok := node.Fun.(*ast.Ident); ok {
 						if name, aliased := mvAliases[id.Name]; aliased {
@@ -781,7 +884,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 					if directCallSelPos[node.Pos()] {
 						return true
 					}
-					if name, bad := forbiddenHandlerSelector(node, zzAliases); bad {
+					if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases); bad {
 						got = append(got, name)
 					}
 				}
@@ -818,23 +921,27 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"one-shot read-only zz helper", "zz.OnceGetUserById(tx, id)", nil},
 		{"verb-prefixed service call", "h.service.CreateItemWithAccount(ctx)", nil},
 		{"verb-prefixed strings call", "strings.TrimSpace(s)", nil},
+		{"sqlitex Execute call", "sqlitex.Execute(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Execute"}},
+		{"sqlitex ExecScript call", "sqlitex.ExecScript(tx, \"DELETE FROM items\")", []string{"sqlitex.ExecScript"}},
+		{"sqlitex read-only name allowed", "sqlitex.PrepareTransientFS(tx)", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
+			src := "package probe\n\nimport (\n\"ritastar/internal/db/zz\"\n\"zombiezen.com/go/sqlite/sqlitex\"\n)\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
 			fset := token.NewFileSet()
 			f, err := parser.ParseFile(fset, "probe.go", src, 0)
 			if err != nil {
 				t.Fatalf("parse probe: %v", err)
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
+			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
 			var got []string
 			ast.Inspect(f, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
 					return true
 				}
-				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ); bad {
+				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX); bad {
 					got = append(got, name)
 				}
 				return true
