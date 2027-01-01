@@ -2337,3 +2337,221 @@ func TestPublicationResettingRescanRequiresWasResetSeenState(t *testing.T) {
 		t.Fatal("unrelated finished candidate not proven unrelated by snapshot helper")
 	}
 }
+
+func TestPublicationAliasTargetsFallbackStatIsScoped(t *testing.T) {
+	// Not parallel: swaps process-wide stat hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubJS := filepath.Join(tmp, "pub", "jetstream")
+	if err := os.MkdirAll(pubJS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetJS := filepath.Join(tmp, "recreated", "jetstream")
+
+	leaderEntered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var calls atomic.Int64
+	origStat := statDirForIdentityFn
+	statDirForIdentityFn = func(p string) (os.FileInfo, error) {
+		if p == targetJS {
+			if calls.Add(1) == 1 {
+				close(leaderEntered)
+				<-releaseLeader
+				return nil, os.ErrNotExist
+			}
+			// Simulate target recreated as a live directory before the proof fallback runs.
+			if mkErr := os.MkdirAll(targetJS, 0o755); mkErr != nil {
+				return nil, mkErr
+			}
+		}
+		return origStat(p)
+	}
+	var leaderWG sync.WaitGroup
+	t.Cleanup(func() {
+		select {
+		case <-releaseLeader:
+		default:
+			close(releaseLeader)
+		}
+		leaderWG.Wait()
+		statDirForIdentityFn = origStat
+	})
+
+	leaderWG.Go(func() {
+		_, _ = statDirForIdentityBounded(targetJS, time.Now().Add(2*time.Second))
+	})
+	<-leaderEntered
+
+	if ok := publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: targetJS}}, pubJS, time.Now().Add(2*time.Second)); ok {
+		t.Fatal("publicationAliasTargetsProvenUnrelated joined stale unscoped os.ErrNotExist stat and accepted recreated target")
+	}
+	if got := calls.Load(); got < 2 {
+		t.Fatalf("stat calls for %q = %d, want >= 2 (proof fallback must not coalesce with older unscoped leader)", targetJS, got)
+	}
+}
+
+func TestBeginPublicationWatchScopesLogicalPathProbe(t *testing.T) {
+	// Not parallel: swaps process-wide logicalJetstreamPathFn hook.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(tmp, "store")
+	if err := os.MkdirAll(filepath.Join(store, "jetstream"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleJS := filepath.Join(tmp, "stale", "jetstream")
+	freshJS := filepath.Join(tmp, "fresh", "jetstream")
+
+	leaderEntered := make(chan struct{})
+	releaseLeader := make(chan struct{})
+	var calls atomic.Int64
+	origLogical := logicalJetstreamPathFn
+	logicalJetstreamPathFn = func(p string) string {
+		if p == store {
+			if calls.Add(1) == 1 {
+				close(leaderEntered)
+				<-releaseLeader
+				return staleJS
+			}
+			return freshJS
+		}
+		return origLogical(p)
+	}
+	var leaderWG sync.WaitGroup
+	t.Cleanup(func() {
+		select {
+		case <-releaseLeader:
+		default:
+			close(releaseLeader)
+		}
+		leaderWG.Wait()
+		logicalJetstreamPathFn = origLogical
+	})
+
+	leaderWG.Go(func() {
+		_, _ = logicalJetstreamPathBounded(store, time.Now().Add(2*time.Second))
+	})
+	<-leaderEntered
+
+	aliasKeys, gotJS, _, _, _, _, _, watchErr := beginPublicationWatch(filepath.Join(store, "jetstream")+"\x00.", store, time.Now().Add(2*time.Second))
+	if watchErr != nil {
+		t.Fatalf("beginPublicationWatch: %v", watchErr)
+	}
+	storeReserveMu.Lock()
+	unwatchPublicationAliasesLocked(aliasKeys)
+	storeReserveMu.Unlock()
+	if gotJS != freshJS {
+		t.Fatalf("beginPublicationWatch logical path = %q, want fresh %q (not stale %q)", gotJS, freshJS, staleJS)
+	}
+}
+
+func TestPublicationAliasTargetsRejectsAncestorRemovedTarget(t *testing.T) {
+	t.Parallel()
+
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(tmp, "data")
+	otherChildJS := filepath.Join(dataDir, "jetstream")
+	nestedJS := filepath.Join(dataDir, "nested", "jetstream")
+	siblingJS := filepath.Join(tmp, "data-other", "jetstream")
+	for _, p := range []string{otherChildJS, nestedJS, siblingJS} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+
+	// Recursive removal of /data also removes /data/nested/jetstream even though
+	// /data != /data/nested/jetstream and /data/jetstream is a different dir.
+	if publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: otherChildJS, removedTarget: dataDir}}, nestedJS, deadline) {
+		t.Fatal("proof accepted removedTarget that is an ancestor of publishJS")
+	}
+	// Segment boundary check: /data must not match /data-other/jetstream.
+	if !publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: otherChildJS, removedTarget: dataDir}}, siblingJS, deadline) {
+		t.Fatal("proof rejected unrelated sibling directory sharing string prefix")
+	}
+	// Final symlink pointing at ancestor: os.RemoveAll unlinks only the symlink.
+	ancLink := filepath.Join(tmp, "anc-link")
+	if err := os.Symlink(dataDir, ancLink); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if !publicationAliasTargetsProvenUnrelated([]aliasMutationLogEntry{{target: otherChildJS, removedTarget: ancLink}}, nestedJS, deadline) {
+		t.Fatal("proof rejected final symlink unlinked without removing ancestor target")
+	}
+}
+
+func TestPublicationSnapshotValidChecksPreProbeResettingCandidate(t *testing.T) {
+	// Not parallel: swaps process-wide sameReservationTargetFn hook and global storeReservations.
+	tmp, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubStore := filepath.Join(tmp, "pub-store")
+	pubJS := filepath.Join(pubStore, "jetstream")
+	candStore := filepath.Join(tmp, "cand-store")
+	candJS := filepath.Join(candStore, "jetstream")
+	for _, p := range []string{pubJS, candJS} {
+		if err := os.MkdirAll(p, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pubKey, _ := storeReservationKey(pubStore)
+	candKey, _ := storeReservationKey(candStore)
+	deadline := time.Now().Add(2 * time.Second)
+
+	var candRes *storeReservation
+	storeReserveMu.Lock()
+	candRes = &storeReservation{
+		done:          make(chan struct{}),
+		gen:           nextReservationGenLocked(),
+		tail:          ".",
+		resetting:     true,
+		wasReset:      true,
+		resetRev:      1,
+		root:          candJS,
+		storeDir:      candStore,
+		jetstreamPath: candJS,
+	}
+	storeReservations[candKey] = candRes
+	storeReserveMu.Unlock()
+	aliasKeys, watchJS, revs, epochs, capture, freshInfo, _, err := beginPublicationWatch(pubKey, pubStore, deadline)
+	if err != nil {
+		storeReserveMu.Lock()
+		delete(storeReservations, candKey)
+		storeReserveMu.Unlock()
+		t.Fatalf("beginPublicationWatch: %v", err)
+	}
+	t.Cleanup(func() {
+		storeReserveMu.Lock()
+		unwatchPublicationAliasesLocked(aliasKeys)
+		delete(storeReservations, candKey)
+		storeReserveMu.Unlock()
+	})
+
+	origTarget := sameReservationTargetFn
+	var mutated atomic.Bool
+	candGen := candRes.gen
+	sameReservationTargetFn = func(candidate *storeReservation, storeDir, callLogicalJS string) (bool, error) {
+		if candidate.gen == candGen && mutated.CompareAndSwap(false, true) {
+			storeReserveMu.Lock()
+			candRes.resetRev++
+			candRes.jetstreamPath = watchJS
+			storeReserveMu.Unlock()
+		}
+		return origTarget(candidate, storeDir, callLogicalJS)
+	}
+	t.Cleanup(func() { sameReservationTargetFn = origTarget })
+
+	valid, _ := publicationSnapshotValidWithDeadline(pubKey, pubStore, watchJS, aliasKeys, revs, epochs, capture, freshInfo, deadline)
+	if !mutated.Load() {
+		t.Fatal("test hook did not fire during resolvePublicationAliasKeys")
+	}
+	if valid {
+		t.Fatal("publicationSnapshotValidWithDeadline accepted snapshot after resetting candidate advanced resetRev and retargeted to publishJS mid-probe")
+	}
+}

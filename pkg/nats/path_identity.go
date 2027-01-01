@@ -150,7 +150,21 @@ func storeReservationKey(storeDir string) (string, os.FileInfo) {
 func splitExistingPrefix(path string) (prefix, missing string) {
 	vol := filepath.VolumeName(path)
 	clean := filepath.Clean(path)
-	parts := strings.Split(clean[len(vol):], string(filepath.Separator))
+	rest := clean[len(vol):]
+	isRooted := len(rest) > 0 && isPathSeparator(rune(rest[0]))
+	if !isRooted {
+		// Resolve relative (or volume-relative) paths before slicing
+		// components; otherwise parts[1:i] drops component 0 and can
+		// collapse distinct stores onto "/<rest>".
+		abs, err := filepath.Abs(clean)
+		if err != nil {
+			return path, ""
+		}
+		vol = filepath.VolumeName(abs)
+		clean = abs
+		rest = clean[len(vol):]
+	}
+	parts := strings.Split(rest, string(filepath.Separator))
 	if len(parts) == 0 {
 		return path, ""
 	}
@@ -162,11 +176,11 @@ func splitExistingPrefix(path string) (prefix, missing string) {
 			candidate = vol + string(filepath.Separator)
 		}
 		if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
-			rest := parts[i:]
-			if len(rest) == 0 {
+			tail := parts[i:]
+			if len(tail) == 0 {
 				return resolved, ""
 			}
-			return resolved, string(filepath.Separator) + filepath.Join(rest...)
+			return resolved, string(filepath.Separator) + filepath.Join(tail...)
 		}
 	}
 	return path, ""
@@ -189,9 +203,9 @@ func liveAliasPaths(storeDir string) (resolvedStoreDir, resolvedJSPath string) {
 		return "", ""
 	}
 	prefix, missing := splitExistingPrefix(storeDir)
-	resolvedStoreDir = prefix + missing
+	resolvedStoreDir = filepath.Clean(prefix + missing)
 	jsPrefix, jsMissing := splitExistingPrefix(filepath.Join(resolvedStoreDir, "jetstream"))
-	resolvedJSPath = jsPrefix + jsMissing
+	resolvedJSPath = filepath.Clean(jsPrefix + jsMissing)
 	return resolvedStoreDir, resolvedJSPath
 }
 
