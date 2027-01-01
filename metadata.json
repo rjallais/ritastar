@@ -1,0 +1,40 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB7Z2J1RKG3VESRH0T3TYXCB",
+  "strategy": "manual-commit",
+  "branch": "fix/nats-identity-probe-watch-bugs",
+  "checkpoints_count": 3,
+  "files_touched": [
+    "pkg/nats/publication_watch.go",
+    "pkg/nats/publication_watch_test.go"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 42448,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 7693710,
+    "output_tokens": 4186,
+    "api_call_count": 16
+  },
+  "redaction": {
+    "replacements": 75,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 75,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
