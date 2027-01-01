@@ -3987,8 +3987,7 @@ func TestReserveStoreReStatFailureFailsClosed(t *testing.T) {
 }
 
 func TestCommitReservationReleaseRecordsRemovedStorePath(t *testing.T) {
-	t.Parallel()
-
+	// Not parallel: reads storeAliasMutationLog without a retention hold.
 	tmp, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -4015,8 +4014,12 @@ func TestCommitReservationReleaseRecordsRemovedStorePath(t *testing.T) {
 	capture := captureAliasMutationLocked(parentJS)
 	// Release without publishing (simulating a failed nested reset after RemoveAll).
 	commitReservationReleaseLocked(nestedKey, nil, false)
+	tail, tailOK := publicationAliasMutationLogTailLocked(capture)
 	storeReserveMu.Unlock()
 
+	if !tailOK || len(tail) != 1 || tail[0].target != nestedJS || tail[0].removedTarget != parentJS {
+		t.Fatalf("release alias-mutation tail = (ok=%t, %+v), want [{target:%q removedTarget:%q}]", tailOK, tail, nestedJS, parentJS)
+	}
 	if ok, _ := publicationGlobalRevProvenUnrelated(capture, parentJS, time.Now().Add(2*time.Second)); ok {
 		t.Fatal("failed nested reset release omitted resetRemovedStorePath and let parent publisher keep stale snapshot")
 	}

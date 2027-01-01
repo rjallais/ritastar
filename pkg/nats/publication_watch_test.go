@@ -2495,10 +2495,15 @@ func TestPublicationSnapshotValidChecksPreProbeResettingCandidate(t *testing.T) 
 	pubJS := filepath.Join(pubStore, "jetstream")
 	candStore := filepath.Join(tmp, "cand-store")
 	candJS := filepath.Join(candStore, "jetstream")
-	for _, p := range []string{pubJS, candJS} {
+	aliasRoot := filepath.Join(tmp, "alias-store")
+	for _, p := range []string{pubJS, candJS, aliasRoot} {
 		if err := os.MkdirAll(p, 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	aliasJS := filepath.Join(aliasRoot, "jetstream")
+	if err := os.Symlink(pubJS, aliasJS); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
 	}
 	pubKey, _ := storeReservationKey(pubStore)
 	candKey, _ := storeReservationKey(candStore)
@@ -2540,7 +2545,10 @@ func TestPublicationSnapshotValidChecksPreProbeResettingCandidate(t *testing.T) 
 		if candidate.gen == candGen && mutated.CompareAndSwap(false, true) {
 			storeReserveMu.Lock()
 			candRes.resetRev++
-			candRes.jetstreamPath = watchJS
+			// Use a distinct symlink alias of pubJS so the string-equality
+			// check on c.jetstreamPath == publishJS cannot mask loss of the
+			// preProbeCandidates changed-resetting check.
+			candRes.jetstreamPath = aliasJS
 			storeReserveMu.Unlock()
 		}
 		return origTarget(candidate, storeDir, callLogicalJS)
