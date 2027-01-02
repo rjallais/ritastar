@@ -366,12 +366,16 @@ func isZZMutatingConstructor(sel string) bool {
 	return false
 }
 
-// sqlitexExecNames lists the raw-execution entry points in
-// zombiezen.com/go/sqlite/sqlitex that run a caller-supplied SQL string
-// against a *sqlite.Conn. Any of them can DELETE/UPDATE/INSERT directly,
-// bypassing the WriteTX and zz helper checks, so handlers.go files must
-// not call them at all (read-only lookups go through ReadTX + zz helpers).
+// sqlitexExecNames lists the raw-execution and raw-preparation entry
+// points in zombiezen.com/go/sqlite/sqlitex that run (or prepare for
+// execution) a caller-supplied SQL string against a *sqlite.Conn:
+// PrepareTransientFS reads SQL from a file and passes it to
+// Conn.PrepareTransient, returning a *sqlite.Stmt the caller can Step()
+// with any DELETE/UPDATE/INSERT. Any of them bypasses the WriteTX and zz
+// helper checks, so handlers.go files must not call them at all
+// (read-only lookups go through ReadTX + zz helpers).
 var sqlitexExecNames = map[string]bool{
+	"PrepareTransientFS": true,
 	"Exec":               true,
 	"Execute":            true,
 	"ExecFS":             true,
@@ -395,7 +399,7 @@ var sqlitexExecNames = map[string]bool{
 // (internal/db/zz/apply_item_deleted.go), and raw preparation in a
 // handler would bypass the WriteTX / zz / sqlitex-exec checks above.
 // (sqlitex.PrepareTransientFS is a package-level function in sqlitex,
-// not a Conn method, and stays governed by the sqlitex exec names.)
+// not a Conn method, and is governed by the sqlitex exec names above.)
 var rawPrepNames = map[string]bool{
 	"Prep":             true,
 	"Prepare":          true,
@@ -1193,7 +1197,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 		{"local shadow named Execute", "func() { Execute := func() {}; run := Execute; _ = run }()", true, nil, ""},
 		{"parameter shadow named Execute", "func(Execute int) int { run := Execute; _ = run; return Execute }", true, nil, ""},
 		{"read-only zz capture allowed", "func() { g := GetUserById; _ = g(tx) }()", true, nil, ""},
-		{"read-only sqlitex name allowed", "func() { p := PrepareTransientFS; _ = p(tx) }()", true, nil, ""},
+		{"sqlitex PrepareTransientFS capture invoked", "func() { p := PrepareTransientFS; _ = p(tx) }()", true, []string{"sqlitex.PrepareTransientFS", "sqlitex.PrepareTransientFS"}, ""},
 		{"non-dot bare Execute ignored", "func() { run := Execute; _ = run(tx) }()", false, nil, ""},
 		{"selector member under dot-import allowed", "func() { _ = service.CreateItemWithAccount() }()", true, nil, ""},
 		{"dot-import capture still flagged", "func() { _ = ApplyItemDeleted }()", true, []string{"ApplyItemDeleted"}, ""},
@@ -1316,7 +1320,7 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"verb-prefixed strings call", "strings.TrimSpace(s)", nil},
 		{"sqlitex Execute call", "sqlitex.Execute(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Execute"}},
 		{"sqlitex ExecScript call", "sqlitex.ExecScript(tx, \"DELETE FROM items\")", []string{"sqlitex.ExecScript"}},
-		{"sqlitex read-only name allowed", "sqlitex.PrepareTransientFS(tx)", nil},
+		{"sqlitex PrepareTransientFS flagged", "sqlitex.PrepareTransientFS(tx)", []string{"sqlitex.PrepareTransientFS"}},
 		{"raw Prep DELETE flagged", "func() { stmt := tx.Prep(\"DELETE FROM items\"); _, _ = stmt.Step() }()", []string{"Prep"}},
 		{"raw Prepare flagged", "tx.Prepare(\"DELETE FROM items\")", []string{"Prepare"}},
 		{"raw PrepareTransient flagged", "tx.PrepareTransient(\"DELETE FROM items\")", []string{"PrepareTransient"}},
