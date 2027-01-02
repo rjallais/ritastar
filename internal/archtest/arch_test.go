@@ -483,66 +483,300 @@ func zzMutatingStmtType(expr ast.Expr, zzAliases map[string]bool, dotZZ bool) (s
 	return "", false
 }
 
-// addMutatingZZStmtField records field in dst (name -> zz stmt type
-// display name) when field is declared with a mutating zz
-// prepared-statement type.
-func addMutatingZZStmtField(dst map[string]string, field *ast.Field, zzAliases map[string]bool, dotZZ bool) {
-	if typeName, ok := zzMutatingStmtType(field.Type, zzAliases, dotZZ); ok {
-		for _, name := range field.Names {
-			dst[name.Name] = typeName
+// mutStmtTracking is the set of values known to be bound to a
+// mutating zz prepared-statement type (<Helper>Stmt whose
+// constructor <Helper> is mutating, see isMutatingZZStmtTypeName)
+// in a handlers.go file. Calling Run on such a value executes the
+// write even when the statement was prepared elsewhere
+// (internal/db/zz/apply_item_deleted.go), so the handler check
+// forbids Run calls (and Run method-value captures) on tracked
+// values. Read-only statement types are never tracked, so their
+// Run calls stay allowed.
+//
+// Tracking is declaration-scoped, not name-scoped: byDeclPos is
+// keyed by the *ast.Object declaration position of the specific
+// variable (parameter, receiver, explicitly typed local, or a
+// local assigned from a tracked value), and fieldsByOwner is
+// keyed by the declaring struct type. Two struct types may reuse
+// a field name with different statement types (Writer.stmt
+// mutating, Reader.stmt read-only); matching by name alone would
+// flag the read-only call. byName is only a fallback for
+// references whose declaration is not visible in the parsed file
+// (unresolved identifiers and receivers of unknown type).
+type mutStmtTracking struct {
+	byDeclPos         map[token.Pos]string
+	byName            map[string]string
+	fieldsByOwner     map[string]map[string]string
+	fieldTypesByOwner map[string]map[string]string
+	promotedByOwner   map[string]string
+	varTypeByDeclPos  map[token.Pos]string
+}
+
+func newMutStmtTracking() *mutStmtTracking {
+	return &mutStmtTracking{
+		byDeclPos:         map[token.Pos]string{},
+		byName:            map[string]string{},
+		fieldsByOwner:     map[string]map[string]string{},
+		fieldTypesByOwner: map[string]map[string]string{},
+		promotedByOwner:   map[string]string{},
+		varTypeByDeclPos:  map[token.Pos]string{},
+	}
+}
+
+// baseZZTypeName returns the unqualified type name denoted by
+// expr (*Writer -> Writer, zz.Writer -> Writer, Writer -> Writer,
+// *zz.ApplyItemDeletedStmt -> ApplyItemDeletedStmt).
+func baseZZTypeName(expr ast.Expr) string {
+	switch x := expr.(type) {
+	case *ast.StarExpr:
+		return baseZZTypeName(x.X)
+	case *ast.ParenExpr:
+		return baseZZTypeName(x.X)
+	case *ast.Ident:
+		return x.Name
+	case *ast.SelectorExpr:
+		return x.Sel.Name
+	case *ast.IndexExpr:
+		return baseZZTypeName(x.X)
+	case *ast.IndexListExpr:
+		return baseZZTypeName(x.X)
+	}
+	return ""
+}
+
+func declPosOf(id *ast.Ident) token.Pos {
+	if id.Obj != nil {
+		return id.Obj.Pos()
+	}
+	return id.Pos()
+}
+
+// recordStructField records one struct field of the named struct
+// type owner in trk: its declared type (for resolving nested
+// receivers) and, when it is a mutating zz statement field, its
+// statement type under fieldsByOwner. Embedded fields have no
+// Names; they are recorded under their type name, and a mutating
+// embedded statement also registers a promoted Run for owner.
+func recordStructField(trk *mutStmtTracking, owner string, field *ast.Field, zzAliases map[string]bool, dotZZ bool) {
+	if trk.fieldTypesByOwner[owner] == nil {
+		trk.fieldTypesByOwner[owner] = map[string]string{}
+	}
+	typeName, isMut := zzMutatingStmtType(field.Type, zzAliases, dotZZ)
+	base := baseZZTypeName(field.Type)
+	if len(field.Names) == 0 {
+		if base == "" {
+			return
+		}
+		trk.fieldTypesByOwner[owner][base] = base
+		if isMut {
+			if trk.fieldsByOwner[owner] == nil {
+				trk.fieldsByOwner[owner] = map[string]string{}
+			}
+			trk.fieldsByOwner[owner][base] = typeName
+			trk.promotedByOwner[owner] = typeName
+			if _, ok := trk.byName[base]; !ok {
+				trk.byName[base] = typeName
+			}
+		}
+		return
+	}
+	for _, name := range field.Names {
+		trk.fieldTypesByOwner[owner][name.Name] = base
+		if isMut {
+			if trk.fieldsByOwner[owner] == nil {
+				trk.fieldsByOwner[owner] = map[string]string{}
+			}
+			trk.fieldsByOwner[owner][name.Name] = typeName
+			if _, ok := trk.byName[name.Name]; !ok {
+				trk.byName[name.Name] = typeName
+			}
 		}
 	}
 }
 
-// mutatingZZStmtVars collects the names bound to mutating zz
-// prepared-statement types in f: struct fields and receiver fields
-// declared in f, plus function parameters declared in f. A
-// mutating statement prepared elsewhere (constructor call in a
-// service file) and handed to a handler as a parameter or struct
-// field would otherwise pass stmt.Run(p) unchecked: Run is not a
-// forbidden name and <Helper>Stmt type references stay allowed,
-// yet the generated Run executes the write (see
-// internal/db/zz/apply_item_deleted.go). Tracking is name-keyed
-// per file, like methodValueAliases; fields declared in sibling
-// files of the same package are added by the caller via
-// packageMutatingZZStmtFields. Read-only statement types are
-// never tracked, so their Run calls stay allowed.
-func mutatingZZStmtVars(f *ast.File, zzAliases map[string]bool, dotZZ bool) map[string]string {
-	vars := map[string]string{}
+// collectStructFields records the fields of every named struct
+// type in f under its declaring type, plus a name-only fallback
+// for anonymous struct fields.
+func collectStructFields(f *ast.File, zzAliases map[string]bool, dotZZ bool, trk *mutStmtTracking) {
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch node := n.(type) {
+		case *ast.TypeSpec:
+			if st, ok := node.Type.(*ast.StructType); ok && st.Fields != nil {
+				for _, field := range st.Fields.List {
+					recordStructField(trk, node.Name.Name, field, zzAliases, dotZZ)
+				}
+			}
 		case *ast.StructType:
 			if node.Fields != nil {
 				for _, field := range node.Fields.List {
-					addMutatingZZStmtField(vars, field, zzAliases, dotZZ)
-				}
-			}
-		case *ast.FuncDecl:
-			if node.Recv != nil {
-				for _, field := range node.Recv.List {
-					addMutatingZZStmtField(vars, field, zzAliases, dotZZ)
-				}
-			}
-		case *ast.FuncType:
-			if node.Params != nil {
-				for _, field := range node.Params.List {
-					addMutatingZZStmtField(vars, field, zzAliases, dotZZ)
+					typeName, ok := zzMutatingStmtType(field.Type, zzAliases, dotZZ)
+					if !ok {
+						continue
+					}
+					if len(field.Names) > 0 {
+						for _, nm := range field.Names {
+							if _, exists := trk.byName[nm.Name]; !exists {
+								trk.byName[nm.Name] = typeName
+							}
+						}
+					} else if base := baseZZTypeName(field.Type); base != "" {
+						if _, exists := trk.byName[base]; !exists {
+							trk.byName[base] = typeName
+						}
+					}
 				}
 			}
 		}
 		return true
 	})
-	return vars
+}
+
+// collectParamsReceivers records, per declaration, the declared
+// type of every function parameter and method receiver in f, and
+// tracks those declared with a mutating zz statement type.
+func collectParamsReceivers(f *ast.File, zzAliases map[string]bool, dotZZ bool, trk *mutStmtTracking) {
+	record := func(field *ast.Field) {
+		base := baseZZTypeName(field.Type)
+		typeName, isMut := zzMutatingStmtType(field.Type, zzAliases, dotZZ)
+		for _, nm := range field.Names {
+			pos := declPosOf(nm)
+			if base != "" {
+				trk.varTypeByDeclPos[pos] = base
+			}
+			if isMut {
+				trk.byDeclPos[pos] = typeName
+			}
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if node.Recv != nil {
+				for _, field := range node.Recv.List {
+					record(field)
+				}
+			}
+		case *ast.FuncType:
+			if node.Params != nil {
+				for _, field := range node.Params.List {
+					record(field)
+				}
+			}
+		}
+		return true
+	})
+}
+
+// propagateMutStmtAssignment records pos (a variable declaration)
+// as bound to a mutating zz statement type when rhs denotes a
+// tracked value, and propagates the declared type of rhs for
+// receiver resolution. It reports whether trk changed.
+func propagateMutStmtAssignment(trk *mutStmtTracking, pos token.Pos, rhs ast.Expr) bool {
+	changed := false
+	if typeName, ok := mutStmtReceiverName(rhs, trk); ok && trk.byDeclPos[pos] != typeName {
+		trk.byDeclPos[pos] = typeName
+		changed = true
+	}
+	if base := ownerTypeOf(rhs, trk); base != "" && trk.varTypeByDeclPos[pos] != base {
+		trk.varTypeByDeclPos[pos] = base
+		changed = true
+	}
+	return changed
+}
+
+// collectLocals tracks explicitly typed local variables
+// (var s *zz.ApplyItemDeletedStmt = prepared()) and propagates
+// tracked statement types through simple assignments
+// (s := h.del, s2 := s, var s = h.del, ...). It iterates to a
+// fixpoint so assignment chains resolve regardless of order.
+func collectLocals(f *ast.File, zzAliases map[string]bool, dotZZ bool, trk *mutStmtTracking) {
+	for iter := 0; iter < 100; iter++ {
+		changed := false
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch node := n.(type) {
+			case *ast.ValueSpec:
+				var mutType string
+				var isMut bool
+				var base string
+				if node.Type != nil {
+					mutType, isMut = zzMutatingStmtType(node.Type, zzAliases, dotZZ)
+					base = baseZZTypeName(node.Type)
+				}
+				for i, nm := range node.Names {
+					if nm.Name == "_" {
+						continue
+					}
+					pos := declPosOf(nm)
+					if isMut && trk.byDeclPos[pos] != mutType {
+						trk.byDeclPos[pos] = mutType
+						changed = true
+					}
+					if base != "" && trk.varTypeByDeclPos[pos] != base {
+						trk.varTypeByDeclPos[pos] = base
+						changed = true
+					}
+					if node.Type == nil && i < len(node.Values) {
+						if propagateMutStmtAssignment(trk, pos, node.Values[i]) {
+							changed = true
+						}
+					}
+				}
+			case *ast.AssignStmt:
+				if node.Tok != token.DEFINE && node.Tok != token.ASSIGN {
+					return true
+				}
+				if len(node.Lhs) != len(node.Rhs) {
+					return true
+				}
+				for i, lhs := range node.Lhs {
+					id, ok := lhs.(*ast.Ident)
+					if !ok || id.Name == "_" {
+						continue
+					}
+					if propagateMutStmtAssignment(trk, declPosOf(id), node.Rhs[i]) {
+						changed = true
+					}
+				}
+			}
+			return true
+		})
+		if !changed {
+			break
+		}
+	}
+}
+
+// mutatingZZStmtVars collects the values bound to mutating zz
+// prepared-statement types in f: struct fields (keyed by
+// declaring type, including embedded fields), function
+// parameters and receivers (keyed by declaration), explicitly
+// typed locals, and locals assigned from tracked values. A
+// mutating statement prepared elsewhere (constructor call in a
+// service file) and handed to a handler as a parameter or struct
+// field would otherwise pass stmt.Run(p) unchecked: Run is not a
+// forbidden name and <Helper>Stmt type references stay allowed,
+// yet the generated Run executes the write (see
+// internal/db/zz/apply_item_deleted.go). Fields declared in
+// sibling files of the same package are added by the caller via
+// packageMutatingZZStmtFields. Read-only statement types are
+// never tracked, so their Run calls stay allowed.
+func mutatingZZStmtVars(f *ast.File, zzAliases map[string]bool, dotZZ bool) *mutStmtTracking {
+	trk := newMutStmtTracking()
+	collectStructFields(f, zzAliases, dotZZ, trk)
+	collectParamsReceivers(f, zzAliases, dotZZ, trk)
+	collectLocals(f, zzAliases, dotZZ, trk)
+	return trk
 }
 
 // packageMutatingZZStmtFields returns the mutating zz
-// prepared-statement struct/receiver field names declared in the
-// non-test .go files in dir (one package), so a field declared in
-// e.g. service.go is tracked when handlers.go in the same package
-// calls Run on it (h.stmt.Run(p)). Function parameters of sibling
-// files are not included: they are not reachable from handlers.go.
-func packageMutatingZZStmtFields(fset *token.FileSet, dir string) (map[string]string, error) {
-	vars := map[string]string{}
+// prepared-statement struct fields declared in the non-test .go
+// files in dir (one package), keyed by declaring type, so a
+// field declared in e.g. service.go is tracked when handlers.go
+// in the same package calls Run on it (h.stmt.Run(p)). Function
+// parameters of sibling files are not included: they are not
+// reachable from handlers.go.
+func packageMutatingZZStmtFields(fset *token.FileSet, dir string) (*mutStmtTracking, error) {
+	trk := newMutStmtTracking()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -556,45 +790,140 @@ func packageMutatingZZStmtFields(fset *token.FileSet, dir string) (map[string]st
 			return nil, err
 		}
 		zzAliases, dotZZ := zzImportAliases(f)
-		ast.Inspect(f, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.StructType:
-				if node.Fields != nil {
-					for _, field := range node.Fields.List {
-						addMutatingZZStmtField(vars, field, zzAliases, dotZZ)
-					}
-				}
-			case *ast.FuncDecl:
-				if node.Recv != nil {
-					for _, field := range node.Recv.List {
-						addMutatingZZStmtField(vars, field, zzAliases, dotZZ)
-					}
-				}
-			}
-			return true
-		})
+		collectStructFields(f, zzAliases, dotZZ, trk)
 	}
-	return vars, nil
+	return trk, nil
+}
+
+// mergeMutStmtTracking merges src into dst (first entry wins).
+func mergeMutStmtTracking(dst, src *mutStmtTracking) {
+	for k, v := range src.byDeclPos {
+		if _, ok := dst.byDeclPos[k]; !ok {
+			dst.byDeclPos[k] = v
+		}
+	}
+	for k, v := range src.byName {
+		if _, ok := dst.byName[k]; !ok {
+			dst.byName[k] = v
+		}
+	}
+	for k, v := range src.varTypeByDeclPos {
+		if _, ok := dst.varTypeByDeclPos[k]; !ok {
+			dst.varTypeByDeclPos[k] = v
+		}
+	}
+	for k, v := range src.promotedByOwner {
+		if _, ok := dst.promotedByOwner[k]; !ok {
+			dst.promotedByOwner[k] = v
+		}
+	}
+	for owner, m := range src.fieldsByOwner {
+		if dst.fieldsByOwner[owner] == nil {
+			dst.fieldsByOwner[owner] = map[string]string{}
+		}
+		for k, v := range m {
+			if _, ok := dst.fieldsByOwner[owner][k]; !ok {
+				dst.fieldsByOwner[owner][k] = v
+			}
+		}
+	}
+	for owner, m := range src.fieldTypesByOwner {
+		if dst.fieldTypesByOwner[owner] == nil {
+			dst.fieldTypesByOwner[owner] = map[string]string{}
+		}
+		for k, v := range m {
+			if _, ok := dst.fieldTypesByOwner[owner][k]; !ok {
+				dst.fieldTypesByOwner[owner][k] = v
+			}
+		}
+	}
+}
+
+// ownerTypeOf returns the declared struct type name of the value
+// denoted by expr when it can be determined syntactically from
+// tracked declarations (a receiver or parameter of known type, a
+// local with a known type, a composite literal, or a field whose
+// declaring type is known). It returns "" when unknown.
+func ownerTypeOf(expr ast.Expr, trk *mutStmtTracking) string {
+	switch x := expr.(type) {
+	case *ast.Ident:
+		if x.Obj != nil {
+			return trk.varTypeByDeclPos[x.Obj.Pos()]
+		}
+	case *ast.SelectorExpr:
+		owner := ownerTypeOf(x.X, trk)
+		if owner == "" {
+			return ""
+		}
+		if m, ok := trk.fieldTypesByOwner[owner]; ok {
+			return m[x.Sel.Name]
+		}
+	case *ast.StarExpr:
+		return ownerTypeOf(x.X, trk)
+	case *ast.ParenExpr:
+		return ownerTypeOf(x.X, trk)
+	case *ast.CompositeLit:
+		return baseZZTypeName(x.Type)
+	}
+	return ""
 }
 
 // mutStmtReceiverName returns the tracked mutating zz statement
-// type name if expr denotes a tracked value (a tracked identifier
-// stmt, a field access h.stmt, or a parenthesized/pointed form of
-// those). Tracking is by declared type (see mutatingZZStmtVars),
-// never by receiver variable name alone: an undeclared or
-// unrelated stmt.Run stays allowed.
-func mutStmtReceiverName(expr ast.Expr, mutStmtVars map[string]string) (string, bool) {
+// type name if expr denotes a tracked value (a tracked
+// identifier, a field access h.stmt on a known mutating field,
+// or a parenthesized/pointed form of those). Identifiers are
+// matched by declaration, field accesses by the receiver's
+// declared type: when the receiver type is known and the field
+// is not a tracked mutating field of that type, the result is
+// false even if another type has a same-named mutating field.
+// The name-only fallback applies only when the declaration or
+// receiver type is not visible in the parsed file. Tracking is
+// by declared type (see mutatingZZStmtVars), never by receiver
+// variable name alone: an undeclared or unrelated stmt.Run stays
+// allowed.
+func mutStmtReceiverName(expr ast.Expr, trk *mutStmtTracking) (string, bool) {
 	switch x := expr.(type) {
 	case *ast.Ident:
-		name, ok := mutStmtVars[x.Name]
+		if x.Obj != nil {
+			name, ok := trk.byDeclPos[x.Obj.Pos()]
+			return name, ok
+		}
+		name, ok := trk.byName[x.Name]
 		return name, ok
 	case *ast.SelectorExpr:
-		name, ok := mutStmtVars[x.Sel.Name]
+		if owner := ownerTypeOf(x.X, trk); owner != "" {
+			if m, ok := trk.fieldsByOwner[owner]; ok {
+				name, ok := m[x.Sel.Name]
+				return name, ok
+			}
+			if _, known := trk.fieldTypesByOwner[owner]; known {
+				return "", false
+			}
+			name, ok := trk.byName[x.Sel.Name]
+			return name, ok
+		}
+		name, ok := trk.byName[x.Sel.Name]
 		return name, ok
 	case *ast.StarExpr:
-		return mutStmtReceiverName(x.X, mutStmtVars)
+		return mutStmtReceiverName(x.X, trk)
 	case *ast.ParenExpr:
-		return mutStmtReceiverName(x.X, mutStmtVars)
+		return mutStmtReceiverName(x.X, trk)
+	}
+	return "", false
+}
+
+// mutStmtRunReceiverName is mutStmtReceiverName for the receiver
+// of a Run call or Run method value: it additionally covers
+// promoted calls (h.Run(p)) on a struct with an embedded
+// mutating zz statement field.
+func mutStmtRunReceiverName(expr ast.Expr, trk *mutStmtTracking) (string, bool) {
+	if name, ok := mutStmtReceiverName(expr, trk); ok {
+		return name, true
+	}
+	if owner := ownerTypeOf(expr, trk); owner != "" {
+		if name, ok := trk.promotedByOwner[owner]; ok {
+			return name, true
+		}
 	}
 	return "", false
 }
@@ -775,7 +1104,7 @@ func isMethodExpressionReceiver(expr ast.Expr, dotSQLite bool, sqliteAliases map
 // mutatingZZStmtVars) is likewise forbidden: the generated Run
 // executes the write even when the statement was prepared
 // elsewhere.
-func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, dotSQLite bool, sqliteAliases map[string]bool, zzNames map[string]bool, mutStmtVars map[string]string) (string, bool) {
+func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, dotSQLite bool, sqliteAliases map[string]bool, zzNames map[string]bool, mutStmtVars *mutStmtTracking) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
 		if isWriteHelperCall(fun.Sel.Name) {
@@ -797,7 +1126,7 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 			return "OpenBlob", true
 		}
 		if fun.Sel.Name == "Run" {
-			if name, ok := mutStmtReceiverName(fun.X, mutStmtVars); ok {
+			if name, ok := mutStmtRunReceiverName(fun.X, mutStmtVars); ok {
 				return name, true
 			}
 		}
@@ -881,7 +1210,7 @@ func declarationNamePos(f *ast.File) map[token.Pos]bool {
 // The zz/sqlitex selector checks likewise require an unresolved
 // receiver (Obj == nil), so a local shadowing the import name
 // (reset := zz.Reset on a local zz) is not flagged.
-func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars map[string]string) (string, bool) {
+func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars *mutStmtTracking) (string, bool) {
 	if id, ok := expr.(*ast.Ident); ok {
 		if id.Obj != nil {
 			return "", false
@@ -911,7 +1240,7 @@ func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sq
 		return sel.Sel.Name, true
 	}
 	if sel.Sel.Name == "Run" {
-		if name, ok := mutStmtReceiverName(sel.X, mutStmtVars); ok {
+		if name, ok := mutStmtRunReceiverName(sel.X, mutStmtVars); ok {
 			return name, true
 		}
 	}
@@ -926,7 +1255,7 @@ func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sq
 // and reassignment after binding are out of scope for this syntactic
 // check. A later call through an alias (write(ctx, fn)) is then
 // flagged exactly like the direct call.
-func methodValueAliases(f *ast.File, zzAliases map[string]bool, sqlitexAliases map[string]bool, dotZZ bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars map[string]string) map[string]string {
+func methodValueAliases(f *ast.File, zzAliases map[string]bool, sqlitexAliases map[string]bool, dotZZ bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars *mutStmtTracking) map[string]string {
 	aliases := map[string]string{}
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch stmt := n.(type) {
@@ -972,7 +1301,7 @@ func methodValueAliases(f *ast.File, zzAliases map[string]bool, sqlitexAliases m
 // reported once. Parent pointers are not available during ast.Inspect,
 // so TestHandlersNeverCallSQLiteWrites collects direct-call selector
 // positions first and excludes them.
-func forbiddenHandlerSelector(expr ast.Expr, zzAliases map[string]bool, sqlitexAliases map[string]bool, dotZZ bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars map[string]string) (string, bool) {
+func forbiddenHandlerSelector(expr ast.Expr, zzAliases map[string]bool, sqlitexAliases map[string]bool, dotZZ bool, dotSQLiteX bool, zzNames map[string]bool, mutStmtVars *mutStmtTracking) (string, bool) {
 	return forbiddenValueName(expr, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, zzNames, mutStmtVars)
 }
 
@@ -1032,11 +1361,7 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 		if err != nil {
 			t.Fatalf("archtest: package zz stmt fields for %s: %v", relDisplay(root, absPath), err)
 		}
-		for name, typeName := range pkgFields {
-			if _, ok := mutStmtVars[name]; !ok {
-				mutStmtVars[name] = typeName
-			}
-		}
+		mergeMutStmtTracking(mutStmtVars, pkgFields)
 		mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX, zzNames, mutStmtVars)
 		// Positions of selector expressions already reported as direct
 		// calls, so the method-value pass does not double-report them.
@@ -1128,7 +1453,7 @@ func TestCompressionImportAllowlist(t *testing.T) {
 			return
 		}
 		for _, imp := range parseImports(t, fset, absPath) {
-			if imp == forbidden {
+			if imp == forbidden || strings.HasPrefix(imp, forbidden+"/") {
 				t.Errorf("%s (%s) imports %q: invariant violated — only internal/datastarstream and internal/middleware/compression.go may import %q (SSE compression invariant; route SSE through datastarstream.NewSSE instead of wrapping with httpcompression; see AGENTS.md)",
 					relDisplay(root, absPath), importer, imp, imp)
 			}
@@ -1577,6 +1902,17 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
 		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
 		{"param zz shadow Reset call allowed", "func(zz *strings.Builder) { zz.Reset() }", nil},
+		{"explicit local mutating stmt Run flagged", "func() { var s *zz.ApplyItemDeletedStmt = prepared(); _ = s.Run(p) }()", []string{"zz.ApplyItemDeletedStmt"}},
+		{"explicit local read-only stmt Run allowed", "func() { var s *zz.ListItemsStmt; _ = s.Run() }()", nil},
+		{"local assigned from mutating field Run flagged", "func() { type H struct { del *zz.ApplyItemDeletedStmt }; h := H{}; s := h.del; _ = s.Run(p) }()", []string{"zz.ApplyItemDeletedStmt"}},
+		{"local assigned from read-only field Run allowed", "func() { type H struct { get *zz.ListItemsStmt }; h := H{}; s := h.get; _ = s.Run() }()", nil},
+		{"local assigned from mutating param Run flagged", "func(stmt *zz.ApplyItemDeletedStmt) { s := stmt; _ = s.Run(p) }", []string{"zz.ApplyItemDeletedStmt"}},
+		{"embedded mutating stmt explicit Run flagged", "func() { type H struct { *zz.ApplyItemDeletedStmt }; h := H{}; _ = h.ApplyItemDeletedStmt.Run(p) }()", []string{"zz.ApplyItemDeletedStmt"}},
+		{"embedded mutating stmt promoted Run flagged", "func() { type H struct { *zz.ApplyItemDeletedStmt }; h := H{}; _ = h.Run(p) }()", []string{"zz.ApplyItemDeletedStmt"}},
+		{"embedded read-only stmt explicit Run allowed", "func() { type H struct { *zz.ListItemsStmt }; h := H{}; _ = h.ListItemsStmt.Run() }()", nil},
+		{"embedded read-only stmt promoted Run allowed", "func() { type H struct { *zz.ListItemsStmt }; h := H{}; _ = h.Run() }()", nil},
+		{"same-named read-only field on Reader allowed", "func() { type Writer struct { stmt *zz.ApplyItemDeletedStmt }; type Reader struct { stmt *zz.ListItemsStmt }; r := Reader{}; _ = r.stmt.Run() }()", nil},
+		{"same-named mutating field on Writer flagged", "func() { type Writer struct { stmt *zz.ApplyItemDeletedStmt }; type Reader struct { stmt *zz.ListItemsStmt }; w := Writer{}; _ = w.stmt.Run(p) }()", []string{"zz.ApplyItemDeletedStmt"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1627,7 +1963,7 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 func TestPackageMutatingZZStmtFieldsCrossFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	svc := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\ntype Svc struct {\n\tdel *zz.ApplyItemDeletedStmt\n\tget *zz.GetUserByIdStmt\n}\n"
+	svc := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\ntype Svc struct {\n\tdel *zz.ApplyItemDeletedStmt\n\tget *zz.GetUserByIdStmt\n}\n\ntype Writer struct {\n\tstmt *zz.ApplyItemDeletedStmt\n}\n\ntype Reader struct {\n\tstmt *zz.ListItemsStmt\n}\n"
 	if err := os.WriteFile(filepath.Join(dir, "service.go"), []byte(svc), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1636,15 +1972,18 @@ func TestPackageMutatingZZStmtFieldsCrossFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("packageMutatingZZStmtFields: %v", err)
 	}
-	if got := fields["del"]; got != "zz.ApplyItemDeletedStmt" {
-		t.Errorf("fields[del] = %q, want zz.ApplyItemDeletedStmt (all: %v)", got, fields)
+	if got := fields.byName["del"]; got != "zz.ApplyItemDeletedStmt" {
+		t.Errorf("fields.byName[del] = %q, want zz.ApplyItemDeletedStmt (all: %v)", got, fields.byName)
 	}
-	if _, ok := fields["get"]; ok {
-		t.Errorf("fields[get] present (%v), want absent for read-only stmt", fields)
+	if _, ok := fields.byName["get"]; ok {
+		t.Errorf("fields.byName[get] present (%v), want absent for read-only stmt", fields.byName)
+	}
+	if got := fields.fieldsByOwner["Svc"]["del"]; got != "zz.ApplyItemDeletedStmt" {
+		t.Errorf("fields.fieldsByOwner[Svc][del] = %q, want zz.ApplyItemDeletedStmt (all: %v)", got, fields.fieldsByOwner)
 	}
 	// The handlers.go side: h.del.Run must resolve through the
 	// cross-file field set.
-	src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nfunc probe(h *Svc) { _ = h.del.Run(p); _ = h.get.Run() }\n"
+	src := "package probe\n\nimport \"ritastar/internal/db/zz\"\n\nfunc probe(h *Svc) { _ = h.del.Run(p); _ = h.get.Run() }\n\nfunc probePair(w *Writer, r *Reader) { _ = w.stmt.Run(p); _ = r.stmt.Run() }\n"
 	f, err := parser.ParseFile(token.NewFileSet(), "handlers.go", src, 0)
 	if err != nil {
 		t.Fatalf("parse probe: %v", err)
@@ -1652,19 +1991,21 @@ func TestPackageMutatingZZStmtFieldsCrossFile(t *testing.T) {
 	zzAliases, dotZZ := zzImportAliases(f)
 	sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
 	sqliteAliases, dotSQLite := sqliteImportAliases(f)
+	handlerTrk := mutatingZZStmtVars(f, zzAliases, dotZZ)
+	mergeMutStmtTracking(handlerTrk, fields)
 	var got []string
 	ast.Inspect(f, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, nil, fields); bad {
+		if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, nil, handlerTrk); bad {
 			got = append(got, name)
 		}
 		return true
 	})
-	if len(got) != 1 || got[0] != "zz.ApplyItemDeletedStmt" {
-		t.Errorf("forbidden calls = %v, want [zz.ApplyItemDeletedStmt]", got)
+	if len(got) != 2 || got[0] != "zz.ApplyItemDeletedStmt" || got[1] != "zz.ApplyItemDeletedStmt" {
+		t.Errorf("forbidden calls = %v, want [zz.ApplyItemDeletedStmt zz.ApplyItemDeletedStmt] (h.del and w.stmt flagged; h.get and r.stmt allowed)", got)
 	}
 }
 
