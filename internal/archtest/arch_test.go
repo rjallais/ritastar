@@ -486,6 +486,9 @@ func isMethodExpressionReceiver(expr ast.Expr) bool {
 // check requires exactly one argument (each Conn preparation method
 // takes a single query string), so unrelated Prep/Prepare/
 // PrepareTransient calls with other argument counts stay allowed.
+// The zz/sqlitex receiver checks require an unresolved receiver
+// (Obj == nil): a local variable shadowing the import name (e.g.
+// zz := new(strings.Builder); zz.Reset()) is not the import.
 // The method-expression form ((*sqlite.Conn).Prep(tx, q)) is also
 // forbidden: its explicit receiver makes the call take two
 // arguments, recognized via isMethodExpressionReceiver. Method-value
@@ -497,10 +500,10 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		if isWriteHelperCall(fun.Sel.Name) {
 			return fun.Sel.Name, true
 		}
-		if id, ok := fun.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(fun.Sel.Name) {
+		if id, ok := fun.X.(*ast.Ident); ok && id.Obj == nil && zzAliases[id.Name] && isZZMutatingConstructor(fun.Sel.Name) {
 			return fun.Sel.Name, true
 		}
-		if id, ok := fun.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(fun.Sel.Name) {
+		if id, ok := fun.X.(*ast.Ident); ok && id.Obj == nil && sqlitexAliases[id.Name] && isSQLiteXExecName(fun.Sel.Name) {
 			return "sqlitex." + fun.Sel.Name, true
 		}
 		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 1 {
@@ -586,6 +589,9 @@ func declarationNamePos(f *ast.File) map[token.Pos]bool {
 // local declaration (Obj != nil: parameters, := bindings, ...) are
 // shadowed locals, not dot-imported helpers, and are skipped. Generated
 // zz type names stay allowed via isZZMutatingConstructor.
+// The zz/sqlitex selector checks likewise require an unresolved
+// receiver (Obj == nil), so a local shadowing the import name
+// (reset := zz.Reset on a local zz) is not flagged.
 func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool) (string, bool) {
 	if id, ok := expr.(*ast.Ident); ok {
 		if id.Obj != nil {
@@ -606,10 +612,10 @@ func forbiddenValueName(expr ast.Expr, zzAliases map[string]bool, dotZZ bool, sq
 	if isWriteHelperCall(sel.Sel.Name) {
 		return sel.Sel.Name, true
 	}
-	if id, ok := sel.X.(*ast.Ident); ok && zzAliases[id.Name] && isZZMutatingConstructor(sel.Sel.Name) {
+	if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil && zzAliases[id.Name] && isZZMutatingConstructor(sel.Sel.Name) {
 		return sel.Sel.Name, true
 	}
-	if id, ok := sel.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(sel.Sel.Name) {
+	if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil && sqlitexAliases[id.Name] && isSQLiteXExecName(sel.Sel.Name) {
 		return "sqlitex." + sel.Sel.Name, true
 	}
 	if isRawPrepName(sel.Sel.Name) {
@@ -1010,6 +1016,12 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 		{"sqlitex method-value invoked", "func() { exec := sqlitex.Execute; _ = exec(tx, \"DELETE FROM items\", nil) }()", []string{"sqlitex.Execute", "sqlitex.Execute"}},
 		{"sqlitex method-value bare", "func() { _ = sqlitex.Execute }()", []string{"sqlitex.Execute"}},
 		{"raw prep method-value still flagged", "func() { _ = tx.Prep }()", []string{"Prep"}},
+		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
+		{"local zz shadow Reset value allowed", "func() { zz := new(strings.Builder); reset := zz.Reset; _ = reset }()", nil},
+		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
+		{"local sqlitex shadow Execute value allowed", "func() { sqlitex := fakeDB(); _ = sqlitex.Execute }()", nil},
+		{"param zz shadow Reset allowed", "func(zz *strings.Builder) { zz.Reset() }", nil},
+		{"import zz mutating still flagged control", "func() { _ = zz.ApplyItemDeleted }()", []string{"ApplyItemDeleted"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1218,6 +1230,9 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"method-expression PrepareTransient flagged", "func() { _ = (*sqlite.Conn).PrepareTransient(tx, \"DELETE FROM items\") }()", []string{"PrepareTransient"}},
 		{"qualified-type method-expression Prep flagged", "func() { _ = sqlite.Conn.Prep(tx, \"DELETE FROM items\") }()", []string{"Prep"}},
 		{"unrelated method-expression two args allowed", "func() { _ = (*Service).Prepare(s, a) }()", nil},
+		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
+		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
+		{"param zz shadow Reset call allowed", "func(zz *strings.Builder) { zz.Reset() }", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
