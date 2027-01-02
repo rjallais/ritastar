@@ -531,7 +531,8 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // isMethodExpressionReceiver reports whether expr has the shape of
 // the receiver of a Go method expression: a parenthesized and/or
 // pointer type ((*sqlite.Conn), (*Conn)) or a qualified type name
-// (sqlite.Conn). A method-expression call ((*sqlite.Conn).Prep(tx,
+// (sqlite.Conn, where the qualifier must resolve to the imported
+// sqlite package). A method-expression call ((*sqlite.Conn).Prep(tx,
 // q)) passes the receiver explicitly, so it has one more argument
 // than the corresponding method call (tx.Prep(q)). A bare Conn
 // identifier counts only when sqlite is dot-imported (dotSQLite) and
@@ -539,14 +540,20 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // . "zombiezen.com/go/sqlite", (*Conn).Prep(tx, q) is the sqlite.Conn
 // method expression, while (*Service).Prepare on an unrelated local
 // type must not be treated as one.
-func isMethodExpressionReceiver(expr ast.Expr, dotSQLite bool) bool {
+func isMethodExpressionReceiver(expr ast.Expr, dotSQLite bool, sqliteAliases map[string]bool) bool {
 	switch x := expr.(type) {
 	case *ast.ParenExpr:
-		return isMethodExpressionReceiver(x.X, dotSQLite)
+		return isMethodExpressionReceiver(x.X, dotSQLite, sqliteAliases)
 	case *ast.StarExpr:
-		return isMethodExpressionReceiver(x.X, dotSQLite)
+		return isMethodExpressionReceiver(x.X, dotSQLite, sqliteAliases)
 	case *ast.SelectorExpr:
-		return true
+		// Qualified type name (sqlite.Conn / alias.Conn): only a
+		// selector whose base is the unresolved sqlite import name
+		// counts. A nested selector such as h.service (an ordinary
+		// value's field) in h.service.Prepare(a, b) must not be
+		// treated as a method-expression receiver.
+		id, ok := x.X.(*ast.Ident)
+		return ok && id.Obj == nil && sqliteAliases[id.Name] && x.Sel.Name == "Conn"
 	case *ast.Ident:
 		return dotSQLite && x.Name == "Conn" && x.Obj == nil
 	}
@@ -571,7 +578,7 @@ func isMethodExpressionReceiver(expr ast.Expr, dotSQLite bool) bool {
 // arguments, recognized via isMethodExpressionReceiver. Method-value
 // references to raw-prep names remain forbidden via
 // forbiddenValueName.
-func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, dotSQLite bool, zzNames map[string]bool) (string, bool) {
+func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, dotSQLite bool, sqliteAliases map[string]bool, zzNames map[string]bool) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
 		if isWriteHelperCall(fun.Sel.Name) {
@@ -586,7 +593,7 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 1 {
 			return fun.Sel.Name, true
 		}
-		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 2 && isMethodExpressionReceiver(fun.X, dotSQLite) {
+		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 2 && isMethodExpressionReceiver(fun.X, dotSQLite, sqliteAliases) {
 			return fun.Sel.Name, true
 		}
 	case *ast.Ident:
@@ -805,7 +812,7 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 		}
 		zzAliases, dotZZ := zzImportAliases(f)
 		sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
-		_, dotSQLite := sqliteImportAliases(f)
+		sqliteAliases, dotSQLite := sqliteImportAliases(f)
 		zzNames := zzExportedFuncNames(filepath.Join(repoRoot(t), "internal", "db", "zz"))
 		mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX, zzNames)
 		// Positions of selector expressions already reported as direct
@@ -844,7 +851,7 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
-				if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, zzNames); bad {
+				if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, zzNames); bad {
 					pos := fset.Position(node.Pos())
 					t.Errorf("%s:%d: call to %s: invariant violated — handlers.go must not call SQLite write helpers (WriteTX/WriteBatchTX/WriteWithoutTx/zz.OnceApply*/OnceCreate*/OnceAppend*/OnceDelete*/OnceReset*/zz.Apply*/zz.Create* prepared-statement constructors/sqlitex raw execution such as sqlitex.Execute); execute commands via the service (rita es.Decide) instead. Read-only ReadTX lookups remain allowed (AGENTS.md invariant 1)",
 						relDisplay(root, absPath), pos.Line, name)
@@ -1114,7 +1121,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
 			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
-			_, dotSQLite := sqliteImportAliases(f)
+			sqliteAliases, dotSQLite := sqliteImportAliases(f)
 			zzNames := zzExportedFuncNames(filepath.Join(repoRoot(t), "internal", "db", "zz"))
 			mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX, zzNames)
 			directCallSelPos := map[token.Pos]bool{}
@@ -1130,7 +1137,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.CallExpr:
-					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, zzNames); bad {
+					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, zzNames); bad {
 						got = append(got, name)
 					} else if id, ok := node.Fun.(*ast.Ident); ok {
 						if name, aliased := mvAliases[id.Name]; aliased {
@@ -1224,7 +1231,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
 			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
-			_, dotSQLite := sqliteImportAliases(f)
+			sqliteAliases, dotSQLite := sqliteImportAliases(f)
 			zzNames := zzExportedFuncNames(filepath.Join(repoRoot(t), "internal", "db", "zz"))
 			mvAliases := methodValueAliases(f, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX, zzNames)
 			directCallSelPos := map[token.Pos]bool{}
@@ -1252,7 +1259,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.CallExpr:
-					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, zzNames); bad {
+					if name, bad := forbiddenHandlerCallName(node, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, zzNames); bad {
 						got = append(got, name)
 					} else if id, ok := node.Fun.(*ast.Ident); ok {
 						if name, aliased := mvAliases[id.Name]; aliased {
@@ -1323,6 +1330,9 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"method-expression PrepareTransient flagged", "func() { _ = (*sqlite.Conn).PrepareTransient(tx, \"DELETE FROM items\") }()", []string{"PrepareTransient"}},
 		{"qualified-type method-expression Prep flagged", "func() { _ = sqlite.Conn.Prep(tx, \"DELETE FROM items\") }()", []string{"Prep"}},
 		{"unrelated method-expression two args allowed", "func() { _ = (*Service).Prepare(s, a) }()", nil},
+		{"nested selector Prepare two args allowed", "h.service.Prepare(a, b)", nil},
+		{"nested selector Prep two args allowed", "h.service.Prep(a, b)", nil},
+		{"nested selector PrepareTransient two args allowed", "h.service.PrepareTransient(a, b)", nil},
 		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
 		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
 		{"param zz shadow Reset call allowed", "func(zz *strings.Builder) { zz.Reset() }", nil},
@@ -1337,7 +1347,7 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
 			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
-			_, dotSQLite := sqliteImportAliases(f)
+			sqliteAliases, dotSQLite := sqliteImportAliases(f)
 			zzNames := zzExportedFuncNames(filepath.Join(repoRoot(t), "internal", "db", "zz"))
 			var got []string
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -1345,7 +1355,7 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, zzNames); bad {
+				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, zzNames); bad {
 					got = append(got, name)
 				}
 				return true
@@ -1396,7 +1406,7 @@ func TestForbiddenHandlerDotImportedConnMethodExpression(t *testing.T) {
 			}
 			zzAliases, dotZZ := zzImportAliases(f)
 			sqlitexAliases, dotSQLiteX := sqlitexImportAliases(f)
-			_, dotSQLite := sqliteImportAliases(f)
+			sqliteAliases, dotSQLite := sqliteImportAliases(f)
 			zzNames := zzExportedFuncNames(filepath.Join(repoRoot(t), "internal", "db", "zz"))
 			var got []string
 			ast.Inspect(f, func(n ast.Node) bool {
@@ -1404,7 +1414,7 @@ func TestForbiddenHandlerDotImportedConnMethodExpression(t *testing.T) {
 				if !ok {
 					return true
 				}
-				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, zzNames); bad {
+				if name, bad := forbiddenHandlerCallName(call, zzAliases, dotZZ, sqlitexAliases, dotSQLiteX, dotSQLite, sqliteAliases, zzNames); bad {
 					got = append(got, name)
 				}
 				return true
