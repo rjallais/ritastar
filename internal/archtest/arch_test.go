@@ -412,6 +412,34 @@ func isRawPrepName(sel string) bool {
 	return rawPrepNames[sel]
 }
 
+// isTrueLiteral reports whether expr is the boolean literal true (an
+// unresolved predeclared identifier, not a local shadowing it).
+func isTrueLiteral(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "true" && id.Obj == nil
+}
+
+// isWritableOpenBlobCall reports whether call is a writable SQLite
+// OpenBlob invocation: Conn.OpenBlob(dbn, table, column string,
+// row int64, write bool) with the write argument the literal true
+// (the method-expression form ((*sqlite.Conn).OpenBlob(conn, ...))
+// passes the receiver as an extra first argument). A writable blob
+// handle mutates the read table directly, so handlers.go must not
+// open one; a read-only OpenBlob (write=false) stays allowed. Only
+// the literal true is flagged — a computed boolean is not statically
+// a write, matching the precision-first raw-prep checks below. A bare
+// OpenBlob method value carries no write argument, so it is not
+// flagged by forbiddenValueName.
+func isWritableOpenBlobCall(call *ast.CallExpr, sel *ast.SelectorExpr, dotSQLite bool, sqliteAliases map[string]bool) bool {
+	if sel.Sel.Name != "OpenBlob" {
+		return false
+	}
+	if len(call.Args) == 5 && isTrueLiteral(call.Args[4]) {
+		return true
+	}
+	return len(call.Args) == 6 && isMethodExpressionReceiver(sel.X, dotSQLite, sqliteAliases) && isTrueLiteral(call.Args[5])
+}
+
 // sqlitexImportAliases returns the local names bound to
 // zombiezen.com/go/sqlite/sqlitex in f (the default "sqlitex" when
 // unaliased) and whether sqlitex is dot-imported.
@@ -581,7 +609,8 @@ func isMethodExpressionReceiver(expr ast.Expr, dotSQLite bool, sqliteAliases map
 // forbidden: its explicit receiver makes the call take two
 // arguments, recognized via isMethodExpressionReceiver. Method-value
 // references to raw-prep names remain forbidden via
-// forbiddenValueName.
+// forbiddenValueName. A writable OpenBlob call (write argument the
+// literal true, see isWritableOpenBlobCall) is likewise forbidden.
 func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool, dotSQLite bool, sqliteAliases map[string]bool, zzNames map[string]bool) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
@@ -599,6 +628,9 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		}
 		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 2 && isMethodExpressionReceiver(fun.X, dotSQLite, sqliteAliases) {
 			return fun.Sel.Name, true
+		}
+		if isWritableOpenBlobCall(call, fun, dotSQLite, sqliteAliases) {
+			return "OpenBlob", true
 		}
 	case *ast.Ident:
 		if fun.Obj != nil {
@@ -1108,6 +1140,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 		{"sqlitex method-value invoked", "func() { exec := sqlitex.Execute; _ = exec(tx, \"DELETE FROM items\", nil) }()", []string{"sqlitex.Execute", "sqlitex.Execute"}},
 		{"sqlitex method-value bare", "func() { _ = sqlitex.Execute }()", []string{"sqlitex.Execute"}},
 		{"raw prep method-value still flagged", "func() { _ = tx.Prep }()", []string{"Prep"}},
+		{"method-value OpenBlob bare allowed", "func() { _ = tx.OpenBlob }()", nil},
 		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
 		{"local zz shadow Reset value allowed", "func() { zz := new(strings.Builder); reset := zz.Reset; _ = reset }()", nil},
 		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
@@ -1337,6 +1370,12 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"nested selector Prepare two args allowed", "h.service.Prepare(a, b)", nil},
 		{"nested selector Prep two args allowed", "h.service.Prep(a, b)", nil},
 		{"nested selector PrepareTransient two args allowed", "h.service.PrepareTransient(a, b)", nil},
+		{"writable OpenBlob flagged", "tx.OpenBlob(\"\", \"items\", \"data\", rowid, true)", []string{"OpenBlob"}},
+		{"read-only OpenBlob allowed", "tx.OpenBlob(\"\", \"items\", \"data\", rowid, false)", nil},
+		{"method-expression writable OpenBlob flagged", "func() { _ = (*sqlite.Conn).OpenBlob(tx, \"\", \"items\", \"data\", rowid, true) }()", []string{"OpenBlob"}},
+		{"method-expression read-only OpenBlob allowed", "func() { _ = (*sqlite.Conn).OpenBlob(tx, \"\", \"items\", \"data\", rowid, false) }()", nil},
+		{"non-literal OpenBlob write arg allowed", "tx.OpenBlob(\"\", \"items\", \"data\", rowid, writable)", nil},
+		{"unrelated OpenBlob two args allowed", "service.OpenBlob(a, true)", nil},
 		{"local zz shadow Reset call allowed", "func() { zz := new(strings.Builder); zz.Reset() }()", nil},
 		{"local sqlitex shadow Execute call allowed", "func() { sqlitex := fakeDB(); sqlitex.Execute(tx, \"DELETE FROM items\", nil) }()", nil},
 		{"param zz shadow Reset call allowed", "func(zz *strings.Builder) { zz.Reset() }", nil},
