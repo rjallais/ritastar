@@ -458,6 +458,24 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 	return aliases, dot
 }
 
+// isMethodExpressionReceiver reports whether expr has the shape of
+// the receiver of a Go method expression: a parenthesized and/or
+// pointer type ((*sqlite.Conn), (*Conn)) or a qualified type name
+// (sqlite.Conn). A method-expression call ((*sqlite.Conn).Prep(tx,
+// q)) passes the receiver explicitly, so it has one more argument
+// than the corresponding method call (tx.Prep(q)).
+func isMethodExpressionReceiver(expr ast.Expr) bool {
+	switch x := expr.(type) {
+	case *ast.ParenExpr:
+		return isMethodExpressionReceiver(x.X)
+	case *ast.StarExpr:
+		return isMethodExpressionReceiver(x.X)
+	case *ast.SelectorExpr:
+		return true
+	}
+	return false
+}
+
 // forbiddenHandlerCallName returns the offending helper name if call
 // is a forbidden SQLite write in a handlers.go file: a WriteTX /
 // Once<Verb>* selector call anywhere, or a mutating zz constructor
@@ -467,8 +485,11 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // tx.PrepareTransient on a *sqlite.Conn) anywhere. The raw-prep
 // check requires exactly one argument (each Conn preparation method
 // takes a single query string), so unrelated Prep/Prepare/
-// PrepareTransient calls with other argument counts stay allowed;
-// method-value references to raw-prep names remain forbidden via
+// PrepareTransient calls with other argument counts stay allowed.
+// The method-expression form ((*sqlite.Conn).Prep(tx, q)) is also
+// forbidden: its explicit receiver makes the call take two
+// arguments, recognized via isMethodExpressionReceiver. Method-value
+// references to raw-prep names remain forbidden via
 // forbiddenValueName.
 func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool) (string, bool) {
 	switch fun := call.Fun.(type) {
@@ -485,6 +506,9 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 1 {
 			return fun.Sel.Name, true
 		}
+		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 2 && isMethodExpressionReceiver(fun.X) {
+			return fun.Sel.Name, true
+		}
 	case *ast.Ident:
 		if fun.Obj != nil {
 			return "", false
@@ -497,6 +521,57 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		}
 	}
 	return "", false
+}
+
+// declarationNamePos collects the positions of identifiers that
+// declare a name rather than reference one: function/method
+// declaration names, struct/interface field names and function
+// parameter names (*ast.Field), type/var declaration names, and
+// struct-literal field keys. A method declaration such as
+// func (h *Handlers) CreateItem(...) is not a reference to a
+// dot-imported zz helper even when its name matches a mutating
+// constructor pattern, and a struct-literal key (T{CreateItem: 1})
+// names a field, not a helper. Map/array literal keys are
+// expressions (references), so keys in those literals are not
+// collected. The bare-identifier pass skips these positions;
+// genuine dot-imported captures and calls are still detected.
+func declarationNamePos(f *ast.File) map[token.Pos]bool {
+	pos := map[token.Pos]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if node.Name != nil {
+				pos[node.Name.Pos()] = true
+			}
+		case *ast.Field:
+			for _, name := range node.Names {
+				pos[name.Pos()] = true
+			}
+		case *ast.TypeSpec:
+			if node.Name != nil {
+				pos[node.Name.Pos()] = true
+			}
+		case *ast.ValueSpec:
+			for _, name := range node.Names {
+				pos[name.Pos()] = true
+			}
+		case *ast.CompositeLit:
+			switch node.Type.(type) {
+			case *ast.MapType, *ast.ArrayType:
+				// Keys here are index/key expressions, i.e. references.
+			default:
+				for _, elt := range node.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if id, ok := kv.Key.(*ast.Ident); ok {
+							pos[id.Pos()] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	return pos
 }
 
 // forbiddenValueName returns the offending helper name if expr is a
@@ -676,6 +751,11 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 			}
 			return true
 		})
+		// Declaration names (method declarations such as
+		// func (h *Handlers) CreateItem, struct-field keys, ...) are
+		// not references to dot-imported helpers, so the
+		// bare-identifier pass must skip them as well.
+		declNamePos := declarationNamePos(f)
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch node := n.(type) {
 			case *ast.CallExpr:
@@ -700,7 +780,7 @@ func TestHandlersNeverCallSQLiteWrites(t *testing.T) {
 						relDisplay(root, absPath), pos.Line, name)
 				}
 			case *ast.Ident:
-				if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] {
+				if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] || declNamePos[node.Pos()] {
 					return true
 				}
 				if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX); bad {
@@ -1019,6 +1099,10 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 		{"local Execute direct allowed", "func() { Execute := func() {}; Execute() }()", true, nil},
 		{"parameter DeleteItem direct allowed", "func(DeleteItem func()) { DeleteItem() }", true, nil},
 		{"parameter Execute direct allowed", "func(Execute func()) { Execute() }", true, nil},
+		{"method declaration CreateItem allowed", "\ntype H struct{}\nfunc (h *H) CreateItem() {}", true, nil},
+		{"method declaration DeleteItem allowed", "\ntype H struct{}\nfunc (h *H) DeleteItem() {}", true, nil},
+		{"struct literal field key allowed", "func() { _ = T{CreateItem: 1} }()", true, nil},
+		{"map literal key reference still flagged", "func() { _ = map[string]int{ApplyItemDeleted: 1} }()", true, []string{"ApplyItemDeleted"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1027,6 +1111,9 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 				imports = ". \"ritastar/internal/db/zz\"\n. \"zombiezen.com/go/sqlite/sqlitex\"\n"
 			}
 			src := "package probe\n\nimport (\n" + imports + ")\n\nfunc probe() { _ = " + tc.body + " }\n"
+			if strings.HasPrefix(tc.body, "\n") {
+				src = "package probe\n\nimport (\n" + imports + ")\n" + tc.body + "\nfunc probe() { _ = 1 }\n"
+			}
 			fset := token.NewFileSet()
 			f, err := parser.ParseFile(fset, "probe.go", src, 0)
 			if err != nil {
@@ -1055,6 +1142,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 				}
 				return true
 			})
+			declNamePos := declarationNamePos(f)
 			var got []string
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch node := n.(type) {
@@ -1074,7 +1162,7 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 						got = append(got, name)
 					}
 				case *ast.Ident:
-					if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] {
+					if directCallIdentPos[node.Pos()] || selMemberPos[node.Pos()] || declNamePos[node.Pos()] {
 						return true
 					}
 					if name, bad := forbiddenHandlerSelector(node, zzAliases, sqlitexAliases, dotZZ, dotSQLiteX); bad {
@@ -1125,10 +1213,15 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"unrelated Prepare two args allowed", "service.Prepare(a, b)", nil},
 		{"unrelated Prep two args allowed", "service.Prep(a, b)", nil},
 		{"unrelated PrepareTransient no args allowed", "service.PrepareTransient()", nil},
+		{"method-expression Prep flagged", "func() { _ = (*sqlite.Conn).Prep(tx, \"DELETE FROM items\") }()", []string{"Prep"}},
+		{"method-expression Prepare flagged", "func() { _ = (*sqlite.Conn).Prepare(tx, \"DELETE FROM items\") }()", []string{"Prepare"}},
+		{"method-expression PrepareTransient flagged", "func() { _ = (*sqlite.Conn).PrepareTransient(tx, \"DELETE FROM items\") }()", []string{"PrepareTransient"}},
+		{"qualified-type method-expression Prep flagged", "func() { _ = sqlite.Conn.Prep(tx, \"DELETE FROM items\") }()", []string{"Prep"}},
+		{"unrelated method-expression two args allowed", "func() { _ = (*Service).Prepare(s, a) }()", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			src := "package probe\n\nimport (\n\"ritastar/internal/db/zz\"\n\"zombiezen.com/go/sqlite/sqlitex\"\n)\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
+			src := "package probe\n\nimport (\n\"ritastar/internal/db/zz\"\n\"zombiezen.com/go/sqlite/sqlitex\"\n\"zombiezen.com/go/sqlite\"\n)\n\nvar _ = zz.ItemModel{}\n\nfunc probe() { _ = " + tc.body + " }\n"
 			fset := token.NewFileSet()
 			f, err := parser.ParseFile(fset, "probe.go", src, 0)
 			if err != nil {
