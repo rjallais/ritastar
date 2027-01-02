@@ -464,7 +464,12 @@ func zzImportAliases(f *ast.File) (map[string]bool, bool) {
 // accessed through the zz import (including prepared-statement
 // constructors whose Run executes the write), or a raw
 // statement-preparation call (tx.Prep / tx.Prepare /
-// tx.PrepareTransient on a *sqlite.Conn) anywhere.
+// tx.PrepareTransient on a *sqlite.Conn) anywhere. The raw-prep
+// check requires exactly one argument (each Conn preparation method
+// takes a single query string), so unrelated Prep/Prepare/
+// PrepareTransient calls with other argument counts stay allowed;
+// method-value references to raw-prep names remain forbidden via
+// forbiddenValueName.
 func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dotZZ bool, sqlitexAliases map[string]bool, dotSQLiteX bool) (string, bool) {
 	switch fun := call.Fun.(type) {
 	case *ast.SelectorExpr:
@@ -477,10 +482,13 @@ func forbiddenHandlerCallName(call *ast.CallExpr, zzAliases map[string]bool, dot
 		if id, ok := fun.X.(*ast.Ident); ok && sqlitexAliases[id.Name] && isSQLiteXExecName(fun.Sel.Name) {
 			return "sqlitex." + fun.Sel.Name, true
 		}
-		if isRawPrepName(fun.Sel.Name) {
+		if isRawPrepName(fun.Sel.Name) && len(call.Args) == 1 {
 			return fun.Sel.Name, true
 		}
 	case *ast.Ident:
+		if fun.Obj != nil {
+			return "", false
+		}
 		if dotZZ && isZZMutatingConstructor(fun.Name) {
 			return fun.Name, true
 		}
@@ -921,6 +929,7 @@ func TestForbiddenHandlerMethodValues(t *testing.T) {
 		{"sqlitex Exec DELETE", "sqlitex.Exec(tx, \"DELETE FROM items\", nil)", []string{"sqlitex.Exec"}},
 		{"sqlitex method-value invoked", "func() { exec := sqlitex.Execute; _ = exec(tx, \"DELETE FROM items\", nil) }()", []string{"sqlitex.Execute", "sqlitex.Execute"}},
 		{"sqlitex method-value bare", "func() { _ = sqlitex.Execute }()", []string{"sqlitex.Execute"}},
+		{"raw prep method-value still flagged", "func() { _ = tx.Prep }()", []string{"Prep"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1006,6 +1015,10 @@ func TestForbiddenHandlerDotImportCaptures(t *testing.T) {
 		{"selector member under dot-import allowed", "func() { _ = service.CreateItemWithAccount() }()", true, nil},
 		{"dot-import capture still flagged", "func() { _ = ApplyItemDeleted }()", true, []string{"ApplyItemDeleted"}},
 		{"raw Prep flagged", "func() { stmt := tx.Prep(\"DELETE FROM items\"); _, _ = stmt.Step() }()", true, []string{"Prep"}},
+		{"local DeleteItem direct allowed", "func() { DeleteItem := func() {}; DeleteItem() }()", true, nil},
+		{"local Execute direct allowed", "func() { Execute := func() {}; Execute() }()", true, nil},
+		{"parameter DeleteItem direct allowed", "func(DeleteItem func()) { DeleteItem() }", true, nil},
+		{"parameter Execute direct allowed", "func(Execute func()) { Execute() }", true, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1108,6 +1121,10 @@ func TestForbiddenHandlerCallZZScoping(t *testing.T) {
 		{"raw Prepare flagged", "tx.Prepare(\"DELETE FROM items\")", []string{"Prepare"}},
 		{"raw PrepareTransient flagged", "tx.PrepareTransient(\"DELETE FROM items\")", []string{"PrepareTransient"}},
 		{"zz Once control still flagged", "zz.OnceApplyItemDeleted(tx, p)", []string{"OnceApplyItemDeleted"}},
+		{"unrelated Prepare no args allowed", "service.Prepare()", nil},
+		{"unrelated Prepare two args allowed", "service.Prepare(a, b)", nil},
+		{"unrelated Prep two args allowed", "service.Prep(a, b)", nil},
+		{"unrelated PrepareTransient no args allowed", "service.PrepareTransient()", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
